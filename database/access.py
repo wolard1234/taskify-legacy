@@ -87,11 +87,22 @@ def set_admission(telegram_id: int, status: str, *, admin: bool = False, departm
         if (user["admission_status"], user["is_admin"], user["department_id"]) != (status, role, department_id):
             conn.execute("UPDATE users SET admission_status = ?, is_admin = ?, department_id = ? WHERE id = ?",
                          (status, role, department_id, user["id"]))
-            conn.execute("DELETE FROM login_challenges WHERE user_id = ?", (user["id"],))
-            conn.execute("UPDATE sessions SET revoked_at = unixepoch() WHERE user_id = ? AND revoked_at IS NULL", (user["id"],))
+            revoke_user_access(conn, user["id"])
             conn.execute("""INSERT INTO admission_events (user_id, previous_status, status, is_admin, department_id)
                             VALUES (?, ?, ?, ?, ?)""", (user["id"], user["admission_status"], status, role, department_id))
+        if status == "active":
+            conn.execute("""INSERT INTO organization_members (org_id, user_id, role) VALUES (1, ?, ?)
+                ON CONFLICT (org_id, user_id) DO UPDATE SET role = excluded.role
+                    WHERE excluded.role = 'admin' OR ? != 'active'""",
+                (user["id"], "admin" if role else "employee", user["admission_status"]))
+        else:
+            conn.execute("DELETE FROM organization_members WHERE org_id = 1 AND user_id = ?", (user["id"],))
         return True
+
+
+def revoke_user_access(conn, user_id):
+    conn.execute("DELETE FROM login_challenges WHERE user_id = ?", (user_id,))
+    conn.execute("UPDATE sessions SET revoked_at = unixepoch() WHERE user_id = ? AND revoked_at IS NULL", (user_id,))
 
 
 def _digest(token: str) -> str:

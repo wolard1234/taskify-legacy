@@ -70,8 +70,8 @@ sidebarOpen?.addEventListener('click', () => {
 });
 $('#sidebar-backdrop').addEventListener('click', () => setSidebar(false));
 
-setSidebar(!READONLY && !drawerLayout.matches);
-drawerLayout.addEventListener('change', event => setSidebar(!READONLY && !event.matches));
+setSidebar(!drawerLayout.matches);
+drawerLayout.addEventListener('change', event => setSidebar(!event.matches));
 
 /* ── Task Modal ────────────────────────────────────────────────────────────── */
 const taskModal    = $('#task-modal');
@@ -202,7 +202,11 @@ $('#task-form')?.addEventListener('submit', async event => {
     }
   } else {
     if (fAssignee.value) body.assignee_id = Number(fAssignee.value);
-    if (fDepartment.value) body.department_id = Number(fDepartment.value);
+    if (fDepartment.value) {
+      const department = DEPARTMENTS[fDepartment.value];
+      if (department.department_id) body.target_department_id = department.department_id;
+      else body.department_id = Number(fDepartment.value);
+    }
   }
 
   saveTaskBtn.disabled = true;
@@ -1006,9 +1010,10 @@ if (typeof IS_OWNER !== 'undefined' && IS_OWNER && !READONLY) {
     const input = $('#invite-username');
     const username = input.value.trim();
     if (!username) return;
+    const employee = /^#([1-9][0-9]*)$/.exec(username);
     const res = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/members`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ username }),
+      body: JSON.stringify(employee ? {user_id: Number(employee[1])} : {username}),
     });
     if (!res.ok) {
       const err = await res.json();
@@ -1020,9 +1025,9 @@ if (typeof IS_OWNER !== 'undefined' && IS_OWNER && !READONLY) {
     const row = document.createElement('div');
     row.className = 'member-row';
     row.dataset.userId = member.user_id;
-    row.innerHTML = `<span class="member-name">@${esc(member.username || 'user')}</span><button class="btn-ghost btn-sm member-remove-btn" data-user-id="${member.user_id}">${LANG === 'ru' ? 'Удалить' : 'Remove'}</button>`;
+    const label = member.username ? `@${member.username}` : `#${member.user_id}`;
+    row.innerHTML = `<span class="member-name">${esc(label)}</span><button class="btn-ghost btn-sm member-remove-btn" data-user-id="${member.user_id}">${LANG === 'ru' ? 'Удалить' : 'Remove'}</button>`;
     membersList.appendChild(row);
-    const label = `@${member.username}`;
     ASSIGNEES[member.user_id] = label;
     departmentLead.add(new Option(label, member.user_id));
     departmentStaff.insertAdjacentHTML('beforeend', `<label class="department-staff-item"><input type="checkbox" name="staff_ids" value="${member.user_id}"/><span>${esc(label)}</span></label>`);

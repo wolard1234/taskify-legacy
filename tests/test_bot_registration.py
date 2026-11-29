@@ -16,6 +16,7 @@ from bot.navigation import track_sent_messages
 from database import db
 from database.access import redeem_challenge, set_admission
 from database.migrations import migrate
+from services.organization import save_structure, update_employee
 from run_bot import create_dispatcher
 from web import app as web
 
@@ -36,7 +37,9 @@ class RegistrationMigrationTests(TestCase):
         user = db.get_or_create_user(109, "legacy")
         self.assertEqual((user["id"], user["full_name"], user["department_id"]), (9, "", None))
         personal = db.add_board(user["id"], "Personal")["id"]
-        task = db.add_task(user["id"], personal, None, "Keep this task")
+        with closing(db.get_connection()) as conn, conn:
+            task_id = conn.execute("INSERT INTO tasks (user_id, board_id, title) VALUES (?, ?, 'Keep this task')",
+                                   (user["id"], personal)).lastrowid
         owner = db.get_or_create_user(110, "owner")["id"]
         department = db.add_board(owner, "CX")["id"]
         self.assertFalse(db.register_user(user["id"], department, "Иванов Иван"))
@@ -44,7 +47,9 @@ class RegistrationMigrationTests(TestCase):
         self.assertTrue(db.register_user(user["id"], department, "Иванов Иван"))
         self.assertFalse(db.register_user(user["id"], department, "Другая Фамилия"))
         self.assertEqual(db.get_user_by_id(user["id"])["full_name"], "Иванов Иван")
-        self.assertEqual(db.get_task(task["id"], user["id"])["title"], "Keep this task")
+        self.assertIsNone(db.get_task(task_id, user["id"]))
+        self.assertTrue(set_admission(109, "active"))
+        self.assertEqual(db.get_task(task_id, user["id"])["title"], "Keep this task")
         self.assertFalse(db.user_can_edit_board(department, user["id"]))
 
 
@@ -188,6 +193,32 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         db.update_department(cx, owner, owner, set())
         response, = await self.feed(102, callback="menu:departments")
         self.assertTrue(response.show_alert)
+
+    async def test_organization_registration_and_routed_task_callback(self):
+        set_admission(601, "active", admin=True)
+        owner = db.get_or_create_user(601, "tester601")["id"]
+        lead = db.get_or_create_user(602, "tester602")["id"]
+        applicant = db.get_or_create_user(603, "tester603")["id"]
+        set_admission(602, "active")
+        personal = db.add_board(owner, "Источник")["id"]
+        route = db.add_board(owner, "Доска ОПИ")["id"]
+        department = save_structure(owner, "departments", None, {"name": "ОПИ", "lead_id": lead, "routing_board_id": route})
+        response, = await self.feed(603, text="/start")
+        self.assertEqual(response.reply_markup.inline_keyboard[0][0].callback_data, f"reg:organization:{department}")
+        await self.feed(603, callback=f"reg:organization:{department}")
+        response, = await self.feed(603, text="Синтетический Сотрудник")
+        self.assertIn("Дождись подтверждения", response.text)
+        update_employee(owner, applicant, status="active", role="employee", primary=department, additional=[])
+        task = db.add_task(owner, personal, None, "Синтетическое поручение", target_department_id=department, assignee_id=applicant)
+        other = db.add_task(owner, route, None, "Закрытое поручение")
+        responses = await self.feed(603, callback=f"task:view:{task['id']}")
+        self.assertIn("Синтетическое поручение", responses[0].text)
+        denied, = await self.feed(603, callback=f"task:view:{other['id']}")
+        self.assertTrue(denied.show_alert)
+        self.assertIn("Доска недоступна", (await self.feed(603, text=f"/start web_board_{route}"))[0].text)
+        set_admission(603, "disabled")
+        denied, = await self.feed(603, callback=f"task:view:{task['id']}")
+        self.assertIn("Доступ отключён", denied.text)
 
     async def test_navigation_edits_current_message_and_sends_for_older_buttons(self):
         telegram_id = 201

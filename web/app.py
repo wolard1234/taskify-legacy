@@ -8,7 +8,7 @@ from functools import wraps
 from hmac import compare_digest, digest
 from html import escape
 from secrets import token_urlsafe
-from sqlite3 import Error as DatabaseError
+from sqlite3 import Error as DatabaseError, IntegrityError
 from urllib.request import urlopen, Request
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -35,12 +35,15 @@ from database.db import (
     # tags
     get_tags, add_tag, delete_tag,
     # tasks
-    get_tasks_by_column, add_task, update_task, delete_task, InvalidAssignee,
+    get_tasks_by_column, get_task, add_task, update_task, delete_task, InvalidAssignee,
     # stats
     get_board_stats,
 )
 from database.access import redeem_challenge, resolve_session, revoke_session
 from database.migrations import require_schema
+from services.organization import (
+    admin_directory, department_reports, employee_scope, project_members, save_structure, set_board_scope, update_employee,
+)
 from settings import web_origin
 
 app = Flask(__name__)
@@ -145,7 +148,7 @@ def _valid_csrf():
 
 
 def _next_path(value):
-    return value if re.fullmatch(r"/\?board_id=[1-9][0-9]{0,17}", value) else "/"
+    return value if value == "/admin" or re.fullmatch(r"/\?board_id=[1-9][0-9]{0,17}", value) else "/"
 
 
 @app.after_request
@@ -170,7 +173,7 @@ def readiness():
 def login():
     lang = session.get("lang", "ru")
     next_path = _next_path(request.args.get("next", ""))
-    board_id = next_path.removeprefix("/?board_id=") if next_path != "/" else ""
+    board_id = next_path.removeprefix("/?board_id=") if next_path.startswith("/?board_id=") else ""
     bot_link = f"https://t.me/{BOT_USERNAME}" if re.fullmatch(r"[A-Za-z0-9_]+", BOT_USERNAME) else ""
     if bot_link and board_id:
         bot_link += f"?start=web_board_{board_id}"
@@ -209,6 +212,134 @@ def logout():
 
 # ── Board (Kanban) ────────────────────────────────────────────────────────────
 
+@app.get("/admin")
+@login_required
+def admin():
+    try:
+        directory = admin_directory(g.user["id"])
+    except PermissionError:
+        return "Доступ запрещён", 403
+    return render_template("organization.html", directory=directory)
+
+
+@app.get("/api/me")
+@app.get("/api/me/permissions")
+@login_required
+def api_me():
+    return jsonify(id=g.user["id"], **employee_scope(g.user["id"]))
+
+
+@app.get("/api/users")
+@login_required
+def api_users():
+    query = request.args.get("query", "").strip().casefold()
+    scope = request.args.get("scope", "")
+    if len(query) > 120:
+        return jsonify(error="Invalid query"), 400
+    if scope == "organization":
+        try:
+            candidates = [(person["id"], person["full_name"] or person["username"] or f"#{person['id']}")
+                          for person in admin_directory(g.user["id"])["employees"] if person["admission_status"] == "active"]
+        except PermissionError:
+            return jsonify(error="Forbidden"), 403
+    elif scope == "board":
+        board_id = request.args.get("board_id", type=int)
+        if board_id is None or not 0 < board_id < 2**63 or not user_can_edit_board(board_id, g.user["id"]):
+            return jsonify(error="Not found"), 404
+        candidates = get_board_assignees(board_id).items()
+    else:
+        return jsonify(error="Invalid scope"), 400
+    return jsonify([{"id": user_id, "label": label} for user_id, label in candidates
+                    if query in label.casefold() or query == f"#{user_id}"][:50])
+
+
+@app.get("/api/department-reports")
+@login_required
+def api_department_reports():
+    scope = employee_scope(g.user["id"])
+    if scope["role"] not in ("admin", "director") and not scope["leads"]:
+        return jsonify(error="Forbidden"), 403
+    return jsonify(department_reports(g.user["id"]))
+
+
+@app.get("/api/admin/registrations")
+@login_required
+def api_registrations():
+    try:
+        return jsonify([user for user in admin_directory(g.user["id"])["employees"] if user["admission_status"] == "pending"])
+    except PermissionError:
+        return jsonify(error="Forbidden"), 403
+
+
+@app.patch("/api/admin/users/<int:user_id>/status")
+@login_required
+def api_employee_status(user_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or user_id >= 2**63:
+        return jsonify(error="Invalid employee"), 400
+    try:
+        if not update_employee(g.user["id"], user_id, status=data.get("status"), role=data.get("role"),
+                               primary=data.get("primary_department_id"), additional=data.get("additional_department_ids")):
+            return jsonify(error="Not found"), 404
+    except PermissionError:
+        return jsonify(error="Forbidden"), 403
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    return jsonify(ok=True)
+
+
+@app.route("/api/<any(departments,projects):kind>", methods=["GET", "POST"])
+@app.patch("/api/<any(departments,projects):kind>/<int:resource_id>")
+@login_required
+def api_structure(kind, resource_id=None):
+    try:
+        if request.method == "GET":
+            return jsonify(admin_directory(g.user["id"])[kind])
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or (resource_id is not None and resource_id >= 2**63):
+            return jsonify(error="Invalid resource"), 400
+        saved = save_structure(g.user["id"], kind, resource_id, data)
+    except PermissionError:
+        return jsonify(error="Forbidden"), 403
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    except IntegrityError:
+        return jsonify(error="Название или доска уже используются"), 409
+    if saved is None:
+        return jsonify(error="Not found"), 404
+    return jsonify(id=saved), 201 if resource_id is None else 200
+
+
+@app.route("/api/projects/<int:project_id>/members", methods=["GET", "PUT"])
+@login_required
+def api_project_members(project_id):
+    if project_id >= 2**63:
+        return jsonify(error="Not found"), 404
+    data = request.get_json(silent=True) if request.method == "PUT" else None
+    if request.method == "PUT" and (not isinstance(data, dict) or data.get("user_id") is None or "role" not in data):
+        return jsonify(error="Invalid membership"), 400
+    try:
+        return jsonify(project_members(g.user["id"], project_id, **({"user_id": data["user_id"], "role": data["role"]} if data else {})))
+    except PermissionError:
+        return jsonify(error="Forbidden"), 403
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+
+
+@app.put("/api/boards/<int:board_id>/scope")
+@login_required
+def api_board_scope(board_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or board_id >= 2**63:
+        return jsonify(error="Invalid board"), 400
+    try:
+        set_board_scope(g.user["id"], board_id, data)
+    except PermissionError:
+        return jsonify(error="Forbidden"), 403
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    return jsonify(ok=True)
+
 @app.route("/")
 @login_required
 def board():
@@ -240,7 +371,7 @@ def board():
     for col in columns:
         columns_data.append({
             **col,
-            "tasks": get_tasks_by_column(active_board["id"], col["id"]),
+            "tasks": get_tasks_by_column(active_board["id"], col["id"], user["id"]),
         })
 
     # show board owner's tags when viewing a shared board
@@ -258,6 +389,8 @@ def board():
         shared_boards=shared_boards,
         active_board=active_board,
         is_owner=is_owner,
+        readonly=not user_can_edit_board(active_board["id"], user["id"]),
+        is_admin=employee_scope(user["id"])["role"] == "admin",
         columns=columns_data,
         column_templates=get_column_templates(user["id"], lang),
         tags=tags,
@@ -399,7 +532,7 @@ def api_get_columns(board_id):
 @login_required
 def api_add_column(board_id):
     user = get_current_user()
-    if not get_board(board_id, user["id"]):
+    if not user_can_edit_board(board_id, user["id"]):
         return jsonify({"error": "Not found"}), 404
     data = request.get_json(silent=True) or {}
     name = (data.get("name") or "").strip()
@@ -443,7 +576,7 @@ def api_update_column(col_id):
     data = request.get_json(silent=True) or {}
     # verify ownership via board
     board_id = session.get("active_board_id")
-    if not board_id or not get_board(board_id, user["id"]):
+    if not board_id or not user_can_edit_board(board_id, user["id"]):
         return jsonify({"error": "Forbidden"}), 403
     ok = update_column(col_id, board_id, **{k: v for k, v in data.items() if k in ("name", "position")})
     if ok:
@@ -456,7 +589,7 @@ def api_update_column(col_id):
 def api_delete_column(col_id):
     user = get_current_user()
     board_id = session.get("active_board_id")
-    if not board_id or not get_board(board_id, user["id"]):
+    if not board_id or not user_can_edit_board(board_id, user["id"]):
         return jsonify({"error": "Forbidden"}), 403
     cols = get_columns(board_id)
     if len(cols) <= 1:
@@ -468,6 +601,16 @@ def api_delete_column(col_id):
 
 
 # ── Task API ──────────────────────────────────────────────────────────────────
+
+@app.get("/api/tasks/<int:task_id>")
+@login_required
+def api_get_task(task_id):
+    task = get_task(task_id, g.user["id"]) if task_id < 2**63 else None
+    if task is None:
+        return jsonify(error="Not found"), 404
+    return jsonify({key: task[key] for key in (
+        "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "column_id", "col_name", "can_transition",
+    )})
 
 def notify_task_assignee(task, actor, previous_assignee=None):
     assignee_id = task["assignee_id"]
@@ -508,10 +651,13 @@ def api_add_task():
 
     board_id = data.get("board_id", session.get("active_board_id"))
     department_id = data.get("department_id")
+    target_department_id = data.get("target_department_id")
     column_id = data.get("column_id")
     if type(board_id) is not int or not 0 < board_id <= 2**63 - 1:
         return jsonify({"error": "Choose a board"}), 400
-    if department_id is not None and (type(department_id) is not int or not 0 < department_id <= 2**63 - 1):
+    if (department_id is not None and target_department_id is not None) or any(
+        value is not None and (type(value) is not int or not 0 < value < 2**63) for value in (department_id, target_department_id)
+    ):
         return task_validation_error(InvalidDepartment("Department unavailable"))
     if column_id is not None and (type(column_id) is not int or not 0 < column_id <= 2**63 - 1):
         return jsonify({"error": "Choose a column on this board"}), 400
@@ -528,13 +674,14 @@ def api_add_task():
             priority=data.get("priority", "medium"),
             assignee_id=data.get("assignee_id"),
             department_id=department_id,
+            target_department_id=target_department_id,
         )
     except PermissionError:
         return jsonify({"error": "Forbidden"}), 403
     except ValueError as error:
         return task_validation_error(error)
     notify_task_assignee(task, user)
-    task["can_open_board"] = task["board_id"] == board_id or user_can_edit_board(task["board_id"], user["id"])
+    task["can_open_board"] = get_board(task["board_id"], user["id"]) is not None
     return jsonify(task), 201
 
 
@@ -633,16 +780,19 @@ def api_get_members(board_id):
 @app.route("/api/boards/<int:board_id>/members", methods=["POST"])
 @login_required
 def api_add_member(board_id):
-    """Invite user by @username. Body: { username: "@nickname" }"""
     user = get_current_user()
     b = get_board(board_id, user["id"])
     if not b or b["user_id"] != user["id"]:
         return jsonify({"error": "Forbidden"}), 403
-    data = request.get_json(silent=True) or {}
-    uname = (data.get("username") or "").strip()
-    if not uname:
-        return jsonify({"error": "username required"}), 400
-    member = add_board_member(board_id, uname)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="Invalid invitation"), 400
+    recipient_id, uname, role = data.get("user_id"), data.get("username", ""), data.get("role", "editor")
+    if role not in ("editor", "viewer") or (recipient_id is None and (not isinstance(uname, str) or not uname.strip())) or (
+        recipient_id is not None and (type(recipient_id) is not int or not 0 < recipient_id < 2**63)
+    ):
+        return jsonify(error="Invalid invitation"), 400
+    member = add_board_member(board_id, uname, user_id=recipient_id, role=role)
     if not member:
         err_msg = "Пользователь не найден или уже участник" if "ru" in session.get("lang", "ru") else "User not found or already a member"
         return jsonify({"error": err_msg}), 400
@@ -650,10 +800,11 @@ def api_add_member(board_id):
     board_url = f"{WEB_URL}/?board_id={board_id}"
     inviter = escape(user.get("username") or "User")
     board_name = escape(b["name"])
+    access = "Теперь вы можете редактировать задачи на этой доске." if role == "editor" else "Доска доступна для просмотра."
     msg = (
         f"📋 <b>Вас добавили в доску «{board_name}»</b>\n\n"
         f"Пригласил: @{inviter}\n"
-        f"Теперь вы можете редактировать задачи на этой доске.\n\n"
+        f"{access}\n\n"
         f"🔗 <a href=\"{escape(board_url, quote=True)}\">Открыть доску</a>"
     )
     # Telegram rejects localhost URLs in inline keyboards,
@@ -669,7 +820,7 @@ def api_add_member(board_id):
     if recipient and recipient["admission_status"] == "active":
         notify_telegram(member["telegram_id"], msg, markup)
 
-    return jsonify(member), 201
+    return jsonify({key: member[key] for key in ("id", "user_id", "username", "role")}), 201
 
 
 @app.route("/api/boards/<int:board_id>/members/<int:member_user_id>", methods=["DELETE"])

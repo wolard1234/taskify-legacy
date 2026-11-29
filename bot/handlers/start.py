@@ -11,24 +11,17 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from bot.login import send_login
 from bot.navigation import back_to_menu_kb, respond
 from database.db import (
-    get_board, get_board_stats, get_or_create_user, get_registration_departments,
+    get_board, get_or_create_user, get_registration_departments,
     record_telegram_message, register_user,
 )
+from services.organization import department_reports, employee_scope
 
 router = Router()
-ROLES = {"employee": "Сотрудник", "lead": "Лид отдела", "admin": "Администратор"}
+ROLES = {"employee": "Сотрудник", "lead": "Лид отдела", "admin": "Администратор", "director": "Руководитель ЦККО"}
 
 
 class Registration(StatesGroup):
     full_name = State()
-
-
-def role_for(user: dict, departments: list[dict]) -> str:
-    if user["is_admin"]:
-        return "admin"
-    if any(department["department_lead_id"] == user["id"] for department in departments):
-        return "lead"
-    return "employee"
 
 
 def main_menu_kb(user: dict) -> InlineKeyboardMarkup:
@@ -46,10 +39,10 @@ def main_menu_kb(user: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Мой профиль", callback_data="menu:profile"),
         ],
     ]
-    role = role_for(user, get_registration_departments())
-    if role != "employee":
+    scope = employee_scope(user["id"])
+    if scope["role"] in ("admin", "director") or scope["leads"]:
         rows.append([InlineKeyboardButton(
-            text="Все отделы" if role == "admin" else "Мои отделы",
+            text="Все отделы" if scope["role"] in ("admin", "director") else "Мои отделы",
             callback_data="menu:departments",
         )])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -82,7 +75,9 @@ async def registration_gate(handler, event: Message | CallbackQuery, data: dict)
         return await handler(event, data)
 
     state: FSMContext = data["state"]
-    if user["admission_status"] == "disabled" or (user["full_name"] and user["department_id"] is not None):
+    if user["admission_status"] == "disabled" or (user["full_name"] and (
+        user["department_id"] is not None or user["requested_department_id"] is not None
+    )):
         await state.clear()
         notice = ("Доступ отключён. Обратись к администратору." if user["admission_status"] == "disabled"
                   else "Заявка отправлена. Дождись подтверждения администратора.")
@@ -101,8 +96,8 @@ async def registration_gate(handler, event: Message | CallbackQuery, data: dict)
             ):
                 await message.answer("Введи фамилию и имя, а также отчество, если есть. Например: Иванов Иван Иванович.")
                 return
-            department_id = (await state.get_data())["department_id"]
-            if register_user(user["id"], department_id, full_name):
+            selected = await state.get_data()
+            if register_user(user["id"], selected["department_id"], full_name, legacy=selected.get("legacy", True)):
                 await state.clear()
                 await message.answer("Заявка отправлена. Дождись подтверждения администратора.")
                 return
@@ -110,9 +105,9 @@ async def registration_gate(handler, event: Message | CallbackQuery, data: dict)
 
     departments = get_registration_departments()
     if isinstance(event, CallbackQuery):
-        department = next((entry for entry in departments if event.data == f"reg:department:{entry['id']}"), None)
+        department = next((entry for entry in departments if event.data == registration_callback(entry)), None)
         if department:
-            await state.set_data({"department_id": department["id"]})
+            await state.set_data({"department_id": department["id"], "legacy": bool(department["legacy"])})
             await state.set_state(Registration.full_name)
             await event.answer()
             await respond(
@@ -132,9 +127,13 @@ async def registration_gate(handler, event: Message | CallbackQuery, data: dict)
         await respond(event, "Отделы ещё не настроены. Обратись к администратору и попробуй /start позже.")
         return
     await respond(event, "Чтобы начать работу, выбери свой отдел:", reply_markup=InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text=entry["name"], callback_data=f"reg:department:{entry['id']}")]
+        inline_keyboard=[[InlineKeyboardButton(text=entry["name"], callback_data=registration_callback(entry))]
                          for entry in departments],
     ))
+
+
+def registration_callback(entry):
+    return f"reg:{'department' if entry['legacy'] else 'organization'}:{entry['id']}"
 
 
 @router.message(CommandStart())
@@ -159,12 +158,18 @@ async def cb_menu_main(call: CallbackQuery, state: FSMContext, user: dict):
 
 @router.callback_query(F.data == "menu:profile")
 async def cb_menu_profile(call: CallbackQuery, user: dict):
-    departments = get_registration_departments()
-    department = next((entry["name"] for entry in departments if entry["id"] == user["department_id"]), "Недоступен")
+    scope = employee_scope(user["id"])
+    departments = scope["departments"]
+    if departments:
+        department = ", ".join(entry["name"] + (" (основной)" if entry["is_primary"] else "") for entry in departments)
+    else:
+        department = next((entry["name"] for entry in get_registration_departments()
+                           if entry["legacy"] and entry["id"] == user["department_id"]), "Недоступен")
+    role = "lead" if scope["role"] == "employee" and scope["leads"] else scope["role"]
     await respond(
         call,
         f"<b>Мой профиль</b>\n\nФИО: {escape(user['full_name'])}\n"
-        f"Отдел: {escape(department)}\nРоль: {ROLES[role_for(user, departments)]}",
+        f"Отделы: {escape(department)}\nРоль: {ROLES.get(role, 'Недоступна')}",
         parse_mode="HTML",
         reply_markup=back_to_menu_kb(),
     )
@@ -173,17 +178,13 @@ async def cb_menu_profile(call: CallbackQuery, user: dict):
 
 @router.callback_query(F.data == "menu:departments")
 async def cb_menu_departments(call: CallbackQuery, user: dict):
-    departments = get_registration_departments()
-    role = role_for(user, departments)
-    if role == "employee":
+    scope = employee_scope(user["id"])
+    if not (scope["role"] in ("admin", "director") or scope["leads"]):
         await call.answer("Раздел доступен лидам и администраторам.", show_alert=True)
         return
-    if role == "lead":
-        departments = [entry for entry in departments if entry["department_lead_id"] == user["id"]]
     lines = []
-    for entry in departments:
-        stats = get_board_stats(entry["id"])
-        lines.append(f"<b>{escape(entry['name'])}</b>: активных — {stats['total'] - stats['done']}, готово — {stats['done']}")
+    for entry in department_reports(user["id"]):
+        lines.append(f"<b>{escape(entry['name'])}</b>: активных — {entry['total'] - entry['done']}, готово — {entry['done']}")
     await respond(
         call,
         "\n".join(lines) if lines else "Отделы ещё не настроены.",

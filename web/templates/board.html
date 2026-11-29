@@ -15,8 +15,7 @@
 </svg>
 
 <!-- ── Sidebar ──────────────────────────────────────────────────────────────── -->
-<aside class="sidebar{% if readonly|default(false) %} collapsed{% endif %}" id="sidebar">
-  {% if not readonly|default(false) %}
+<aside class="sidebar" id="sidebar">
   <div class="sidebar-header">
     <div class="sidebar-logo">
       <span class="sidebar-brand">ЦККО</span>
@@ -63,6 +62,10 @@
   </nav>
   {% endif %}
 
+  {% if is_admin %}
+  <div class="sidebar-divider"></div>
+  <a class="board-nav-item" href="{{ url_for('admin') }}">{{ 'Сотрудники и доступ' if lang == 'ru' else 'Employees and access' }}</a>
+  {% endif %}
   <div class="sidebar-divider"></div>
   <div class="sidebar-section-label">{{ 'Теги' if lang == 'ru' else 'Tags' }}</div>
 
@@ -103,7 +106,6 @@
     </button>
     </form>
   </div>
-  {% endif %}{# end not readonly #}
 </aside>
 <div class="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true"></div>
 
@@ -112,12 +114,10 @@
 
   <!-- Topbar -->
   <header class="topbar">
-    {% if not readonly|default(false) %}
     <button class="topbar-menu-btn" id="sidebar-open" aria-controls="sidebar" aria-expanded="false"
             title="{{ 'Меню досок' if lang == 'ru' else 'Board menu' }}">
       <svg width="20" height="20" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 6h16M4 12h16M4 18h16"/></svg>
     </button>
-    {% endif %}
     <div class="topbar-board-info">
       <span class="topbar-board-dot" style="background:{{ active_board.color }}"></span>
       <h1 class="topbar-board-name">{{ active_board.name }}</h1>
@@ -550,7 +550,7 @@
         <p class="share-section-desc">{{ 'Пригласите утверждённого сотрудника по @username.' if lang == 'ru' else 'Invite an approved employee by @username.' }}</p>
 
         <div class="share-invite-row">
-          <input type="text" class="form-input" id="invite-username" placeholder="@username" style="flex:1"/>
+          <input type="text" class="form-input" id="invite-username" aria-label="ID / @username" placeholder="#ID / @username" style="flex:1"/>
           <button class="btn-primary btn-sm" id="invite-btn">{{ 'Пригласить' if lang == 'ru' else 'Invite' }}</button>
         </div>
 

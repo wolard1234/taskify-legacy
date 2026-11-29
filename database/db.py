@@ -6,6 +6,8 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from services.permissions import BOARD_EDIT, BOARD_READ, TASK_READ, TASK_TRANSITION, organization_role
+
 DB_PATH = os.getenv("TASKIFY_DB_PATH") or os.path.join(os.path.dirname(__file__), "taskify.db")
 
 DEFAULT_COLUMNS = [
@@ -74,15 +76,15 @@ def get_user_by_id(user_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-def register_user(user_id: int, department_id: int, full_name: str) -> bool:
+def register_user(user_id: int, department_id: int, full_name: str, *, legacy=True) -> bool:
     with closing(get_connection()) as conn, conn:
-        result = conn.execute(
-            """UPDATE users SET department_id = ?, full_name = ?
-               WHERE id = ? AND admission_status = 'pending' AND (full_name = '' OR department_id IS NULL)
-                 AND EXISTS (SELECT 1 FROM boards WHERE id = ? AND department_lead_id IS NOT NULL)""",
-            (department_id, full_name, user_id, department_id),
-        )
-        return result.rowcount == 1
+        field, source = ("department_id", "boards WHERE id = ? AND department_lead_id IS NOT NULL AND NOT EXISTS "
+                         "(SELECT 1 FROM departments WHERE routing_board_id = boards.id)") if legacy else (
+                             "requested_department_id", "departments WHERE id = ? AND org_id = 1")
+        return conn.execute(f"""UPDATE users SET {field} = ?, full_name = ?
+            WHERE id = ? AND admission_status = 'pending'
+                AND (full_name = '' OR (department_id IS NULL AND requested_department_id IS NULL))
+                AND EXISTS (SELECT 1 FROM {source})""", (department_id, full_name, user_id, department_id)).rowcount == 1
 
 
 # ── Boards ────────────────────────────────────────────────────────────────────
@@ -100,28 +102,10 @@ def get_boards(user_id: int) -> list[dict]:
 
 
 def get_board(board_id: int, user_id: int) -> dict | None:
-    """Get board if user is owner OR member."""
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM boards WHERE id = ?", (board_id,))
-    row = cur.fetchone()
-    if not row:
-        conn.close()
-        return None
-    board = dict(row)
-    if board["user_id"] == user_id:
-        conn.close()
-        return board
-    # check membership
-    cur.execute(
-        "SELECT id FROM board_members WHERE board_id = ? AND user_id = ?",
-        (board_id, user_id),
-    )
-    if cur.fetchone():
-        conn.close()
-        return board
-    conn.close()
-    return None
+    with closing(get_connection()) as conn:
+        row = conn.execute(f"""SELECT scoped_board.* FROM boards scoped_board JOIN users actor ON actor.id = ?
+            WHERE scoped_board.id = ? AND actor.admission_status = 'active' AND {BOARD_READ}""", (user_id, board_id)).fetchone()
+        return dict(row) if row else None
 
 
 def add_board(user_id: int, name: str, color: str = "#5b6af0", *, columns: list[str] | None = None) -> dict:
@@ -175,7 +159,7 @@ def get_board_members(board_id: int) -> list[dict]:
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
-        """SELECT bm.*, u.username, u.telegram_id
+        """SELECT bm.*, u.username
            FROM board_members bm
            JOIN users u ON bm.user_id = u.id
            WHERE bm.board_id = ?
@@ -187,16 +171,12 @@ def get_board_members(board_id: int) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def add_board_member(board_id: int, username: str) -> dict | None:
-    """Invite a user by @username. Returns member dict or None if user not found."""
+def add_board_member(board_id: int, username: str = "", *, user_id=None, role="editor") -> dict | None:
     conn = get_connection()
     cur = conn.cursor()
-    # strip leading @ if present
-    clean = username.lstrip("@").strip()
-    if not clean:
-        conn.close()
-        return None
-    cur.execute("SELECT id FROM users WHERE username = ? COLLATE NOCASE AND admission_status = 'active' LIMIT 2", (clean,))
+    cur.execute("BEGIN IMMEDIATE")
+    key, value = ("id", user_id) if user_id is not None else ("username", username.lstrip("@").strip())
+    cur.execute(f"SELECT id FROM users WHERE {key} = ? COLLATE NOCASE AND admission_status = 'active' LIMIT 2", (value,))
     rows = cur.fetchall()
     if len(rows) != 1:
         conn.close()
@@ -210,8 +190,8 @@ def add_board_member(board_id: int, username: str) -> dict | None:
         return None  # can't add owner as member
     try:
         cur.execute(
-            "INSERT INTO board_members (board_id, user_id) VALUES (?, ?)",
-            (board_id, target_user_id),
+            "INSERT INTO board_members (board_id, user_id, role) VALUES (?, ?, ?)",
+            (board_id, target_user_id, role),
         )
         conn.commit()
     except sqlite3.IntegrityError:
@@ -241,10 +221,6 @@ def remove_board_member(board_id: int, member_user_id: int) -> bool:
     if changed:
         cur.execute("UPDATE boards SET department_lead_id = NULL WHERE id = ? AND department_lead_id = ?",
                     (board_id, member_user_id))
-        cur.execute(
-            "UPDATE tasks SET assignee_id = NULL WHERE board_id = ? AND assignee_id = ?",
-            (board_id, member_user_id),
-        )
     conn.commit()
     conn.close()
     return changed
@@ -255,12 +231,11 @@ def get_boards_shared_with_user(user_id: int) -> list[dict]:
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
-        """SELECT b.*, bm.role, u.username as owner_name
-           FROM board_members bm
-           JOIN boards b ON bm.board_id = b.id
-           JOIN users u ON b.user_id = u.id
-           WHERE bm.user_id = ?
-           ORDER BY b.name ASC""",
+        f"""SELECT scoped_board.*, u.username AS owner_name,
+            CASE WHEN {BOARD_EDIT} THEN 'editor' ELSE 'viewer' END AS role FROM boards scoped_board
+            JOIN users u ON u.id = scoped_board.user_id JOIN users actor ON actor.id = ?
+            WHERE actor.admission_status = 'active' AND scoped_board.user_id != actor.id AND {BOARD_READ}
+            ORDER BY scoped_board.name, scoped_board.id""",
         (user_id,),
     )
     rows = cur.fetchall()
@@ -269,26 +244,30 @@ def get_boards_shared_with_user(user_id: int) -> list[dict]:
 
 
 def user_can_edit_board(board_id: int, user_id: int) -> bool:
-    """Check if user is owner or member of a board."""
     with closing(get_connection()) as conn:
         return _board_has_editor(conn, board_id, user_id)
 
 
 def _board_has_editor(conn, board_id, user_id):
     return conn.execute(
-        """SELECT 1 FROM boards WHERE id = ? AND (
-               user_id = ? OR EXISTS (
-                   SELECT 1 FROM board_members WHERE board_id = boards.id AND user_id = ?
-               )
-           )""",
-        (board_id, user_id, user_id),
+        f"""SELECT 1 FROM boards scoped_board JOIN users actor ON actor.id = ?
+            WHERE scoped_board.id = ? AND actor.admission_status = 'active' AND {BOARD_EDIT}""",
+        (user_id, board_id),
     ).fetchone() is not None
 
 
 BOARD_RECIPIENTS = """
     SELECT id AS board_id, user_id, 0 AS manual_staff, 0 AS registered_staff FROM boards
     UNION ALL SELECT board_id, user_id, department_staff, 0 FROM board_members
-    UNION ALL SELECT department_id, id, 0, 1 FROM users WHERE department_id IS NOT NULL
+    UNION ALL SELECT u.department_id, u.id, 0, 1 FROM users u WHERE u.department_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM departments d WHERE d.routing_board_id = u.department_id)
+    UNION ALL SELECT b.id, dm.user_id, 0, 1 FROM department_members dm
+        JOIN departments d ON d.id = dm.department_id JOIN boards b ON (b.department_id = d.id OR b.id = d.routing_board_id)
+    UNION ALL SELECT routing_board_id, lead_id, 1, 0 FROM departments WHERE routing_board_id IS NOT NULL AND lead_id IS NOT NULL
+    UNION ALL SELECT b.id, pm.user_id, 0, 0 FROM boards b JOIN projects p ON p.id = b.project_id
+        JOIN project_members pm ON pm.project_id = p.id WHERE b.visibility = 'project' AND p.archived_at IS NULL
+    UNION ALL SELECT b.id, p.owner_id, 0, 0 FROM boards b JOIN projects p ON p.id = b.project_id
+        WHERE b.visibility = 'project' AND p.archived_at IS NULL
 """
 
 
@@ -313,7 +292,9 @@ def get_departments(owner_id: int, viewer_id: int) -> dict:
 def get_registration_departments() -> list[dict]:
     with closing(get_connection()) as conn:
         return [dict(row) for row in conn.execute(
-            """SELECT id, name, department_lead_id FROM boards WHERE department_lead_id IS NOT NULL
+            """SELECT id, name, lead_id AS department_lead_id, 0 AS legacy FROM departments WHERE org_id = 1
+               UNION ALL SELECT id, name, department_lead_id, 1 FROM boards b WHERE department_lead_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM departments WHERE routing_board_id = b.id)
                ORDER BY name COLLATE NOCASE, id"""
         )]
 
@@ -327,14 +308,28 @@ def _departments(conn, owner_id, viewer_id):
                    (r.user_id = b.department_lead_id OR r.manual_staff) AS configured_staff
             FROM boards b JOIN ({BOARD_RECIPIENTS}) r ON r.board_id = b.id
             JOIN users u ON u.id = r.user_id
-            WHERE b.user_id = ? AND b.department_lead_id IS NOT NULL AND u.admission_status = 'active'
+             WHERE b.user_id = ? AND b.department_lead_id IS NOT NULL AND u.admission_status = 'active'
+               AND NOT EXISTS (SELECT 1 FROM departments WHERE routing_board_id = b.id)
               AND (r.user_id = b.department_lead_id OR r.manual_staff OR r.registered_staff)
             ORDER BY b.position, b.id, u.username, u.id""", (owner_id,),
     ):
         department = departments.setdefault(row["board_id"], {"name": row["name"], "lead_id": row["lead_id"], "staff": {}})
         department["staff"][row["user_id"]] = _assignee_label(row)
         team_member = team_member or (row["user_id"] == viewer_id and row["configured_staff"])
-    return departments if team_member else {}
+    if not team_member:
+        departments.clear()
+    if organization_role(conn, viewer_id) in ("admin", "director") or conn.execute("""SELECT 1 FROM users u
+        WHERE u.id = ? AND u.admission_status = 'active' AND (EXISTS (SELECT 1 FROM department_members WHERE user_id = u.id)
+        OR EXISTS (SELECT 1 FROM departments WHERE lead_id = u.id))""", (viewer_id,)).fetchone():
+        for row in conn.execute("""SELECT d.id, d.routing_board_id, d.name, d.lead_id, u.id AS user_id, u.username, u.full_name
+            FROM departments d JOIN users u ON u.admission_status = 'active' AND (u.id = d.lead_id OR EXISTS (
+                SELECT 1 FROM department_members dm WHERE dm.department_id = d.id AND dm.user_id = u.id))
+            WHERE d.org_id = 1 AND d.routing_board_id IS NOT NULL ORDER BY d.name, d.id, u.id"""):
+            department = departments.setdefault(row["routing_board_id"], {
+                "name": row["name"], "lead_id": row["lead_id"], "staff": {}, "department_id": row["id"],
+            })
+            department["staff"][row["user_id"]] = _assignee_label(row)
+    return departments
 
 
 def update_department(board_id: int, owner_id: int, lead_id: int | None, staff_ids: set[int]) -> bool:
@@ -609,13 +604,15 @@ TASKS_WITH_SENDER = """
 """
 
 
-def get_tasks_by_column(board_id: int, column_id: int) -> list[dict]:
+def get_tasks_by_column(board_id: int, column_id: int, user_id: int) -> list[dict]:
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
-        TASKS_WITH_SENDER + """WHERE t.board_id = ? AND t.column_id = ?
+        TASKS_WITH_SENDER + f"""JOIN boards scoped_board ON scoped_board.id = t.board_id
+           JOIN users actor ON actor.id = ? AND actor.admission_status = 'active'
+           WHERE t.board_id = ? AND t.column_id = ? AND {BOARD_READ}
            ORDER BY t.position ASC, t.created_at DESC""",
-        (board_id, column_id),
+        (user_id, board_id, column_id),
     )
     rows = cur.fetchall()
     conn.close()
@@ -633,7 +630,8 @@ def get_all_tasks_for_user(user_id: int) -> list[dict]:
            FROM tasks t
            LEFT JOIN columns c ON t.column_id = c.id
            LEFT JOIN boards b ON t.board_id = b.id
-           WHERE COALESCE(t.assignee_id, t.user_id) = ?
+           JOIN users actor ON actor.id = ? AND actor.admission_status = 'active'
+           WHERE actor.id IN (t.assignee_id, t.user_id)
            ORDER BY t.board_id, c.position, c.id, t.position, t.created_at DESC, t.id""",
         (user_id,),
     )
@@ -696,20 +694,29 @@ def add_task(
     assignee_id: int | None = None,
     *,
     department_id: int | None = None,
+    target_department_id: int | None = None,
 ) -> dict:
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         if not _board_has_editor(conn, board_id, user_id):
             raise PermissionError("Board access required")
-        if department_id is not None:
-            owner_id = conn.execute("SELECT user_id FROM boards WHERE id = ?", (board_id,)).fetchone()["user_id"]
-            department = _departments(conn, owner_id, user_id).get(department_id)
+        source = conn.execute("""SELECT b.user_id, b.project_id, COALESCE(d.id, b.department_id) AS department_id
+            FROM boards b LEFT JOIN departments d ON d.routing_board_id = b.id WHERE b.id = ?""", (board_id,)).fetchone()
+        origin_board_id = origin_project_id = None
+        responsible_department_id = source["department_id"]
+        if target_department_id is not None or department_id is not None:
+            departments = _departments(conn, source["user_id"], user_id)
+            if target_department_id is not None:
+                department_id = next((key for key, entry in departments.items() if entry.get("department_id") == target_department_id), None)
+            department = departments.get(department_id)
             if department is None:
                 raise InvalidDepartment("Department or assignee unavailable")
             assignee_id = department["lead_id"] if assignee_id is None else assignee_id
             if type(assignee_id) is not int or assignee_id not in department["staff"]:
                 raise InvalidDepartment("Department or assignee unavailable")
+            origin_board_id, origin_project_id = board_id, source["project_id"]
             board_id = department_id
+            responsible_department_id = department.get("department_id")
             column_id = None
         else:
             _check_assignee(conn, board_id, assignee_id)
@@ -725,11 +732,13 @@ def add_task(
             raise ValueError("Choose a column on this board")
         cur = conn.execute(
             """INSERT INTO tasks
-               (user_id, board_id, column_id, title, description, tag_id, deadline, priority, assignee_id, assigned_by_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (user_id, board_id, column_id, title, description, tag_id, deadline, priority, assignee_id, assigned_by_id,
+                department_id, origin_board_id, origin_project_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 user_id, board_id, column_id, title, description, tag_id, deadline, priority,
                 assignee_id, user_id if assignee_id is not None else None,
+                responsible_department_id, origin_board_id, origin_project_id,
             ),
         )
         task_id = cur.lastrowid
@@ -745,12 +754,14 @@ def get_task(task_id: int, user_id: int) -> dict | None:
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
-        """SELECT t.*, c.name AS col_name, b.name AS board_name
+        f"""SELECT t.*, c.name AS col_name, scoped_board.name AS board_name,
+                  CASE WHEN {TASK_TRANSITION} THEN 1 ELSE 0 END AS can_transition
            FROM tasks t
            LEFT JOIN columns c ON c.id = t.column_id
-           LEFT JOIN boards b ON b.id = t.board_id
-           WHERE t.id = ? AND COALESCE(t.assignee_id, t.user_id) = ?""",
-        (task_id, user_id),
+           LEFT JOIN boards scoped_board ON t.board_id = scoped_board.id
+           JOIN users actor ON actor.id = ? AND actor.admission_status = 'active'
+           WHERE t.id = ? AND {TASK_READ}""",
+        (user_id, task_id),
     )
     row = cur.fetchone()
     conn.close()
@@ -766,11 +777,29 @@ def update_task(task_id: int, user_id: int, fields: dict, *, tag_ids=None):
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         original = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        if original is None or not _board_has_editor(conn, original["board_id"], user_id):
+        if original is None:
             return None, None
+        board_editor = _board_has_editor(conn, original["board_id"], user_id)
+        lead = None
+        if not board_editor:
+            if (updates.keys() != {"assignee_id"} or tag_ids is not None or organization_role(conn, user_id) is None
+                    or user_id not in (original["user_id"], original["assignee_id"], original["assigned_by_id"])):
+                return None, None
+            lead = conn.execute("SELECT id FROM departments WHERE id = ? AND lead_id = ?",
+                                (original["department_id"], user_id)).fetchone()
+            if lead is None:
+                return None, None
         if "assignee_id" in updates:
             assignee_id = updates["assignee_id"]
-            _check_assignee(conn, original["board_id"], assignee_id)
+            if lead is not None:
+                if type(assignee_id) is not int or not 0 < assignee_id < 2**63 or not conn.execute("""SELECT 1 FROM users u
+                    WHERE u.id = ? AND u.admission_status = 'active' AND (u.id = ? OR EXISTS (
+                        SELECT 1 FROM department_members WHERE department_id = ? AND user_id = u.id))""",
+                    (assignee_id, user_id, lead["id"]),
+                ).fetchone():
+                    raise InvalidAssignee("Choose an eligible assignee")
+            else:
+                _check_assignee(conn, original["board_id"], assignee_id)
             if assignee_id is not None and assignee_id != original["assignee_id"]:
                 updates["assigned_by_id"] = user_id
         if "column_id" in updates:
@@ -793,8 +822,11 @@ def move_task(task_id: int, user_id: int, column_id: int) -> bool:
     """Advance a task only to the next column on its board."""
     with closing(get_connection()) as conn, conn:
         cur = conn.execute(
-            """UPDATE tasks SET column_id = ?
-               WHERE id = ? AND COALESCE(assignee_id, user_id) = ?
+            f"""UPDATE tasks SET column_id = ?
+               WHERE id = ? AND EXISTS (SELECT 1 FROM users actor
+                    LEFT JOIN boards scoped_board ON scoped_board.id = tasks.board_id
+                    JOIN tasks t ON t.id = tasks.id
+                    WHERE actor.id = ? AND actor.admission_status = 'active' AND {TASK_TRANSITION})
                  AND ? = (
                    SELECT target.id FROM columns AS target
                    LEFT JOIN columns AS source ON source.id = tasks.column_id AND source.board_id = tasks.board_id
@@ -810,7 +842,8 @@ def move_task(task_id: int, user_id: int, column_id: int) -> bool:
 def delete_task(task_id: int, user_id: int) -> bool:
     conn = get_connection()
     cur = conn.cursor()
-    cur.execute("DELETE FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id))
+    cur.execute("""DELETE FROM tasks WHERE id = ? AND user_id = ? AND EXISTS (
+        SELECT 1 FROM users WHERE id = tasks.user_id AND admission_status = 'active')""", (task_id, user_id))
     changed = cur.rowcount > 0
     conn.commit()
     conn.close()

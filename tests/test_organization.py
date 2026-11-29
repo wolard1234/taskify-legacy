@@ -1,0 +1,128 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from database import db
+from database.access import set_admission
+from database.migrations import migrate
+from tests.support import sign_in
+from web.app import app
+
+
+class OrganizationTests(TestCase):
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(db, "DB_PATH", Path(directory) / "organization.sqlite"))
+        self.enterContext(patch.dict(app.config, SECRET_KEY="synthetic-tests-only-" * 2))
+        self.enterContext(patch("web.app.notify_telegram"))
+        migrate()
+        self.users = {name: db.get_or_create_user(9000 + i, name)["id"] for i, name in enumerate(
+            ("admin", "director", "opi_lead", "oiko_lead", "om_lead", "oa_lead", "operator", "analyst", "applicant"), start=1
+        )}
+        for i in range(1, 9):
+            set_admission(9000 + i, "active", admin=i == 1)
+        self.client = app.test_client()
+        sign_in(self.client, self.users["admin"])
+        db.add_board(self.users["admin"], "Личная доска администратора")
+        self.departments = {}
+        self.routes = {}
+        for name, lead in zip(("ОПИ", "ОИКО", "ОМ", "ОА"), ("opi_lead", "oiko_lead", "om_lead", "oa_lead")):
+            self.routes[name] = db.add_board(self.users["admin"], f"Работа {name}")["id"]
+            response = self.client.post("/api/departments", json={
+                "name": name, "lead_id": self.users[lead], "routing_board_id": self.routes[name],
+            })
+            self.assertEqual(response.status_code, 201, response.json)
+            self.departments[name] = response.json["id"]
+        for name, primary, additional, role in (
+            ("director", None, [], "director"), ("operator", "ОПИ", ["ОМ"], "employee"), ("analyst", "ОИКО", [], "employee"),
+        ):
+            self.assertEqual(self.save_employee(name, "active", primary, additional, role).status_code, 200)
+
+    def save_employee(self, name, status, primary=None, additional=(), role="employee"):
+        return self.client.patch(f"/api/admin/users/{self.users[name]}/status", json={
+            "status": status, "role": role, "primary_department_id": self.departments.get(primary),
+            "additional_department_ids": [self.departments[name] for name in additional],
+        })
+
+    def test_registration_and_membership_do_not_grant_board_access(self):
+        applicant = self.users["applicant"]
+        self.assertTrue(db.register_user(applicant, self.departments["ОА"], "Синтетический Сотрудник", legacy=False))
+        pending = self.client.get("/api/admin/registrations").json
+        self.assertEqual(pending[0]["requested_department_id"], self.departments["ОА"])
+        self.assertEqual(self.client.get("/admin").status_code, 200)
+        self.assertEqual(self.save_employee("applicant", "active", "ОИКО", ["ОМ"]).status_code, 200)
+        approved = app.test_client()
+        sign_in(approved, applicant)
+        self.assertEqual([row["name"] for row in approved.get("/api/me").json["departments"]], ["ОИКО", "ОМ"])
+        self.assertEqual(approved.get(f"/api/boards/{self.routes['ОМ']}/columns").status_code, 404)
+        self.assertEqual(approved.get(f"/api/users?scope=board&board_id={self.routes['ОМ']}").status_code, 404)
+        self.assertEqual(approved.get("/api/users?scope=organization").status_code, 403)
+        self.assertEqual(approved.get("/admin").status_code, 403)
+        self.assertEqual(self.save_employee("applicant", "disabled", "ОИКО", ["ОМ"]).status_code, 200)
+        self.assertEqual(approved.get("/api/me").status_code, 401)
+
+    def test_department_routing_only_grants_task_access_and_preserves_origin(self):
+        operator, lead, analyst = (self.users[name] for name in ("operator", "oiko_lead", "analyst"))
+        board = db.add_board(operator, "Источник")
+        route = self.routes["ОИКО"]
+        other = db.add_task(self.users["admin"], route, None, "Не назначено")
+        sign_in(self.client, operator)
+        response = self.client.post("/api/tasks", json={
+            "title": "Маршрут", "board_id": board["id"], "target_department_id": self.departments["ОИКО"],
+        })
+        self.assertEqual(response.status_code, 201, response.json)
+        task = response.json
+        self.assertEqual((task["department_id"], task["origin_board_id"], task["assignee_id"]),
+                         (self.departments["ОИКО"], board["id"], lead))
+        self.assertFalse(task["can_open_board"])
+        self.assertEqual(self.client.get(f"/api/tasks/{task['id']}").status_code, 200)
+        self.assertIsNone(db.get_task(other["id"], operator))
+        sign_in(self.client, lead)
+        self.assertEqual(self.client.get(f"/api/tasks/{task['id']}").status_code, 200)
+        self.assertIsNone(db.get_board(route, lead))
+        self.assertEqual([row["name"] for row in self.client.get("/api/department-reports").json], ["ОИКО"])
+        sign_in(self.client, analyst)
+        self.assertEqual(self.client.get(f"/api/tasks/{task['id']}").status_code, 404)
+        self.assertEqual(self.client.get("/api/department-reports").status_code, 403)
+        self.assertIsNone(db.get_task(task["id"], analyst))
+        sign_in(self.client, self.users["director"])
+        self.assertEqual(len(self.client.get("/api/department-reports").json), 4)
+        self.assertEqual(self.client.get(f"/api/tasks/{task['id']}").status_code, 404)
+        sign_in(self.client, lead)
+        self.assertEqual(self.client.patch(f"/api/tasks/{other['id']}", json={"assignee_id": analyst}).status_code, 404)
+        self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"assignee_id": operator}).status_code, 400)
+        self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"assignee_id": analyst}).json["assignee_id"], analyst)
+
+    def test_cli_readmission_does_not_restore_revoked_admin_privilege(self):
+        self.assertEqual(self.save_employee("applicant", "disabled", role="admin").status_code, 200)
+        self.assertTrue(set_admission(9009, "active"))
+        sign_in(self.client, self.users["applicant"])
+        self.assertEqual(self.client.get("/api/me").json["role"], "employee")
+        self.assertEqual(self.client.get("/admin").status_code, 403)
+
+    def test_project_roles_change_only_opted_in_boards_and_stable_invitations(self):
+        admin, analyst = self.users["admin"], self.users["analyst"]
+        project = self.client.post("/api/projects", json={"name": "Синтетический проект", "owner_id": admin}).json["id"]
+        public = db.add_board(admin, "Доска проекта")["id"]
+        private = db.add_board(admin, "Закрытая доска проекта")["id"]
+        for board, visibility in ((public, "project"), (private, "private")):
+            self.assertEqual(self.client.put(f"/api/boards/{board}/scope", json={
+                "project_id": project, "visibility": visibility,
+            }).status_code, 200)
+        task = db.add_task(admin, public, None, "Чтение")
+        response = self.client.put(f"/api/projects/{project}/members", json={"user_id": analyst, "role": "viewer"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNotNone(db.get_task(task["id"], analyst))
+        self.assertFalse(db.user_can_edit_board(public, analyst))
+        self.assertIsNone(db.get_board(private, analyst))
+        reader = app.test_client()
+        sign_in(reader, analyst)
+        self.assertEqual(reader.get(f"/?board_id={public}").status_code, 200)
+        self.assertEqual(reader.patch(f"/api/tasks/{task['id']}", json={"title": "Запрещено"}).status_code, 404)
+        self.assertEqual(reader.post(f"/api/boards/{public}/columns", json={"name": "Запрещено"}).status_code, 404)
+        self.assertEqual(self.client.post(f"/api/boards/{private}/members", json={"user_id": analyst, "role": "editor"}).status_code, 201)
+        db.get_or_create_user(9008, "renamed")
+        self.assertTrue(db.user_can_edit_board(private, analyst))
+        self.assertEqual(self.client.delete(f"/api/boards/{private}/members/{analyst}").status_code, 200)
+        self.assertIsNone(db.get_board(private, analyst))

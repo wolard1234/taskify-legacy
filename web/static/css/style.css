@@ -69,6 +69,24 @@ button { cursor: pointer; border: none; background: none; font: inherit; }
 input, textarea, select { font: inherit; color: inherit; }
 ul, ol { list-style: none; }
 
+.organization-page { background: var(--board-bg); padding: clamp(1rem, 4vw, 3rem); }
+.organization-page main { max-width: 60rem; margin: auto; }
+.organization-page .btn-ghost { display: inline-flex; }
+.organization-page h1 { margin: 1rem 0 .4rem; font-size: clamp(1.4rem, 5vw, 2rem); }
+.organization-page h2 { margin-bottom: .75rem; font-size: 1.15rem; }
+.organization-page p { color: var(--text-2); }
+.organization-page section { padding: 1rem; margin-top: 1rem; border-radius: var(--r); background: var(--card-bg); }
+.organization-page details { background: var(--board-bg); border-radius: var(--r-sm); padding: .75rem; margin-top: .5rem; }
+.organization-page summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
+.organization-page details > p, .organization-page li { margin-top: .5rem; overflow-wrap: anywhere; }
+.organization-page form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .75rem; align-items: end; margin-top: .75rem; }
+.organization-page label { display: grid; gap: .25rem; }
+.organization-page fieldset, .organization-page .form-status { grid-column: 1 / -1; }
+.organization-page .form-status:empty { display: none; }
+.organization-page fieldset { border: 1px solid var(--border-strong); padding: .5rem; }
+.organization-page fieldset label { display: inline-flex; margin: .25rem .75rem .25rem 0; }
+.organization-page select, .organization-page input:not([type="checkbox"]) { min-width: 0; width: 100%; padding: .4rem; border: 1px solid var(--border-strong); border-radius: var(--r-xs); background: var(--card-bg); }
+
 /* ════════════════════════════════════════════════════════════════════════════
    AUTH PAGE
 ═══════════════════════════════════════════════════════════════════════════════*/

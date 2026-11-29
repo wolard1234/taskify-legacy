@@ -39,8 +39,9 @@ class AccessTests(TestCase):
         self.assertIsNone(issue_challenge(self.user))
         self.assertEqual(self.redeem("181", csrf).location, "/login?invalid=1")
         self.assertEqual(self.client.get("/api/boards").status_code, 401)
-        for path in ("/dev-login", "/admin?token=admin", "/shared/synthetic", "/api/boards/1/share"):
+        for path in ("/dev-login", "/shared/synthetic", "/api/boards/1/share"):
             self.assertEqual(self.client.get(path).status_code, 404)
+        self.assertEqual(self.client.get("/admin?token=admin").location, "/login")
         self.assertEqual(self.client.get("/set-lang/en?next=//outside.example").location, "/")
         self.assertEqual(self.client.get("/?board_id=42").location, "/login?next=/?board_id%3D42")
         self.assertTrue(set_admission(181, "active"))

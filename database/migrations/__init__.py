@@ -4,7 +4,7 @@ from pathlib import Path
 
 from database.db import get_connection
 
-LATEST_VERSION = 2
+LATEST_VERSION = 3
 LEGACY_COLUMNS = {
     "users": {"full_name": "TEXT NOT NULL DEFAULT ''", "department_id": "INTEGER REFERENCES boards(id) ON DELETE SET NULL"},
     "boards": {"share_token": "TEXT DEFAULT NULL", "department_lead_id": "INTEGER REFERENCES users(id) ON DELETE SET NULL"},
@@ -22,7 +22,7 @@ LEGACY_COLUMNS = {
 def migrate(*, dry_run=False):
     with closing(get_connection(mode="ro" if dry_run else "rwc")) as source:
         if source.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
-            raise RuntimeError("WAL is not enabled for stage 0. Verify and convert the database offline before migration.")
+            raise RuntimeError("WAL is not enabled. Verify and convert the database offline before migration.")
         if dry_run:
             with closing(sqlite3.connect(":memory:")) as copy:
                 copy.row_factory = sqlite3.Row
@@ -35,7 +35,7 @@ def migrate(*, dry_run=False):
 def require_schema():
     with closing(get_connection()) as conn:
         if conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
-            raise RuntimeError("WAL is not enabled for stage 0")
+            raise RuntimeError("WAL is not enabled")
         if conn.execute("PRAGMA user_version").fetchone()[0] != LATEST_VERSION:
             raise RuntimeError("Incompatible database schema. Run python manage.py migrate before startup.")
         if not conn.execute("SELECT 1 FROM schema_migrations WHERE version = ?", (LATEST_VERSION,)).fetchone():
@@ -84,4 +84,13 @@ def _apply(conn):
             "legacy_tags_to_review": conn.execute("""SELECT COUNT(*) FROM tasks t WHERE t.tag_id IS NOT NULL
                 AND NOT EXISTS (SELECT 1 FROM task_tags tt WHERE tt.task_id=t.id AND tt.tag_id=t.tag_id)""").fetchone()[0],
             "tasks_without_board_or_column": conn.execute("SELECT COUNT(*) FROM tasks WHERE board_id IS NULL OR column_id IS NULL").fetchone()[0],
+            "unmapped_legacy_departments": conn.execute("""SELECT COUNT(*) FROM boards b
+                WHERE (b.department_lead_id IS NOT NULL OR EXISTS (SELECT 1 FROM users WHERE department_id = b.id)
+                    OR EXISTS (SELECT 1 FROM board_members WHERE board_id = b.id AND department_staff = 1))
+                AND NOT EXISTS (SELECT 1 FROM departments WHERE routing_board_id = b.id)""").fetchone()[0],
+            "legacy_department_leads_without_board_access": conn.execute("""SELECT COUNT(*) FROM boards b
+                WHERE b.department_lead_id IS NOT NULL AND b.department_lead_id != b.user_id
+                AND NOT EXISTS (SELECT 1 FROM board_members WHERE board_id = b.id AND user_id = b.department_lead_id)""").fetchone()[0],
+            "legacy_department_duplicate_names": conn.execute("""SELECT COUNT(*) FROM (SELECT name FROM boards
+                WHERE department_lead_id IS NOT NULL GROUP BY name COLLATE NOCASE HAVING COUNT(*) > 1)""").fetchone()[0],
         }

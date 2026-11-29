@@ -337,7 +337,7 @@ async def cb_task_view(call: CallbackQuery, user: dict):
     if not task:
         await call.answer("Задача не найдена.", show_alert=True)
         return
-    columns = get_columns(task["board_id"])
+    columns = get_columns(task["board_id"]) if task["can_transition"] else []
     next_index = next((i + 1 for i, column in enumerate(columns) if column["id"] == task["column_id"]), 0)
     next_column = columns[next_index] if next_index < len(columns) else None
     feedback = None
@@ -354,11 +354,11 @@ async def cb_task_view(call: CallbackQuery, user: dict):
     await call.answer(feedback)
 
 
-@router.callback_query(F.data.startswith("task:delete:"))
+@router.callback_query(F.data.regexp(r"^task:delete:[0-9]{1,19}$"))
 async def cb_task_delete(call: CallbackQuery):
     user    = get_or_create_user(call.from_user.id, call.from_user.username or "")
     task_id = int(call.data.split(":")[2])
-    ok = delete_task(task_id, user["id"])
+    ok = task_id <= 2**63 - 1 and delete_task(task_id, user["id"])
     if ok:
         await respond(
             call,

@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
 
 COPY bot/ bot/
 COPY database/ database/
+COPY services/ services/
 COPY web/ web/
 COPY manage.py run_bot.py run_web.py settings.py ./
 
