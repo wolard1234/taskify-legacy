@@ -99,6 +99,20 @@
       </details>
       {% else %}<p>Создайте доску на главной странице.</p>{% endfor %}
     </section>
+    <section>
+      <h2>Сопоставление прежних отделов</h2>
+      <p>Отчёт не меняет членство и права. Сверьте соответствия до переноса.</p>
+      {% for route in mapping %}
+      <details>
+        <summary>{{ route.name }} · доска #{{ route.id }} · {{ 'отдел #' ~ route.department_id if route.department_id else 'не сопоставлена' }}</summary>
+        <p>Владелец #{{ route.owner_id }} · прежний лид: {{ route.legacy_lead_id or '—' }} · новый лид: {{ route.lead_id or '—' }}</p>
+        <p>Прежняя регистрация: {{ route.registered_ids|join(', ') or '—' }} · ручной состав: {{ route.manual_ids|join(', ') or '—' }}</p>
+        <p>Утверждённый состав: {% for member in route.approved_members %}#{{ member.user_id }} ({{ 'основной' if member.is_primary else 'дополнительный' }}){% if not loop.last %}, {% endif %}{% else %}—{% endfor %}</p>
+        {% if route.duplicate_name %}<p>Совпадает название другой доски.</p>{% endif %}
+        {% if route.legacy_lead_id and not route.lead_active %}<p>У прежнего лида нет действующего допуска.</p>{% endif %}
+      </details>
+      {% else %}<p>Маршруты не найдены.</p>{% endfor %}
+    </section>
   </main>
 </body>
 </html>

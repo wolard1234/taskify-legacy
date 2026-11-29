@@ -42,6 +42,7 @@ from database.db import (
 from database.access import redeem_challenge, resolve_session, revoke_session
 from database.migrations import require_schema
 from services.organization import (
+    legacy_mapping,
     admin_directory, department_reports, employee_scope, project_members, save_structure, set_board_scope, update_employee,
 )
 from settings import web_origin
@@ -217,9 +218,10 @@ def logout():
 def admin():
     try:
         directory = admin_directory(g.user["id"])
+        mapping = legacy_mapping(g.user["id"])
     except PermissionError:
         return "Доступ запрещён", 403
-    return render_template("organization.html", directory=directory)
+    return render_template("organization.html", directory=directory, mapping=mapping)
 
 
 @app.get("/api/me")
@@ -227,6 +229,15 @@ def admin():
 @login_required
 def api_me():
     return jsonify(id=g.user["id"], **employee_scope(g.user["id"]))
+
+
+@app.get("/api/admin/legacy-mapping")
+@login_required
+def api_legacy_mapping():
+    try:
+        return jsonify(legacy_mapping(g.user["id"]))
+    except PermissionError:
+        return jsonify(error="Forbidden"), 403
 
 
 @app.get("/api/users")
@@ -792,7 +803,7 @@ def api_add_member(board_id):
         recipient_id is not None and (type(recipient_id) is not int or not 0 < recipient_id < 2**63)
     ):
         return jsonify(error="Invalid invitation"), 400
-    member = add_board_member(board_id, uname, user_id=recipient_id, role=role)
+    member = add_board_member(board_id, uname, user_id=recipient_id, role=role, actor_id=user["id"])
     if not member:
         err_msg = "Пользователь не найден или уже участник" if "ru" in session.get("lang", "ru") else "User not found or already a member"
         return jsonify({"error": err_msg}), 400
@@ -817,7 +828,7 @@ def api_add_member(board_id):
             ]]
         }
     recipient = get_user_by_id(member["user_id"])
-    if recipient and recipient["admission_status"] == "active":
+    if recipient and get_board(board_id, member["user_id"]):
         notify_telegram(member["telegram_id"], msg, markup)
 
     return jsonify({key: member[key] for key in ("id", "user_id", "username", "role")}), 201
@@ -830,7 +841,7 @@ def api_remove_member(board_id, member_user_id):
     b = get_board(board_id, user["id"])
     if not b or b["user_id"] != user["id"]:
         return jsonify({"error": "Forbidden"}), 403
-    ok = remove_board_member(board_id, member_user_id)
+    ok = remove_board_member(board_id, member_user_id, user["id"])
     if ok:
         return jsonify({"ok": True})
     return jsonify({"error": "Not found"}), 404

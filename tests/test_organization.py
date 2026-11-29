@@ -45,6 +45,27 @@ class OrganizationTests(TestCase):
             "additional_department_ids": [self.departments[name] for name in additional],
         })
 
+    def test_legacy_mapping_and_administration_are_admin_only(self):
+        admin, analyst = self.users["admin"], self.users["analyst"]
+        legacy = db.add_board(admin, "Прежняя доска")["id"]
+        db.add_board(admin, "Прежняя доска")
+        db.add_board_member(legacy, user_id=analyst)
+        db.update_department(legacy, admin, admin, {analyst})
+        result = self.client.get("/api/admin/legacy-mapping").json
+        row = next(row for row in result if row["id"] == legacy)
+        self.assertIsNone(row["department_id"])
+        self.assertEqual((row["owner_id"], row["legacy_lead_id"], row["manual_ids"]), (admin, admin, [analyst]))
+        self.assertTrue(row["duplicate_name"])
+        self.assertEqual(self.client.get("/api/admin/legacy-mapping").json, result)
+        for actor in ("director", "opi_lead", "operator", "analyst"):
+            sign_in(self.client, self.users[actor])
+            for path in ("/admin", "/api/admin/legacy-mapping", "/api/admin/registrations", "/api/projects", "/api/departments"):
+                with self.subTest(actor=actor, path=path):
+                    self.assertEqual(self.client.get(path).status_code, 403)
+            self.assertEqual(self.client.post("/api/projects", json={"name": "Forbidden", "owner_id": admin}).status_code, 403)
+            self.assertEqual(self.client.patch(f"/api/departments/{self.departments['ОПИ']}", json={"name": "Forbidden"}).status_code, 403)
+            self.assertEqual(self.save_employee("applicant", "disabled").status_code, 403)
+
     def test_registration_and_membership_do_not_grant_board_access(self):
         applicant = self.users["applicant"]
         self.assertTrue(db.register_user(applicant, self.departments["ОА"], "Синтетический Сотрудник", legacy=False))

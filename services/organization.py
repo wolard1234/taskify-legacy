@@ -67,6 +67,28 @@ def admin_directory(actor_id):
         }
 
 
+def legacy_mapping(actor_id):
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN")
+        if organization_role(conn, actor_id) != "admin":
+            raise PermissionError
+        routes = [dict(row) for row in conn.execute("""SELECT b.id, b.name, b.user_id AS owner_id,
+            b.department_lead_id AS legacy_lead_id, d.id AS department_id, d.lead_id,
+            (SELECT COUNT(*) FROM boards other WHERE other.name = b.name COLLATE NOCASE) > 1 AS duplicate_name,
+            EXISTS (SELECT 1 FROM users u WHERE u.id = b.department_lead_id AND u.admission_status = 'active') AS lead_active
+            FROM boards b LEFT JOIN departments d ON d.routing_board_id = b.id
+            WHERE d.id IS NOT NULL OR b.department_lead_id IS NOT NULL
+                OR EXISTS (SELECT 1 FROM users WHERE department_id = b.id)
+                OR EXISTS (SELECT 1 FROM board_members WHERE board_id = b.id AND department_staff = 1)
+            ORDER BY b.id""")]
+        for route in routes:
+            route["registered_ids"] = [r[0] for r in conn.execute("SELECT id FROM users WHERE department_id = ? ORDER BY id", (route["id"],))]
+            route["manual_ids"] = [r[0] for r in conn.execute("SELECT user_id FROM board_members WHERE board_id = ? AND department_staff = 1 ORDER BY user_id", (route["id"],))]
+            route["approved_members"] = [dict(r) for r in conn.execute("""SELECT user_id, is_primary FROM department_members
+                WHERE department_id = ? ORDER BY user_id""", (route["department_id"],))]
+        return routes
+
+
 def update_employee(actor_id, user_id, *, status, role, primary, additional):
     if (status not in STATUSES or role not in ROLES or (status == "active" and role == "employee" and primary is None)
             or not isinstance(additional, list) or any(type(value) is not int or not 0 < value < 2**63 for value in additional)

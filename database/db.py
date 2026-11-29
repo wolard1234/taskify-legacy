@@ -171,7 +171,7 @@ def get_board_members(board_id: int) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def add_board_member(board_id: int, username: str = "", *, user_id=None, role="editor") -> dict | None:
+def add_board_member(board_id: int, username: str = "", *, user_id=None, role="editor", actor_id=None) -> dict | None:
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("BEGIN IMMEDIATE")
@@ -185,7 +185,9 @@ def add_board_member(board_id: int, username: str = "", *, user_id=None, role="e
     # check not already owner
     cur.execute("SELECT user_id FROM boards WHERE id = ?", (board_id,))
     board_row = cur.fetchone()
-    if board_row and board_row["user_id"] == target_user_id:
+    if not board_row or board_row["user_id"] == target_user_id or (
+        actor_id is not None and (board_row["user_id"] != actor_id or not _board_has_editor(conn, board_id, actor_id))
+    ):
         conn.close()
         return None  # can't add owner as member
     try:
@@ -210,12 +212,14 @@ def add_board_member(board_id: int, username: str = "", *, user_id=None, role="e
     return dict(mrow) if mrow else None
 
 
-def remove_board_member(board_id: int, member_user_id: int) -> bool:
+def remove_board_member(board_id: int, member_user_id: int, actor_id: int) -> bool:
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
-        "DELETE FROM board_members WHERE board_id = ? AND user_id = ?",
-        (board_id, member_user_id),
+        """DELETE FROM board_members WHERE board_id = ? AND user_id = ? AND EXISTS (
+            SELECT 1 FROM boards b JOIN users u ON u.id = b.user_id
+            WHERE b.id = board_members.board_id AND u.id = ? AND u.admission_status = 'active')""",
+        (board_id, member_user_id, actor_id),
     )
     changed = cur.rowcount > 0
     if changed:
