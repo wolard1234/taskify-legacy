@@ -5,6 +5,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from bot.formatting import attachment_summary
 from bot.navigation import respond
 from database.db import TaskConflict
 from services.comments import list_comments, mark_comments_read, write_comment
@@ -37,6 +38,7 @@ async def show_comments(call: CallbackQuery, user: dict, state: FSMContext):
             label += " · изменён"
         text = comment["body"]
         lines.append(f"{label}\n{escape(text[:440])}{'… (полный текст в вебе)' if len(text) > 440 else ''}" if text is not None else f"{label}\nКомментарий удалён.")
+        lines[-1] += attachment_summary(task_id, comment["attachments"], "comments")
         if data["can_comment"] and text is not None and comment["parent_id"] is None:
             buttons.append([InlineKeyboardButton(text=f"Ответить #{comment['id']}", callback_data=f"comments:r:{task_id:x}:{comment['id']:x}")])
     if not data["comments"]:

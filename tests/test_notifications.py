@@ -1,3 +1,4 @@
+import os
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +15,8 @@ from bot.scheduler import deliver_notification, schedule_notifications
 from database import db
 from database.access import set_admission
 from database.migrations import migrate
+from services.attachments import add_attachments
+from services.comments import write_comment
 from services.notifications import WORK_TZ, preferences
 
 
@@ -104,3 +107,24 @@ class NotificationTests(IsolatedAsyncioTestCase):
         db.update_task(task["id"], self.owner, {"deadline": "2031-03-05 09:00"}, version=1)
         schedule_notifications(int(now.timestamp()))
         self.assertEqual(len(self.deliveries("reminder")), 4)
+
+    async def test_attachment_comment_and_two_mentions_share_one_delivery_per_person(self):
+        task = db.add_task(self.owner, self.board, None, "Обсуждение", assignee_id=self.worker, co_assignee_ids=[self.co])
+        for _ in range(2):
+            self.assertTrue(await deliver_notification(self.bot))
+        self.bot.send_message.reset_mock()
+        with patch.dict(os.environ, ATTACHMENT_LINK_HOSTS="docs.example.test"):
+            ids = add_attachments(task["id"], self.owner, links=["https://docs.example.test/file"], draft=True, request_key="synthetic-link")
+        comment = write_comment(self.owner, task_id=task["id"], body="Секретный текст", mentions=[self.worker, self.co], attachment_ids=ids)
+        self.assertEqual(len(self.deliveries("comment.created")), 2)
+        for _ in range(2):
+            self.assertTrue(await deliver_notification(self.bot))
+        self.assertFalse(await deliver_notification(self.bot))
+        self.assertEqual({call.args[0] for call in self.bot.send_message.call_args_list}, {99101, 99102})
+        for call in self.bot.send_message.call_args_list:
+            self.assertIn("Вас упомянули", call.args[1])
+            self.assertIn("Готовых вложений: 1", call.args[1])
+            self.assertNotIn("Секретный текст", call.args[1])
+            self.assertNotIn("docs.example.test", call.args[1])
+        write_comment(self.owner, comment_id=comment["id"], body="Правка", mentions=[self.worker, self.co], version=1)
+        self.assertFalse(await deliver_notification(self.bot))

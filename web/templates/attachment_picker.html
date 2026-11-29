@@ -1,0 +1,18 @@
+{% macro attachment_picker(label) %}
+<div class="attachment-picker" data-picker>
+  <label class="attachment-drop"><strong>{{ label }}</strong>
+    <input type="file" multiple accept=".pdf,.docx,.xlsx,.pptx,.txt,.csv,.png,.jpg,.jpeg,.webp">
+  </label>
+  <p data-file-names></p>
+  <button type="button" class="btn-ghost" data-upload disabled>Загрузить файлы</button>
+  <button type="button" class="btn-ghost" data-clear-files hidden>Убрать выбранные файлы</button>
+  <button type="button" class="btn-ghost" data-upload-cancel hidden>Отменить загрузку</button>
+  <progress max="100" hidden aria-label="Ход загрузки"></progress>
+  <details><summary>Добавить корпоративные ссылки</summary>
+    <label>HTTPS, по одной ссылке на строку <textarea class="form-input" rows="2" data-attachment-links></textarea></label>
+    <button type="button" class="btn-ghost" data-add-links>Прикрепить ссылки</button>
+  </details>
+  <p role="status"></p>
+  <ul data-staged></ul>
+</div>
+{% endmacro %}

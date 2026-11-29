@@ -1,3 +1,4 @@
+{% from 'attachment_picker.html' import attachment_picker %}
 <!doctype html>
 <html lang="ru">
 <head>
@@ -24,6 +25,13 @@
       {% if task.can_open_board and not task.archived_at %}<a class="btn-ghost" href="{{ url_for('board', board_id=task.board_id, task_id=task.id) }}">Открыть на доске</a>{% endif %}
       {% if task.archived_at %}<a class="btn-ghost" href="{{ url_for('archive_page') }}">Открыть архив</a>{% endif %}
       <button type="button" class="btn-ghost" data-copy-task="{{ task.id }}">Копировать ссылку</button>
+      <details class="task-section" id="attachments" data-can-upload="{{ '1' if task.can_comment else '0' }}">
+        <summary>Вложения</summary>
+        <p role="status"></p>
+        <ul class="attachment-list"></ul>
+        <button type="button" class="btn-ghost" data-refresh>Обновить</button>
+        {% if task.can_comment %}{{ attachment_picker('Прикрепить файл к задаче') }}{% endif %}
+      </details>
       <details class="task-section" id="comments" data-task="{{ task.id }}">
         <summary>Комментарии <span data-unread>{{ '(' ~ task.unread_comments ~ ' новых)' if task.unread_comments else '' }}</span></summary>
         <button type="button" class="btn-ghost" data-refresh>Обновить</button>
@@ -37,6 +45,7 @@
           <textarea class="form-input form-textarea" id="comment-body" name="body" rows="3" maxlength="4000" placeholder="Введите текст. @ — упомянуть сотрудника"></textarea>
           <div data-mention-options class="assignee-options" hidden></div>
           <div data-selected-mentions></div>
+          <details><summary>Вложения к комментарию</summary>{{ attachment_picker('Прикрепить файл') }}</details>
           <button type="submit" class="btn-primary">Отправить</button>
           <button type="button" class="btn-ghost" data-comment-cancel hidden>Отменить</button>
           <p role="alert"></p>

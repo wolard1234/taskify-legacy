@@ -19,9 +19,10 @@ def backup(destination: Path, attachments: Path):
     db.touch(mode=0o600)
     with closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as origin, closing(sqlite3.connect(db)) as copy:
         origin.backup(copy)
-        _verify_db(copy)
     shutil.copytree(attachments, destination / "attachments")
     manifest = _inventory(destination)
+    with closing(sqlite3.connect(db)) as copy:
+        _verify_db(copy, manifest)
     (destination / "manifest.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
 
 
@@ -45,16 +46,20 @@ def restore(source: Path, destination: Path):
         raise ValueError("Restore verification failed")
     with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute("PRAGMA foreign_keys = ON")
-        _verify_db(conn)
+        _verify_db(conn, inventory)
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone():
             conn.execute("UPDATE sessions SET revoked_at = unixepoch() WHERE revoked_at IS NULL")
             conn.execute("DELETE FROM login_challenges")
             conn.execute("DELETE FROM login_attempts")
 
 
-def _verify_db(conn):
+def _verify_db(conn, inventory):
     if [row[0] for row in conn.execute("PRAGMA integrity_check")] != ["ok"] or conn.execute("PRAGMA foreign_key_check").fetchone():
         raise ValueError("Backup database failed integrity checks")
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'").fetchone():
+        for key, size, digest in conn.execute("SELECT storage_key,size_bytes,sha256 FROM attachments WHERE storage_key IS NOT NULL"):
+            if inventory.get(f"attachments/{key}") != [size, digest]:
+                raise ValueError("Attachment bytes do not match database metadata")
 
 
 def _inventory(root: Path):

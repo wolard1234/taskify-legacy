@@ -12,6 +12,7 @@ from aiogram.types import (
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from bot.formatting import attachment_summary
 from bot.login import send_login
 from bot.navigation import back_to_menu_kb, respond
 from settings import web_origin
@@ -21,6 +22,7 @@ from database.db import (
     add_task, get_columns, move_task, update_task, TaskConflict, get_stats, get_task,
     get_boards, get_tags,
 )
+from services.attachments import list_attachments
 
 router = Router()
 
@@ -129,7 +131,8 @@ def _fmt_short(t: dict) -> str:
     title = t["title"]
     if len(title) > 120:
         title = title[:119] + "…"
-    return f"<code>#{t['id']}</code> <b>{escape(title)}</b> {prio}{dl}"
+    unread = f" · {t['unread_comments']} нов." if t["unread_comments"] else ""
+    return f"<code>#{t['id']}</code> <b>{escape(title)}</b> {prio}{dl}{unread}"
 
 
 def _fmt_full(t: dict) -> str:
@@ -366,9 +369,13 @@ async def cb_task_view(call: CallbackQuery, user: dict):
         feedback = f"Задача перемещена в «{task['col_name']}»"
     elif action != "view":
         feedback = "Следующий этап изменился." if next_column else "Следующего этапа нет."
+    attachments = list_attachments(task_id, user["id"])
+    if attachments is None:
+        await call.answer("Задача не найдена.", show_alert=True)
+        return
     await respond(
         call,
-        _fmt_full(task),
+        _fmt_full(task) + attachment_summary(task_id, attachments, "attachments"),
         parse_mode="HTML",
         reply_markup=task_actions_kb(task, next_column, source),
     )

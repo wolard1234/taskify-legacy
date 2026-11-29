@@ -3,7 +3,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from time import time
+from time import sleep, time
 
 from dotenv import load_dotenv
 
@@ -13,6 +13,7 @@ from database.access import set_admission
 from database.backup import backup, restore
 from database.db import get_connection
 from database.migrations import migrate, require_schema
+from services.scanning import attachment_status, reconcile_attachments, scan_attachments
 from settings import HEARTBEAT
 
 
@@ -37,6 +38,9 @@ def main():
     commands.add_parser("bot-health")
     commands.add_parser("notifications").add_argument("--failed", action="store_true")
     commands.add_parser("retry-notification").add_argument("delivery_id", type=int)
+    commands.add_parser("scan-attachments").add_argument("--watch", action="store_true")
+    commands.add_parser("attachments-status")
+    commands.add_parser("reconcile-attachments").add_argument("--writers-stopped", action="store_true", required=True)
     args = parser.parse_args()
     try:
         if args.command == "migrate":
@@ -62,6 +66,16 @@ def main():
                     if not changed:
                         raise ValueError("Only undeliverable notifications can be retried")
                     conn.execute("UPDATE outbox_events SET status='queued' WHERE id=(SELECT outbox_id FROM notification_jobs WHERE id=?)", changed)
+            elif args.command == "attachments-status":
+                print(json.dumps(attachment_status()))
+            elif args.command == "reconcile-attachments":
+                print(json.dumps(reconcile_attachments()))
+            elif args.command == "scan-attachments":
+                while True:
+                    if not scan_attachments():
+                        if not args.watch:
+                            break
+                        sleep(3)
             elif args.command == "admissions":
                 with closing(get_connection()) as conn:
                     for row in conn.execute("""SELECT telegram_id, username, full_name, department_id, is_admin

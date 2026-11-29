@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from services.events import record_audit, record_task_event
-from services.permissions import BOARD_EDIT, BOARD_READ, TASK_ASSIGNED, TASK_READ, TASK_TRANSITION, UNREAD_COMMENTS, organization_role
+from services.permissions import BOARD_EDIT, BOARD_READ, TASK_ASSIGNED, TASK_COLLAB, TASK_READ, TASK_TRANSITION, UNREAD_COMMENTS, organization_role
 from services.notifications import enqueue
 
 DB_PATH = os.getenv("TASKIFY_DB_PATH") or os.path.join(os.path.dirname(__file__), "taskify.db")
@@ -817,7 +817,7 @@ def add_task(
     return task
 
 
-SCOPED_TASKS = f"""SELECT t.*, {UNREAD_COMMENTS} AS unread_comments, c.name AS col_name, c.is_done, scoped_board.name AS board_name,
+SCOPED_TASKS = f"""SELECT t.*, {UNREAD_COMMENTS} AS unread_comments, {TASK_COLLAB} AS can_comment, c.name AS col_name, c.is_done, scoped_board.name AS board_name,
                   COALESCE(sender.id = t.assignee_id, 0) AS self_assigned,
                   CASE WHEN sender.username IS NULL OR sender.username = '' THEN '#' || sender.id
                        ELSE '@' || sender.username END AS sender_name,

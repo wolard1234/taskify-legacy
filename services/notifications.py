@@ -131,7 +131,7 @@ def task_recipients(conn, task_id, actor_id, kind, changes, context):
         groups["reply"] = context.get("reply_to", [])
     if kind in ("comment.created", "comment.updated"):
         groups["mention"] = context.get("mentioned", [])
-    if kind == "attachment.ready":
+    if context.get("attachment_ids"):
         groups["attachment"] = participants
     if kind in ("subtask.created", "checklist.changed"):
         groups[kind.split(".")[0]] = participants

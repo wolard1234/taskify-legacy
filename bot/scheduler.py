@@ -107,6 +107,12 @@ def notification_message(conn, row, reasons):
         if roles is None and user_id not in (task["user_id"], task["assigned_by_id"]) and not conn.execute(
                 "SELECT 1 FROM task_subscribers WHERE task_id=? AND user_id=?", (task["id"], user_id)).fetchone():
             reasons = [reason for reason in reasons if reason not in ("comment", "attachment")]
+    ready_files = 0
+    if context.get("attachment_ids") and "attachment" in reasons:
+        ready_files = conn.execute("""SELECT COUNT(*) FROM attachments WHERE id IN (SELECT value FROM json_each(?))
+            AND task_id=? AND draft_until IS NULL AND status='ready'""", (json.dumps(context["attachment_ids"]), task["id"])).fetchone()[0]
+        if not ready_files:
+            reasons = [r for r in reasons if r != "attachment"]
     if row["kind"] in ("overdue", "reminder"):
         if task["is_done"] or task["deadline"] != context["deadline"] or (roles is None and
                 (row["kind"] == "reminder" or user_id not in (task["user_id"], task["assigned_by_id"]))):
@@ -128,6 +134,8 @@ def notification_message(conn, row, reasons):
         text += "\nСрок: " + " → ".join(escape(change[key] or "—") for key in ("old", "new"))
     elif reason in ("overdue", "reminder"):
         text += f"\nСрок: {escape(task['deadline'])}"
+    if ready_files:
+        text += f"\nГотовых вложений: {ready_files}"
     buttons = [[InlineKeyboardButton(text="Открыть задачу", callback_data=f"task:view:{task['id']}")]]
     if comment_id is not None:
         buttons.append([InlineKeyboardButton(text="Комментарии", callback_data=f"comments:l:{task['id']:x}")])
@@ -141,8 +149,12 @@ async def deliver_notification(bot):
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         claimed = conn.execute("""UPDATE notification_deliveries SET status='processing', lease_until=? WHERE id=(
-            SELECT id FROM notification_deliveries WHERE (status='pending' AND next_attempt_at<=?) OR
-            (status='processing' AND lease_until<=?) ORDER BY next_attempt_at, id LIMIT 1) RETURNING *""", (now + 60, now, now)).fetchone()
+            SELECT d.id FROM notification_deliveries d JOIN notification_jobs j ON j.id=d.job_id
+            LEFT JOIN outbox_events o ON o.id=j.outbox_id WHERE ((d.status='pending' AND d.next_attempt_at<=?) OR
+            (d.status='processing' AND d.lease_until<=?)) AND (
+                (json_array_length(d.reasons)>1 AND unixepoch(o.created_at)+90<=?) OR NOT EXISTS (
+                    SELECT 1 FROM json_each(j.context,'$.attachment_ids') ids JOIN attachments a ON a.id=ids.value WHERE a.status='pending_scan'))
+            ORDER BY d.next_attempt_at, d.id LIMIT 1) RETURNING *""", (now + 60, now, now, now)).fetchone()
         if claimed is None:
             return False
         row = conn.execute("""SELECT j.*, u.telegram_id, u.admission_status, e.payload_json AS change_payload,

@@ -14,9 +14,10 @@ from sqlite3 import Error as DatabaseError, IntegrityError
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from flask import (
-    Flask, render_template, request, redirect,
-    url_for, session, jsonify, g,
+    Flask, Request, render_template, request, redirect,
+    url_for, session, jsonify, g, send_file,
 )
+from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from database.db import (
@@ -40,15 +41,26 @@ from database.db import (
 )
 from database.access import redeem_challenge, resolve_session, revoke_session
 from database.migrations import require_schema
+from services.attachments import MAX_BYTES, MAX_ITEMS, access_attachment, add_attachments, list_attachments, upload_slot
 from services.comments import list_comments, mark_comments_read, mention_candidates, write_comment
 from services.notifications import CATEGORIES, TASK_SCOPE, preferences
+from services.permissions import TASK_COLLAB
 from services.organization import (
     legacy_mapping, audit_events,
     admin_directory, department_reports, employee_scope, project_members, save_structure, set_board_scope, update_employee,
 )
 from settings import web_origin
 
+class UploadRequest(Request):
+    @property
+    def max_content_length(self):
+        if self.endpoint == "api_add_attachments" and self.mimetype == "multipart/form-data":
+            return MAX_BYTES * MAX_ITEMS + 1024 * 1024
+        return super().max_content_length
+
+
 app = Flask(__name__)
+app.request_class = UploadRequest
 WEB_URL = web_origin()
 secure_cookie = WEB_URL.startswith("https://")
 app.config.update(
@@ -123,12 +135,13 @@ def get_current_user():
 
 def _valid_csrf():
     expected = session.get("csrf")
-    supplied = request.headers.get("X-CSRF-Token") or request.form.get("csrf", "")
+    supplied = request.headers.get("X-CSRF-Token") or ("" if request.endpoint == "api_add_attachments" else request.form.get("csrf", ""))
     return bool(expected and supplied.isascii() and compare_digest(expected, supplied))
 
 
 def _next_path(value):
-    return value if value in ("/admin", "/archive", "/notifications") or re.fullmatch(r"(?:/\?board_id=|/tasks/)[1-9][0-9]{0,18}", value) else "/"
+    return value if value in ("/admin", "/archive", "/notifications") or re.fullmatch(
+        r"(?:/\?board_id=[1-9][0-9]{0,18}|/tasks/[1-9][0-9]{0,18}(?:\?section=(?:attachments|comments|subtasks|checklists))?)", value) else "/"
 
 
 @app.get("/notifications")
@@ -861,7 +874,7 @@ def api_write_comment(task_id=None, comment_id=None):
     data = request.get_json(silent=True)
     create = comment_id is None
     delete = request.method == "DELETE"
-    if not isinstance(data, dict) or data.keys() - ({"body", "mentions", "parent_id"} if create else {"version"} if delete else {"version", "body", "mentions"}):
+    if not isinstance(data, dict) or data.keys() - ({"body", "mentions", "parent_id", "attachment_ids"} if create else {"version"} if delete else {"version", "body", "mentions", "attachment_ids"}):
         return jsonify(error="Invalid comment"), 400
     version = data.get("version")
     if not create and (type(version) is not int or not 0 < version < 2**63):
@@ -871,12 +884,84 @@ def api_write_comment(task_id=None, comment_id=None):
         return jsonify(error="Invalid Idempotency-Key"), 400
     try:
         result = write_comment(g.user["id"], task_id=task_id, comment_id=comment_id, parent_id=data.get("parent_id"),
-                               body=data.get("body", ""), mentions=data.get("mentions"), version=version, delete=delete, request_key=key)
+                               body=data.get("body", ""), mentions=data.get("mentions"), version=version, delete=delete, request_key=key,
+                               attachment_ids=data.get("attachment_ids", ()))
     except TaskConflict as exc:
         return jsonify(error=str(exc)), 409
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     return (jsonify(result), 201 if create else 200) if result else (jsonify(error="Not found"), 404)
+
+
+@app.get("/api/tasks/<int:task_id>/attachments")
+@login_required
+def api_list_attachments(task_id):
+    items = list_attachments(task_id, g.user["id"]) if 0 < task_id < 2**63 else None
+    return jsonify(attachments=items) if items is not None else (jsonify(error="Not found"), 404)
+
+
+@app.post("/api/tasks/<int:task_id>/attachments")
+@login_required
+def api_add_attachments(task_id):
+    if not 0 < task_id < 2**63:
+        return jsonify(error="Not found"), 404
+    with closing(get_connection()) as conn:
+        if not conn.execute("SELECT 1 " + TASK_SCOPE + f" AND t.id=? AND {TASK_COLLAB}", (g.user["id"], task_id)).fetchone():
+            return jsonify(error="Not found"), 404
+    key = request.headers.get("Idempotency-Key", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", key):
+        return jsonify(error="Idempotency-Key required"), 400
+    try:
+        if request.mimetype == "multipart/form-data":
+            request.max_form_parts = MAX_ITEMS + 1
+            with upload_slot() as root:
+                mode = request.form.get("draft", "0")
+                if mode not in ("0", "1") or set(request.form) - {"draft"} or set(request.files) != {"files"}:
+                    raise ValueError("Invalid multipart attachment data")
+                ids = add_attachments(task_id, g.user["id"], files=request.files.getlist("files"), draft=mode == "1", request_key=key, root=root)
+        else:
+            data = request.get_json(silent=True)
+            if (not isinstance(data, dict) or data.keys() != {"links", "draft"} or type(data["draft"]) is not bool
+                    or not isinstance(data["links"], list)):
+                raise ValueError("Invalid attachment links")
+            ids = add_attachments(task_id, g.user["id"], links=data["links"], draft=data["draft"], request_key=key)
+    except TaskConflict as exc:
+        return jsonify(error=str(exc)), 409
+    except RequestEntityTooLarge:
+        return jsonify(error="Upload exceeds limits"), 413
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except BlockingIOError:
+        return jsonify(error="Upload slots busy"), 429
+    except OSError:
+        app.logger.warning("attachment_upload status=failed component=storage")
+        return jsonify(error="Attachment storage unavailable"), 503
+    return (jsonify(ids=ids), 201) if ids else (jsonify(error="Not found"), 404)
+
+
+@app.get("/api/attachments/<int:attachment_id>/download")
+@app.get("/api/attachments/<int:attachment_id>/preview", defaults={"preview": True})
+@app.delete("/api/attachments/<int:attachment_id>")
+@login_required
+def api_access_attachment(attachment_id, preview=False):
+    delete = request.method == "DELETE"
+    try:
+        result = access_attachment(attachment_id, g.user["id"], preview=preview, delete=delete,
+                                   draft_only=delete and request.args.get("draft") == "1") if 0 < attachment_id < 2**63 else None
+    except (OSError, ValueError):
+        app.logger.warning("attachment_access status=failed component=storage")
+        return jsonify(error="Attachment storage unavailable"), 503
+    if result is None:
+        return jsonify(error="Not found"), 404
+    if delete:
+        return "", 204
+    row, blob = result
+    response = send_file(blob, mimetype=row["mime"], as_attachment=not preview,
+                         download_name=row["original_filename"], conditional=False, etag=False)
+    response.content_length = row["size_bytes"]
+    response.headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @app.put("/api/tasks/<int:task_id>/assignees", defaults={"action": "assign"})
