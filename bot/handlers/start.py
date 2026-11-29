@@ -198,7 +198,8 @@ async def cb_menu_departments(call: CallbackQuery, user: dict):
         return
     lines = []
     for entry in department_reports(user["id"]):
-        lines.append(f"<b>{escape(entry['name'])}</b>: активных — {entry['total'] - entry['done']}, готово — {entry['done']}")
+        lines.append(f"<b>{escape(entry['name'])}</b>: активных — {entry['total'] - entry['done']}, готово — {entry['done']}. "
+                     f"Из них подзадач: {entry['subtasks']}, готово — {entry['subtasks_done']}.")
     await respond(
         call,
         "\n".join(lines) if lines else "Отделы ещё не настроены.",

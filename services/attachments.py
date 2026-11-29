@@ -126,7 +126,11 @@ def add_attachments(task_id, actor_id, *, files=(), links=(), draft, request_key
                 if receipt:
                     if receipt["payload_hash"] != payload:
                         raise TaskConflict("Idempotency key already used with different data")
-                    return json.loads(receipt["response_json"])
+                    ids = json.loads(receipt["response_json"])
+                    if draft and conn.execute("""SELECT COUNT(*) FROM attachments WHERE id IN (SELECT value FROM json_each(?))
+                            AND status!='deleted' AND (draft_until IS NULL OR draft_until>unixepoch())""", (receipt["response_json"],)).fetchone()[0] != len(ids):
+                        raise TaskConflict("Attachment draft expired")
+                    return ids
                 if files:
                     used = conn.execute("SELECT COALESCE(SUM(size_bytes),0) FROM attachments WHERE storage_key IS NOT NULL").fetchone()[0]
                     if used + sum(item[3] for item in metadata if item[0] == "file") > int(os.getenv("ATTACHMENT_QUOTA_BYTES", str(10 * 1024**3))):

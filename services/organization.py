@@ -33,7 +33,8 @@ def department_reports(actor_id):
             SELECT id, name, lead_id, routing_board_id, 0 AS legacy FROM departments WHERE org_id = 1
             UNION ALL SELECT id, name, department_lead_id, id, 1 FROM boards b WHERE department_lead_id IS NOT NULL
                 AND NOT EXISTS (SELECT 1 FROM departments WHERE routing_board_id = b.id)
-        ) SELECT s.name, COUNT(t.id) AS total, COUNT(CASE WHEN c.is_done THEN 1 END) AS done
+        ) SELECT s.name, COUNT(t.id) AS total, COUNT(CASE WHEN c.is_done THEN 1 END) AS done,
+          COUNT(t.parent_task_id) AS subtasks, COUNT(CASE WHEN c.is_done THEN t.parent_task_id END) AS subtasks_done
           FROM scope s LEFT JOIN tasks t ON t.archived_at IS NULL AND ((s.legacy = 0 AND t.department_id = s.id)
               OR (t.department_id IS NULL AND t.board_id = s.routing_board_id))
           LEFT JOIN columns c ON c.id = t.column_id

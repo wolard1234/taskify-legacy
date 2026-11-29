@@ -11,12 +11,14 @@
   <script defer src="{{ url_for('static', filename='js/events.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/task.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='js/work_items.js') }}"></script>
 </head>
 <body class="organization-page">
   <main>
     <a class="btn-ghost" href="{{ url_for('board') }}">← К доскам</a>
     <section class="task-page">
-      <p>Задача #{{ task.id }}{% if task.archived_at %} · В архиве{% endif %}</p>
+      <p>{{ 'Подзадача' if task.is_subtask else 'Задача' }} #{{ task.id }}{% if task.archived_at %} · В архиве{% endif %}</p>
+      {% if task.visible_parent_id %}<a class="btn-ghost" href="{{ url_for('task_page', task_id=task.visible_parent_id, section='subtasks') }}">К родительской задаче</a>{% endif %}
       <h1>{{ task.title }}</h1>
       <p class="task-page-description">{{ task.description or 'Нет описания' }}</p>
       <p>Статус: {{ task.col_name or '—' }}{% if task.deadline %} · Срок: {{ task.deadline|fmt_deadline }}{% endif %}</p>
@@ -25,6 +27,41 @@
       {% if task.can_open_board and not task.archived_at %}<a class="btn-ghost" href="{{ url_for('board', board_id=task.board_id, task_id=task.id) }}">Открыть на доске</a>{% endif %}
       {% if task.archived_at %}<a class="btn-ghost" href="{{ url_for('archive_page') }}">Открыть архив</a>{% endif %}
       <button type="button" class="btn-ghost" data-copy-task="{{ task.id }}">Копировать ссылку</button>
+      {% if not task.is_subtask %}
+      <details class="task-section" id="subtasks">
+        <summary>Подзадачи <span data-progress></span></summary>
+        <p role="status"></p>
+        <ul class="work-list"></ul>
+        <button type="button" class="btn-ghost" data-more hidden>Ещё подзадачи</button>
+        <details data-create-subtask hidden>
+          <summary>Новая подзадача</summary>
+          <form>
+            <label>Название <input class="form-input" name="title" required maxlength="200"></label>
+            <div class="form-row-2">
+              <label>Исполнитель <select class="form-input" name="assignee_id"></select></label>
+              <label>Статус <select class="form-input" name="column_id"></select></label>
+              <label>Дедлайн <input class="form-input" type="datetime-local" name="deadline"></label>
+              <label>Приоритет <select class="form-input" name="priority"><option value="medium">Средний</option><option value="low">Низкий</option><option value="high">Высокий</option></select></label>
+            </div>
+            <button type="submit" class="btn-primary">Создать подзадачу</button>
+          </form>
+        </details>
+        <button type="button" class="btn-ghost" data-refresh>Обновить</button>
+      </details>
+      {% endif %}
+      <details class="task-section" id="checklists">
+        <summary>Чек-листы <span data-progress></span></summary>
+        <p role="status"></p>
+        <div data-checklists></div>
+        <button type="button" class="btn-ghost" data-manage aria-pressed="false" hidden>Управлять списками</button>
+        <button type="button" class="btn-ghost" data-new-checklist hidden>Новый чек-лист</button>
+        <button type="button" class="btn-ghost" data-refresh>Обновить</button>
+        <form hidden>
+          <label><span data-editor-label></span> <input class="form-input" name="text" required></label>
+          <button type="submit" class="btn-primary">Сохранить</button>
+          <button type="button" class="btn-ghost" data-cancel>Отмена</button>
+        </form>
+      </details>
       <details class="task-section" id="attachments" data-can-upload="{{ '1' if task.can_comment else '0' }}">
         <summary>Вложения</summary>
         <p role="status"></p>

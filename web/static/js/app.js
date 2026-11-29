@@ -15,7 +15,8 @@ async function syncBoard() {
   if (syncing || document.hidden || !boardIdle()) return;
   syncing = true;
   try {
-    const response = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/sync`);
+    const filter = new URLSearchParams(location.search).get('subtasks') === '0' ? '?subtasks=0' : '';
+    const response = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/sync${filter}`);
     if (response.status === 404 || response.status === 401) { if (boardIdle()) location.assign('/'); return; }
     if (!response.ok) return;
     const state = await response.json();
@@ -252,7 +253,7 @@ function openTaskModal(data = {}) {
   copy.dataset.copyTask = editing ? data.id : '';
   const discussion = $('[data-task-discussion]', taskModal);
   discussion.hidden = !editing;
-  if (editing) discussion.href = `/tasks/${data.id}#comments`;
+  if (editing) discussion.href = `/tasks/${data.id}`;
   const history = $('.event-log', taskModal);
   history.open = false;
   history.hidden = !editing;
@@ -417,8 +418,8 @@ document.addEventListener('click', async e => {
     const button = e.target.closest('.btn-delete');
     if (card.getAttribute('aria-busy') === 'true' || button.disabled) return;
     const label = LANG === 'ru' ? 'В архив' : 'Archive';
-    showConfirm(LANG === 'ru' ? 'Перенести задачу в архив? Она исчезнет с доски, но её можно восстановить.' :
-      'Archive this task? It will leave the board but can be restored.', () => {
+    showConfirm(LANG === 'ru' ? 'Перенести задачу в архив? Её можно восстановить. Подзадачи останутся без изменений.' :
+      'Archive this task? It can be restored. Subtasks will not change.', () => {
       boardMutation(card, button, `/api/tasks/${card.dataset.id}/archive`, {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({version: Number(card.dataset.version)}),
@@ -460,7 +461,7 @@ document.addEventListener('click', async e => {
   history.hidden = false;
   history.dataset.events = `/api/tasks/${task.id}/events`;
   $('[data-copy-task]', taskDetails).dataset.copyTask = task.id;
-  $('[data-task-discussion]', taskDetails).href = `/tasks/${task.id}#comments`;
+  $('[data-task-discussion]', taskDetails).href = `/tasks/${task.id}`;
   taskDetails.showModal();
   taskDetails.scrollTop = 0;
 });
@@ -500,7 +501,7 @@ function buildCardHTML(task) {
       <div class="card-prio-bar prio-${esc(prio)}"></div>
       <div class="card-inner">
         ${tagsHTML}
-        <button type="button" class="card-title" aria-haspopup="dialog">${esc(task.title)}</button>
+        <button type="button" class="card-title" aria-haspopup="dialog">${task.is_subtask ? '↳ ' : ''}${esc(task.title)}</button>
         ${task.description ? `<p class="card-desc">${esc(task.description)}</p>` : ''}
         ${task.sender_name ? `<p class="card-sender"${task.self_assigned ? ' hidden' : ''}>${esc(T.taskFrom)} <strong>${esc(task.sender_name)}</strong></p>` : ''}
         <div class="card-meta-row">
@@ -600,13 +601,16 @@ function initCardDrop(list) {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({column_id: newColId, before_id: Number(card.nextElementSibling?.dataset.id) || null, version: Number(card.dataset.version)}),
       });
-      if (!response.ok) throw new Error();
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}));
+        throw new Error(error.code === 'open_subtasks' ? error.error : T.taskSaveError);
+      }
       card.dataset.version = (await response.json()).version;
       updateCounts();
-    } catch {
+    } catch (error) {
       originalList.insertBefore(card, originalNext?.parentElement === originalList ? originalNext : null);
       card.dataset.colId = previousColumn;
-      showToast(T.taskSaveError, 'error');
+      showToast(error.message || T.taskSaveError, 'error');
     } finally {
       movingCard = false;
     }

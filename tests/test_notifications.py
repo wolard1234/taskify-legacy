@@ -1,6 +1,7 @@
 import os
 from contextlib import closing
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.methods import SendMessage
+from werkzeug.datastructures import FileStorage
 
 from bot.scheduler import deliver_notification, schedule_notifications
 from database import db
@@ -120,6 +122,7 @@ class NotificationTests(IsolatedAsyncioTestCase):
         for _ in range(2):
             self.assertTrue(await deliver_notification(self.bot))
         self.assertFalse(await deliver_notification(self.bot))
+
         self.assertEqual({call.args[0] for call in self.bot.send_message.call_args_list}, {99101, 99102})
         for call in self.bot.send_message.call_args_list:
             self.assertIn("Вас упомянули", call.args[1])
@@ -127,4 +130,34 @@ class NotificationTests(IsolatedAsyncioTestCase):
             self.assertNotIn("Секретный текст", call.args[1])
             self.assertNotIn("docs.example.test", call.args[1])
         write_comment(self.owner, comment_id=comment["id"], body="Правка", mentions=[self.worker, self.co], version=1)
+        self.assertFalse(await deliver_notification(self.bot))
+
+    async def test_subtask_assignment_uses_subtask_label(self):
+        parent = db.add_task(self.owner, self.board, None, "Родитель")
+        child = db.add_task(self.owner, self.board, None, "Проверить поля", assignee_id=self.worker,
+                            parent_task_id=parent["id"], parent_version=1)
+        self.assertTrue(await deliver_notification(self.bot))
+        self.assertFalse(await deliver_notification(self.bot))
+        self.assertIn(f"Вам назначили подзадачу</b>\n#{child['id']} Проверить поля", self.bot.send_message.call_args.args[1])
+
+    async def test_quarantined_file_does_not_delay_direct_mention_without_attachment_subscription(self):
+        task = db.add_task(self.owner, self.board, None, "Обсуждение", assignee_id=self.worker)
+        self.assertTrue(await deliver_notification(self.bot))
+        self.bot.send_message.reset_mock()
+        root = Path(self.enterContext(TemporaryDirectory()))
+        with closing(FileStorage(stream=BytesIO(b"sample"), filename="sample.txt", content_type="text/plain")) as file:
+            ids = add_attachments(task["id"], self.owner, files=[file], draft=True, request_key="pending", root=root)
+        write_comment(self.owner, task_id=task["id"], body="Сверка", mentions=[self.co], attachment_ids=ids)
+        now = self.deliveries("comment.created")[0]["next_attempt_at"]
+        with patch("bot.scheduler.time", return_value=now):
+            self.assertTrue(await deliver_notification(self.bot))
+            self.assertFalse(await deliver_notification(self.bot))
+        self.assertEqual(self.bot.send_message.call_args.args[0], 99102)
+        self.assertIn("Вас упомянули", self.bot.send_message.call_args.args[1])
+        with patch("bot.scheduler.time", return_value=now + 90):
+            self.assertTrue(await deliver_notification(self.bot))
+        self.assertEqual(self.bot.send_message.call_args.args[0], 99101)
+        self.assertNotIn("Готовых вложений", self.bot.send_message.call_args.args[1])
+        with closing(db.get_connection()) as conn, conn:
+            conn.execute("UPDATE attachments SET status='ready' WHERE id=?", ids)
         self.assertFalse(await deliver_notification(self.bot))

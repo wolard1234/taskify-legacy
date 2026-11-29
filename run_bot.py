@@ -14,7 +14,7 @@ load_dotenv()
 
 from database.db import DB_PATH
 from database.migrations import require_schema
-from bot.handlers import comments, notifications, start, tasks
+from bot.handlers import checklists, comments, notifications, start, tasks
 from bot.navigation import track_sent_messages
 from bot.scheduler import notification_worker
 from settings import HEARTBEAT, web_origin
@@ -27,6 +27,7 @@ def create_dispatcher() -> Dispatcher:
     dp.include_router(start.router)
     dp.include_router(notifications.router)
     dp.include_router(comments.router)
+    dp.include_router(checklists.router)
     dp.include_router(tasks.router)
     return dp
 

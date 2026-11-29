@@ -17,6 +17,7 @@ from database.access import redeem_challenge, set_admission
 from database.migrations import migrate
 from services.organization import save_structure, update_employee
 from run_bot import create_dispatcher
+from services.checklists import list_checklists, write_checklist
 from services.comments import write_comment
 
 
@@ -144,6 +145,34 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         db.update_task(task["id"], owner, {"assignee_id": None}, version=3)
         self.assertIn("недоступно", (await self.feed(512, text="Не сохранять"))[0].text)
         self.assertTrue((await self.feed(512, callback=prefix))[0].show_alert)
+
+    async def test_checklist_buttons_reject_stale_versions_and_current_revocation(self):
+        owner = db.get_or_create_user(513, "tester513")["id"]
+        worker = db.get_or_create_user(514, "tester514")["id"]
+        for tg in (513, 514):
+            set_admission(tg, "active")
+        board = db.add_board(owner, "Чек-лист")['id']
+        db.add_board_member(board, user_id=worker, role="viewer")
+        task = db.add_task(owner, board, None, "Контроль", assignee_id=worker)["id"]
+        checklist = write_checklist(owner, "list.create", {"title": "Сверка", "version": 1}, task_id=task)["id"]
+        item = write_checklist(owner, "item.create", {"body": "Проверить", "version": 2}, checklist_id=checklist)["id"]
+        card, _ = await self.feed(514, callback=f"task:view:{task}")
+        button = next(row[0] for row in card.reply_markup.inline_keyboard if row[0].text == "Чек-листы")
+        _, panel = await self.feed(514, callback=button.callback_data)
+        self.assertIn("0/1", panel.text)
+        _, panel = await self.feed(514, callback=panel.reply_markup.inline_keyboard[0][0].callback_data)
+        toggle = panel.reply_markup.inline_keyboard[0][0].callback_data
+        self.assertEqual(toggle, f"cl:t:{task:x}:{item:x}:3:1")
+        ack, panel = await self.feed(514, callback=toggle)
+        self.assertIn("Сохранено", ack.text)
+        self.assertIn("1/1", panel.text)
+        stale, _ = await self.feed(514, callback=toggle)
+        self.assertIn("изменились", stale.text)
+        self.assertEqual(list_checklists(task, owner)["progress"], {"total": 1, "done": 1})
+        reverse = panel.reply_markup.inline_keyboard[0][0].callback_data
+        db.remove_board_member(board, worker, owner)
+        db.update_task(task, owner, {"assignee_id": None}, version=4)
+        self.assertTrue((await self.feed(514, callback=reverse))[0].show_alert)
 
     async def test_archive_confirmation_and_replayed_add_message(self):
         user = db.get_or_create_user(504, "tester504")["id"]

@@ -53,6 +53,7 @@
   <div class="sidebar-divider"></div>
   <a class="btn-ghost" href="{{ url_for('archive_page') }}">{{ 'Архив задач' if lang == 'ru' else 'Task archive' }}</a>
   <a class="btn-ghost" href="{{ url_for('notification_settings') }}">{{ 'Уведомления' if lang == 'ru' else 'Notifications' }}</a>
+  <a class="btn-ghost" href="{{ url_for('board', board_id=active_board.id) }}{% if show_subtasks %}&amp;subtasks=0{% endif %}">{{ ('Скрыть подзадачи' if show_subtasks else 'Показать подзадачи') if lang == 'ru' else ('Hide subtasks' if show_subtasks else 'Show subtasks') }}</a>
   <div class="sidebar-section-label">{{ 'Общие доски' if lang == 'ru' else 'Shared with me' }}</div>
   <nav class="boards-nav">
     {% for b in shared_boards %}
@@ -201,7 +202,7 @@
                 {% endfor %}
               </div>
               {% endif %}
-              <button type="button" class="card-title" aria-haspopup="dialog">{{ task.title }}</button>
+              <button type="button" class="card-title" aria-haspopup="dialog">{% if task.parent_task_id %}↳ {% endif %}{{ task.title }}</button>
               {% if task.description %}
               <p class="card-desc">{{ task.description }}</p>
               {% endif %}
@@ -293,7 +294,7 @@
   {% include 'events.html' %}
   <form method="dialog" class="modal-ft" id="task-details-close">
     <button type="button" class="btn-ghost" data-copy-task="">{{ 'Копировать ссылку' if lang == 'ru' else 'Copy link' }}</button>
-    <a class="btn-ghost" data-task-discussion>{{ 'Обсуждение' if lang == 'ru' else 'Discussion' }}</a>
+    <a class="btn-ghost" data-task-discussion>{{ 'Карточка задачи' if lang == 'ru' else 'Task page' }}</a>
     <button class="btn-ghost">{{ 'Закрыть' if lang == 'ru' else 'Close' }}</button>
   </form>
 </dialog>
@@ -394,7 +395,7 @@
     {% include 'events.html' %}
     <div class="modal-ft">
       <button type="button" class="btn-ghost" data-copy-task="" hidden>{{ 'Копировать ссылку' if lang == 'ru' else 'Copy link' }}</button>
-      <a class="btn-ghost" data-task-discussion hidden>{{ 'Обсуждение' if lang == 'ru' else 'Discussion' }}</a>
+      <a class="btn-ghost" data-task-discussion hidden>{{ 'Карточка задачи' if lang == 'ru' else 'Task page' }}</a>
       <button type="button" class="btn-ghost" id="modal-cancel">{{ 'Отмена' if lang == 'ru' else 'Cancel' }}</button>
       <button type="submit" class="btn-primary" id="modal-save">{{ 'Сохранить' if lang == 'ru' else 'Save' }}</button>
     </div>

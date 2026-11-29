@@ -10,6 +10,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from PIL import Image
+from werkzeug.test import EnvironBuilder
 
 from database import db
 from database.access import set_admission
@@ -45,8 +46,11 @@ class AttachmentTests(TestCase):
         sign_in(self.reader, self.worker)
 
     def upload(self, files, key="sample", draft=False):
-        return self.client.post(self.path + "/attachments", data={"files": [(BytesIO(content), filename, mime) for filename, mime, content in files],
-            "draft": "1" if draft else "0"}, headers={"Idempotency-Key": key})
+        with closing(EnvironBuilder(path=self.path + "/attachments", method="POST", headers={"Idempotency-Key": key},
+                data={"files": [(BytesIO(content), filename, mime) for filename, mime, content in files], "draft": "1" if draft else "0"})) as builder:
+            environ = builder.get_environ()
+            with closing(environ["wsgi.input"]):
+                return self.client.open(environ)
 
     def test_all_formats_quarantine_protected_preview_download_and_paired_restore(self):
         fixtures = {"txt": b"Synthetic\n", "csv": b"column,value\nrow,1\n", "pdf": b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"}
@@ -131,6 +135,8 @@ class AttachmentTests(TestCase):
         orphan.write_bytes(b"orphan")
         self.assertEqual(reconcile_attachments(), {"expired_drafts": 1, "removed_objects": 2})
         self.assertFalse(orphan.exists())
+        self.assertEqual(self.upload(file, key="expiry", draft=True).status_code, 409)
+        self.assertGreater(self.upload(file, key="new-draft", draft=True).json["ids"][0], draft)
 
     def test_format_limits_quota_and_write_failure(self):
         for value in (("../sample.txt", "text/plain", b"sample"), ("sample.txt", "image/png", b"sample"),

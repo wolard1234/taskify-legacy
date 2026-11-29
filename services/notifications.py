@@ -30,7 +30,6 @@ REASONS = {
     "status": ("status", "Статус изменён"),
     "archived": ("status", "Задача в архиве"),
     "restored": ("status", "Задача восстановлена"),
-    "subtask": ("status", "Изменились подзадачи"),
     "checklist": ("status", "Изменился чек-лист"),
     "digest": ("digest", "Ваши задачи"),
     "team_digest": ("digest", "Сводка по отделам"),
@@ -133,8 +132,8 @@ def task_recipients(conn, task_id, actor_id, kind, changes, context):
         groups["mention"] = context.get("mentioned", [])
     if context.get("attachment_ids"):
         groups["attachment"] = participants
-    if kind in ("subtask.created", "checklist.changed"):
-        groups[kind.split(".")[0]] = participants
+    if kind == "checklist.changed":
+        groups["checklist"] = participants
     for reason, people in groups.items():
         for user in people:
             recipients[user].add(reason)

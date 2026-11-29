@@ -123,7 +123,8 @@ def notification_message(conn, row, reasons):
     if not reasons:
         return None
     reason = reasons[0]
-    text = f"<b>{REASONS[reason][1]}</b>"
+    label = "Вам назначили подзадачу" if reason == "primary" and context.get("is_subtask") else REASONS[reason][1]
+    text = f"<b>{label}</b>"
     if reason == "removed":
         return text, []
     text += f"\n#{task['id']} {escape(task['title'][:250])}"
@@ -152,6 +153,7 @@ async def deliver_notification(bot):
             SELECT d.id FROM notification_deliveries d JOIN notification_jobs j ON j.id=d.job_id
             LEFT JOIN outbox_events o ON o.id=j.outbox_id WHERE ((d.status='pending' AND d.next_attempt_at<=?) OR
             (d.status='processing' AND d.lease_until<=?)) AND (
+                NOT EXISTS (SELECT 1 FROM json_each(d.reasons) WHERE value='attachment') OR
                 (json_array_length(d.reasons)>1 AND unixepoch(o.created_at)+90<=?) OR NOT EXISTS (
                     SELECT 1 FROM json_each(j.context,'$.attachment_ids') ids JOIN attachments a ON a.id=ids.value WHERE a.status='pending_scan'))
             ORDER BY d.next_attempt_at, d.id LIMIT 1) RETURNING *""", (now + 60, now, now, now)).fetchone()

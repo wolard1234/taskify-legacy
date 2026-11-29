@@ -19,7 +19,7 @@ from settings import web_origin
 from database.db import (
     get_or_create_user, get_or_create_default_board,
     get_all_tasks_for_user,
-    add_task, get_columns, move_task, update_task, TaskConflict, get_stats, get_task,
+    add_task, get_columns, move_task, update_task, TaskConflict, OpenSubtasks, get_stats, get_task,
     get_boards, get_tags,
 )
 from services.attachments import list_attachments
@@ -111,6 +111,8 @@ def task_actions_kb(task: dict, next_column: dict | None, source: str) -> Inline
         )])
     unread = f" ({task['unread_comments']} новых)" if task["unread_comments"] else ""
     kb.append([InlineKeyboardButton(text=f"Комментарии{unread}", callback_data=f"comments:l:{task['id']:x}")])
+    if task["has_checklists"]:
+        kb.append([InlineKeyboardButton(text="Чек-листы", callback_data=f"cl:v:{task['id']:x}")])
     footer = []
     if task["can_archive"]:
         action, label = ("r", "Восстановить") if task["archived_at"] else ("a", "В архив")
@@ -132,7 +134,8 @@ def _fmt_short(t: dict) -> str:
     if len(title) > 120:
         title = title[:119] + "…"
     unread = f" · {t['unread_comments']} нов." if t["unread_comments"] else ""
-    return f"<code>#{t['id']}</code> <b>{escape(title)}</b> {prio}{dl}{unread}"
+    child = "↳ " if t["parent_task_id"] is not None else ""
+    return f"{child}<code>#{t['id']}</code> <b>{escape(title)}</b> {prio}{dl}{unread}"
 
 
 def _fmt_full(t: dict) -> str:
@@ -356,7 +359,11 @@ async def cb_task_view(call: CallbackQuery, user: dict):
     if task_id > 2**63 - 1 or any(column_id > 2**63 - 1 for column_id in target):
         await call.answer("Задача недоступна.", show_alert=True)
         return
-    moved = action == "m" and move_task(task_id, user["id"], target[0], version=target[1], source_kind="telegram")
+    feedback = None
+    try:
+        moved = action == "m" and move_task(task_id, user["id"], target[0], version=target[1], source_kind="telegram")
+    except OpenSubtasks as exc:
+        feedback, moved = str(exc), False
     task = get_task(task_id, user["id"])
     if not task:
         await call.answer("Задача не найдена.", show_alert=True)
@@ -364,10 +371,9 @@ async def cb_task_view(call: CallbackQuery, user: dict):
     columns = get_columns(task["board_id"]) if task["can_transition"] else []
     next_index = next((i + 1 for i, column in enumerate(columns) if column["id"] == task["column_id"]), 0)
     next_column = columns[next_index] if next_index < len(columns) else None
-    feedback = None
     if moved and task["col_name"]:
         feedback = f"Задача перемещена в «{task['col_name']}»"
-    elif action != "view":
+    elif action != "view" and feedback is None:
         feedback = "Следующий этап изменился." if next_column else "Следующего этапа нет."
     attachments = list_attachments(task_id, user["id"])
     if attachments is None:

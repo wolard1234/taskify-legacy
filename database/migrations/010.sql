@@ -1,5 +1,5 @@
 CREATE TABLE attachments (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id INTEGER NOT NULL REFERENCES tasks(id),
     comment_id INTEGER REFERENCES comments(id),
     uploaded_by_id INTEGER NOT NULL REFERENCES users(id),

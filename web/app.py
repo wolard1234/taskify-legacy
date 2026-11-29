@@ -35,13 +35,14 @@ from database.db import (
     # tags
     get_tags, add_tag, delete_tag,
     # tasks
-    get_tasks_by_column, get_task, list_tasks, add_task, update_task, task_events, InvalidAssignee, TaskConflict,
+    get_tasks_by_column, get_task, list_tasks, add_task, update_task, task_events, task_subtasks, InvalidAssignee, TaskConflict, OpenSubtasks,
     # stats
     get_board_stats,
 )
 from database.access import redeem_challenge, resolve_session, revoke_session
 from database.migrations import require_schema
 from services.attachments import MAX_BYTES, MAX_ITEMS, access_attachment, add_attachments, list_attachments, upload_slot
+from services.checklists import list_checklists, write_checklist
 from services.comments import list_comments, mark_comments_read, mention_candidates, write_comment
 from services.notifications import CATEGORIES, TASK_SCOPE, preferences
 from services.permissions import TASK_COLLAB
@@ -141,7 +142,7 @@ def _valid_csrf():
 
 def _next_path(value):
     return value if value in ("/admin", "/archive", "/notifications") or re.fullmatch(
-        r"(?:/\?board_id=[1-9][0-9]{0,18}|/tasks/[1-9][0-9]{0,18}(?:\?section=(?:attachments|comments|subtasks|checklists))?)", value) else "/"
+        r"(?:/\?board_id=[1-9][0-9]{0,18}(?:&subtasks=0)?|/tasks/[1-9][0-9]{0,18}(?:\?section=(?:attachments|comments|subtasks|checklists))?)", value) else "/"
 
 
 @app.get("/notifications")
@@ -435,11 +436,13 @@ def board():
     is_owner = active_board["user_id"] == user["id"]
 
     columns = get_columns(active_board["id"])
+    show_subtasks = request.args.get("subtasks") != "0"
     columns_data = []
     for col in columns:
         columns_data.append({
             **col,
-            "tasks": get_tasks_by_column(active_board["id"], col["id"], user["id"]),
+            "tasks": [task for task in get_tasks_by_column(active_board["id"], col["id"], user["id"])
+                      if show_subtasks or task["parent_task_id"] is None],
         })
 
     # show board owner's tags when viewing a shared board
@@ -457,6 +460,7 @@ def board():
         shared_boards=shared_boards,
         active_board=active_board,
         board_signature=board_signature(columns_data),
+        show_subtasks=show_subtasks,
         is_owner=is_owner,
         readonly=not user_can_edit_board(active_board["id"], user["id"]),
         is_admin=employee_scope(user["id"])["role"] == "admin",
@@ -485,7 +489,9 @@ def api_board_sync(board_id):
     user_id = g.user["id"]
     if board_id >= 2**63 or not get_board(board_id, user_id):
         return jsonify(error="Not found"), 404
-    columns = [{**col, "tasks": get_tasks_by_column(board_id, col["id"], user_id)} for col in get_columns(board_id)]
+    show_subtasks = request.args.get("subtasks") != "0"
+    columns = [{**col, "tasks": [task for task in get_tasks_by_column(board_id, col["id"], user_id)
+                 if show_subtasks or task["parent_task_id"] is None]} for col in get_columns(board_id)]
     return jsonify(signature=board_signature(columns), can_edit=user_can_edit_board(board_id, user_id))
 
 
@@ -710,11 +716,11 @@ def api_task_events(task_id):
 
 
 def task_dto(task):
-    return {key: task[key] for key in (
+    return {"parent_task_id": task["visible_parent_id"], **{key: task[key] for key in (
         "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "assignees", "column_id", "col_name", "is_done",
         "board_id", "department_id", "project_id", "origin_board_id", "version", "updated_at", "completed_at", "archived_at",
-        "can_open_board", "can_edit", "can_transition", "can_archive", "sender_name", "self_assigned", "unread_comments",
-    )}
+        "can_open_board", "can_edit", "can_transition", "can_archive", "sender_name", "self_assigned", "unread_comments", "is_subtask",
+    )}}
 
 
 @app.get("/api/tasks")
@@ -723,17 +729,84 @@ def api_list_tasks():
     scope = request.args.get("scope", "mine")
     status = request.args.get("status", "")
     archive = request.args.get("archived", "0")
+    query = request.args.get("q", "").strip()
     ids = {key: request.args.get(key, type=int) for key in ("cursor", "department_id", "board_id", "limit")}
     if (scope not in ("mine", "created", "assigned_by", "board", "all") or status not in ("", "open", "done")
             or archive not in ("0", "1") or (scope == "board" and ids["board_id"] is None)
             or any(key in request.args and (value is None or not 0 < value < 2**63) for key, value in ids.items())
-            or (ids["limit"] is not None and ids["limit"] > 100)):
+            or len(query) > 200 or (ids["limit"] is not None and ids["limit"] > 100)):
         return jsonify(error="Invalid filters"), 400
     if scope == "board" and not get_board(ids["board_id"], g.user["id"]):
         return jsonify(error="Not found"), 404
     ids["limit"] = ids["limit"] or 50
-    tasks, cursor = list_tasks(g.user["id"], scope=scope, status={"": None, "open": 0, "done": 1}[status], archived=archive == "1", **ids)
+    tasks, cursor = list_tasks(g.user["id"], scope=scope, status={"": None, "open": 0, "done": 1}[status], archived=archive == "1", query=query, **ids)
     return jsonify(tasks=[task_dto(task) for task in tasks], next_cursor=cursor)
+
+
+@app.route("/api/tasks/<int:task_id>/subtasks", methods=["GET", "POST"])
+@login_required
+def api_subtasks(task_id):
+    if not 0 < task_id < 2**63:
+        return jsonify(error="Not found"), 404
+    user_id = g.user["id"]
+    if request.method == "GET":
+        cursor = request.args.get("cursor", type=int)
+        if "cursor" in request.args and (cursor is None or not 0 < cursor < 2**63):
+            return jsonify(error="Invalid pagination"), 400
+        result = task_subtasks(task_id, user_id, cursor=cursor)
+        return jsonify(result) if result is not None else (jsonify(error="Not found"), 404)
+    data = request.get_json(silent=True)
+    key = request.headers.get("Idempotency-Key", "")
+    if not isinstance(data, dict) or data.keys() - {"title", "description", "column_id", "version", "deadline", "priority", "assignee_id", "co_assignee_ids"}:
+        return jsonify(error="Invalid subtask"), 400
+    version, column = data.get("version"), data.get("column_id")
+    if (type(version) is not int or not 0 < version < 2**63 or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", key)
+            or column is not None and (type(column) is not int or not 0 < column < 2**63)):
+        return jsonify(error="Parent version and Idempotency-Key required"), 400
+    task = get_task(task_id, user_id)
+    if task is None:
+        return jsonify(error="Not found"), 404
+    try:
+        child = add_task(user_id, task["board_id"], column, data.get("title"), description=data.get("description", ""),
+                         priority=data.get("priority", "medium"), deadline=data.get("deadline"), assignee_id=data.get("assignee_id"),
+                         co_assignee_ids=data.get("co_assignee_ids"), parent_task_id=task_id, parent_version=version,
+                         request_key=key, source_kind="web")
+    except PermissionError:
+        return jsonify(error="Not found"), 404
+    except TaskConflict as exc:
+        return jsonify(error=str(exc)), 409
+    except ValueError as exc:
+        return task_validation_error(exc)
+    return jsonify(task_dto(child)), 201
+
+
+@app.get("/api/tasks/<int:task_id>/checklists")
+@login_required
+def api_list_checklists(task_id):
+    result = list_checklists(task_id, g.user["id"]) if 0 < task_id < 2**63 else None
+    return jsonify(result) if result is not None else (jsonify(error="Not found"), 404)
+
+
+@app.post("/api/tasks/<int:task_id>/checklists", defaults={"operation": "list.create"})
+@app.put("/api/tasks/<int:task_id>/checklists/order", defaults={"operation": "list.order"})
+@app.route("/api/checklists/<int:checklist_id>", methods=["PATCH", "DELETE"])
+@app.post("/api/checklists/<int:checklist_id>/items", defaults={"operation": "item.create"})
+@app.put("/api/checklists/<int:checklist_id>/items/order", defaults={"operation": "item.order"})
+@app.route("/api/checklist-items/<int:item_id>", methods=["PATCH", "DELETE"])
+@app.put("/api/checklist-items/<int:item_id>/completion", defaults={"operation": "item.toggle"})
+@login_required
+def api_write_checklist(task_id=None, checklist_id=None, item_id=None, operation=None):
+    if any(value is not None and not 0 < value < 2**63 for value in (task_id, checklist_id, item_id)):
+        return jsonify(error="Not found"), 404
+    if operation is None:
+        operation = ("item" if item_id is not None else "list") + (".delete" if request.method == "DELETE" else ".edit")
+    try:
+        result = write_checklist(g.user["id"], operation, request.get_json(silent=True), task_id=task_id, checklist_id=checklist_id, item_id=item_id)
+    except TaskConflict as exc:
+        return jsonify(error=str(exc)), 409
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return (jsonify(result), 201 if operation.endswith(".create") else 200) if result else (jsonify(error="Not found"), 404)
 
 
 @app.get("/archive")
@@ -916,9 +989,14 @@ def api_add_attachments(task_id):
             request.max_form_parts = MAX_ITEMS + 1
             with upload_slot() as root:
                 mode = request.form.get("draft", "0")
-                if mode not in ("0", "1") or set(request.form) - {"draft"} or set(request.files) != {"files"}:
-                    raise ValueError("Invalid multipart attachment data")
-                ids = add_attachments(task_id, g.user["id"], files=request.files.getlist("files"), draft=mode == "1", request_key=key, root=root)
+                parts = request.files
+                try:
+                    if mode not in ("0", "1") or set(request.form) - {"draft"} or set(parts) != {"files"}:
+                        raise ValueError("Invalid multipart attachment data")
+                    ids = add_attachments(task_id, g.user["id"], files=parts.getlist("files"), draft=mode == "1", request_key=key, root=root)
+                finally:
+                    for _, part in parts.items(multi=True):
+                        part.close()
         else:
             data = request.get_json(silent=True)
             if (not isinstance(data, dict) or data.keys() != {"links", "draft"} or type(data["draft"]) is not bool
@@ -1001,6 +1079,9 @@ def api_update_task(task_id, action="edit"):
     try:
         task, _ = update_task(task_id, user["id"], data, tag_ids=tag_ids,
                                               version=version, action=action, before_id=before_id, source_kind="web")
+    except OpenSubtasks as error:
+        return jsonify(code="open_subtasks", error=str(error) if session.get("lang", "ru") == "ru" else
+                       "Complete or archive open subtasks first."), 409
     except TaskConflict as error:
         current = get_task(task_id, user["id"])
         if current is None:

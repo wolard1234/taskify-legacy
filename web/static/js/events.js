@@ -3,6 +3,7 @@ const eventLabels = {
   'task.moved': 'Перемещение', 'task.archived': 'Архивирование', 'task.restored': 'Восстановление',
   'comment.created': 'Новый комментарий', 'comment.updated': 'Правка комментария', 'comment.deleted': 'Удаление комментария',
   'attachment.added': 'Добавление вложений', 'attachment.removed': 'Удаление вложения',
+  'subtask.created': 'Новая подзадача', 'checklist.changed': 'Изменение чек-листа',
   'employee.access': 'Изменение допуска', 'department.saved': 'Изменение отдела', 'project.saved': 'Изменение проекта',
   'project.membership': 'Участие в проекте', 'board.scope': 'Область доступа доски', 'board.membership': 'Участие в доске',
   'board.legacy_routing': 'Настройка прежнего маршрута', 'board.deleted': 'Удаление пустой доски', 'tag.deleted': 'Удаление метки',
@@ -12,6 +13,7 @@ const fieldLabels = {
   assignee_id: 'Исполнитель', assignees: 'Состав исполнителей', assigned_by_id: 'Назначил', priority: 'Приоритет', deadline: 'Срок', tags: 'Метки',
   completed_at: 'Завершено', archived_at: 'Архивировано', archived_by_id: 'Архивировал', position: 'Порядок',
   origin_board_id: 'Исходная доска', origin_project_id: 'Исходный проект', comment: 'Комментарий', mentions: 'Упоминания', attachments: 'Вложения',
+  subtasks: 'Подзадачи', checklist: 'Чек-лист', checklist_item: 'Пункт чек-листа',
 };
 
 document.addEventListener('toggle', event => {

@@ -1004,6 +1004,9 @@ ul, ol { list-style: none; }
 .event-log li + li { margin-block-start: .85rem; }
 .event-log li p { white-space: pre-wrap; margin: .2rem 0; }
 .task-page-description, #task-conflict dd { white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-page [hidden] { display: none; }
+.task-page form { grid-template-columns: minmax(0, 1fr); }
+.task-page form > button { justify-self: start; }
 #task-conflict dt { font-weight: 600; }
 #task-conflict dd { margin: .25rem 0 .75rem; }
 #task-conflict button { margin-block: .25rem; }
@@ -1028,3 +1031,9 @@ ul, ol { list-style: none; }
 .attachment-list, .attachment-picker li { overflow-wrap: anywhere; }
 .attachment-list li { padding-block: .3rem; }
 .attachment-list img { display: block; max-width: min(100%, 240px); max-height: 180px; object-fit: contain; }
+.work-list, .checklist-items { padding-inline-start: 1.2rem; overflow-wrap: anywhere; }
+.work-list li, .checklist-items li { margin-block: .45rem; }
+.work-list a { color: var(--accent); text-decoration: underline; }
+.task-page .checklist-items label { display: flex; align-items: baseline; gap: .45rem; }
+.checklist-tools { display: flex; flex-wrap: wrap; gap: .25rem; }
+#checklists:not([data-managing]) .checklist-tools { display: none; }
