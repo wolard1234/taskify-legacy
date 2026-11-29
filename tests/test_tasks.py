@@ -1,4 +1,6 @@
 from pathlib import Path
+from contextlib import closing
+from sqlite3 import IntegrityError
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
@@ -74,3 +76,28 @@ class TaskCommandsTests(TestCase):
         self.assertEqual(response["tasks"][0]["id"], ids[1])
         self.assertEqual(self.client.get(f"/api/tasks?scope=mine&cursor={response['next_cursor']}").json["tasks"][0]["id"], ids[0])
         self.assertEqual(self.client.post(f"/api/tasks/{ids[0]}/archive", json={"version": 1}).status_code, 404)
+
+    def test_history_acl_immutability_and_atomicity(self):
+        task = self.client.post("/api/tasks", json={"board_id": self.board, "title": "Исходное название"}).json
+        task_id = task["id"]
+        url = f"/api/tasks/{task_id}"
+        self.assertEqual(self.client.patch(url, json={"version": 1, "title": "Новое название"}).status_code, 200)
+        with patch("database.db.record_task_event", side_effect=RuntimeError("fail before commit")):
+            with self.assertRaises(RuntimeError):
+                db.update_task(task_id, self.owner, {"title": "Не записано"}, version=2)
+        self.assertEqual(db.get_task(task_id, self.owner)["title"], "Новое название")
+        self.assertTrue(db.move_task(task_id, self.owner, self.doing, version=2, source_kind="telegram"))
+        self.assertEqual(self.client.post(url + "/move", json={"version": 3, "column_id": self.done}).status_code, 200)
+        events = self.client.get(url + "/events").json["events"]
+        self.assertEqual([(event["event_type"], event["source"], event["task_version"]) for event in events], [
+            ("task.moved", "web", 4), ("task.moved", "telegram", 3), ("task.updated", "web", 2), ("task.created", "web", 1),
+        ])
+        self.assertEqual(events[2]["changes"]["title"], {"old": "Исходное название", "new": "Новое название"})
+        with closing(db.get_connection()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox_events WHERE status = 'held'").fetchone()[0], 4)
+            with self.assertRaises(IntegrityError):
+                conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
+        self.assertEqual(self.client.post(url + "/archive", json={"version": 4}).status_code, 200)
+        self.assertEqual(self.client.get(url + "/events").json["events"][0]["event_type"], "task.archived")
+        sign_in(self.client, self.other)
+        self.assertEqual(self.client.get(url + "/events").status_code, 404)

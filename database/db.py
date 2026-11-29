@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from services.events import record_audit, record_task_event
 from services.permissions import BOARD_EDIT, BOARD_READ, TASK_READ, TASK_TRANSITION, organization_role
 
 DB_PATH = os.getenv("TASKIFY_DB_PATH") or os.path.join(os.path.dirname(__file__), "taskify.db")
@@ -149,7 +150,9 @@ def delete_board(board_id: int, user_id: int) -> bool:
             OR EXISTS (SELECT 1 FROM board_members WHERE board_id = ? AND department_staff = 1)
             OR (SELECT COUNT(*) FROM boards WHERE user_id = ?) <= 1""", (board_id,) * 6 + (user_id,)).fetchone():
             raise TaskConflict("Board contains tasks, routing or is the last board")
-        return conn.execute("DELETE FROM boards WHERE id = ?", (board_id,)).rowcount == 1
+        conn.execute("DELETE FROM boards WHERE id = ?", (board_id,))
+        record_audit(conn, user_id, "board.deleted", "board", board_id, old={"exists": True})
+        return True
 
 
 def get_or_create_default_board(user_id: int) -> dict:
@@ -178,62 +181,39 @@ def get_board_members(board_id: int) -> list[dict]:
 
 
 def add_board_member(board_id: int, username: str = "", *, user_id=None, role="editor", actor_id=None) -> dict | None:
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("BEGIN IMMEDIATE")
-    key, value = ("id", user_id) if user_id is not None else ("username", username.lstrip("@").strip())
-    cur.execute(f"SELECT id FROM users WHERE {key} = ? COLLATE NOCASE AND admission_status = 'active' LIMIT 2", (value,))
-    rows = cur.fetchall()
-    if len(rows) != 1:
-        conn.close()
-        return None
-    target_user_id = rows[0]["id"]
-    # check not already owner
-    cur.execute("SELECT user_id FROM boards WHERE id = ?", (board_id,))
-    board_row = cur.fetchone()
-    if not board_row or board_row["user_id"] == target_user_id or (
-        actor_id is not None and (board_row["user_id"] != actor_id or not _board_has_editor(conn, board_id, actor_id))
-    ):
-        conn.close()
-        return None  # can't add owner as member
-    try:
-        cur.execute(
-            "INSERT INTO board_members (board_id, user_id, role) VALUES (?, ?, ?)",
-            (board_id, target_user_id, role),
-        )
-        conn.commit()
-    except sqlite3.IntegrityError:
-        conn.close()
-        return None  # already a member
-    member_id = cur.lastrowid
-    cur.execute(
-        """SELECT bm.*, u.username, u.telegram_id
-           FROM board_members bm
-           JOIN users u ON bm.user_id = u.id
-           WHERE bm.id = ?""",
-        (member_id,),
-    )
-    mrow = cur.fetchone()
-    conn.close()
-    return dict(mrow) if mrow else None
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        board = conn.execute("SELECT user_id FROM boards WHERE id = ?", (board_id,)).fetchone()
+        if board is None or (actor_id is not None and (board["user_id"] != actor_id or not _board_has_editor(conn, board_id, actor_id))):
+            return None
+        key, value = ("id", user_id) if user_id is not None else ("username", username.lstrip("@").strip())
+        rows = conn.execute(f"SELECT id, username, telegram_id FROM users WHERE {key} = ? COLLATE NOCASE AND admission_status = 'active' LIMIT 2", (value,)).fetchall()
+        if len(rows) != 1 or rows[0]["id"] == board["user_id"]:
+            return None
+        target = rows[0]
+        member = conn.execute("""INSERT INTO board_members (board_id, user_id, role) VALUES (?, ?, ?)
+            ON CONFLICT (board_id, user_id) DO NOTHING RETURNING *""", (board_id, target["id"], role)).fetchone()
+        if member is None:
+            return None
+        record_audit(conn, actor_id, "board.membership", "board", board_id,
+                     new={"user_id": target["id"], "role": role}, source="system" if actor_id is None else "web")
+        return {**member, "username": target["username"], "telegram_id": target["telegram_id"]}
 
 
 def remove_board_member(board_id: int, member_user_id: int, actor_id: int) -> bool:
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute(
-        """DELETE FROM board_members WHERE board_id = ? AND user_id = ? AND EXISTS (
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        removed = conn.execute("""DELETE FROM board_members WHERE board_id = ? AND user_id = ? AND EXISTS (
             SELECT 1 FROM boards b JOIN users u ON u.id = b.user_id
-            WHERE b.id = board_members.board_id AND u.id = ? AND u.admission_status = 'active')""",
-        (board_id, member_user_id, actor_id),
-    )
-    changed = cur.rowcount > 0
-    if changed:
-        cur.execute("UPDATE boards SET department_lead_id = NULL WHERE id = ? AND department_lead_id = ?",
-                    (board_id, member_user_id))
-    conn.commit()
-    conn.close()
-    return changed
+            WHERE b.id = board_members.board_id AND u.id = ? AND u.admission_status = 'active') RETURNING role, department_staff""",
+            (board_id, member_user_id, actor_id)).fetchone()
+        if removed is None:
+            return False
+        lead_removed = conn.execute("UPDATE boards SET department_lead_id = NULL WHERE id = ? AND department_lead_id = ?",
+                                    (board_id, member_user_id)).rowcount == 1
+        record_audit(conn, actor_id, "board.membership", "board", board_id,
+                     old={"user_id": member_user_id, **removed, "department_lead": lead_removed})
+        return True
 
 
 def get_boards_shared_with_user(user_id: int) -> list[dict]:
@@ -345,14 +325,19 @@ def _departments(conn, owner_id, viewer_id):
 def update_department(board_id: int, owner_id: int, lead_id: int | None, staff_ids: set[int]) -> bool:
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        if not conn.execute("SELECT 1 FROM boards WHERE id = ? AND user_id = ?", (board_id, owner_id)).fetchone():
+        board = conn.execute("""SELECT b.department_lead_id FROM boards b JOIN users u ON u.id = b.user_id
+            WHERE b.id = ? AND u.id = ? AND u.admission_status = 'active'""", (board_id, owner_id)).fetchone()
+        if board is None:
             return False
-        members = {row["user_id"] for row in conn.execute("SELECT user_id FROM board_members WHERE board_id = ?", (board_id,))}
-        if not staff_ids <= members or (lead_id is not None and lead_id != owner_id and lead_id not in members):
+        members = dict(conn.execute("SELECT user_id, department_staff FROM board_members WHERE board_id = ?", (board_id,)))
+        if not staff_ids <= members.keys() or (lead_id is not None and lead_id != owner_id and lead_id not in members):
             raise InvalidDepartment("Choose users who are members of the board")
         conn.execute("UPDATE boards SET department_lead_id = ? WHERE id = ?", (lead_id, board_id))
         conn.executemany("UPDATE board_members SET department_staff = ? WHERE board_id = ? AND user_id = ?",
                          ((int(user_id in staff_ids), board_id, user_id) for user_id in members))
+        record_audit(conn, owner_id, "board.legacy_routing", "board", board_id,
+                     old={"lead_id": board["department_lead_id"], "staff_ids": sorted(user_id for user_id, staff in members.items() if staff)},
+                     new={"lead_id": lead_id, "staff_ids": sorted(staff_ids)})
         return True
 
 
@@ -533,13 +518,19 @@ def add_tag(user_id: int, name: str, color: str = "#5b6af0") -> dict:
 
 
 def delete_tag(tag_id: int, user_id: int) -> bool:
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM tags WHERE id = ? AND user_id = ?", (tag_id, user_id))
-    changed = cur.rowcount > 0
-    conn.commit()
-    conn.close()
-    return changed
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("""SELECT 1 FROM tags g JOIN users u ON u.id = g.user_id
+            WHERE g.id = ? AND u.id = ? AND u.admission_status = 'active'""", (tag_id, user_id)).fetchone():
+            return False
+        affected = {row[0]: _task_tag_labels(conn, row[0]) for row in conn.execute("SELECT task_id FROM task_tags WHERE tag_id = ?", (tag_id,))}
+        conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+        for task_id, old_tags in affected.items():
+            version = conn.execute("UPDATE tasks SET version = version + 1, updated_at = datetime('now') WHERE id = ? RETURNING version", (task_id,)).fetchone()[0]
+            record_task_event(conn, task_id, user_id, "web", "task.updated", version,
+                              {"tags": {"old": old_tags, "new": [tag for tag in old_tags if tag["id"] != tag_id]}})
+        record_audit(conn, user_id, "tag.deleted", "tag", tag_id, old={"exists": True})
+        return True
 
 
 # ── Task-Tags (many-to-many) ──────────────────────────────────────────────────
@@ -710,6 +701,7 @@ def add_task(
     *,
     department_id: int | None = None,
     target_department_id: int | None = None,
+    source_kind="system",
 ) -> dict:
     _validate_task_fields({"title": title, "description": description, "priority": priority, "deadline": deadline}, tag_ids)
     with closing(get_connection()) as conn, conn:
@@ -760,6 +752,12 @@ def add_task(
         if resolved_tags:
             _set_task_tags(conn, task_id, resolved_tags)
         row = conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, task_id)).fetchone()
+        record_task_event(conn, task_id, user_id, source_kind, "task.created", row["version"], {
+            **{key: {"old": None, "new": row[key]} for key in ("title", "description", "board_id", "department_id",
+                "priority", "deadline", "assignee_id", "assigned_by_id", "completed_at", "origin_board_id", "origin_project_id")},
+            "column": {"old": None, "new": {"id": row["column_id"], "name": row["col_name"]}},
+            "tags": {"old": [], "new": _task_tag_labels(conn, task_id)},
+        })
     task = dict(row)
     return _attach_tags_to_tasks([task])[0]
 
@@ -788,6 +786,27 @@ def get_task(task_id: int, user_id: int) -> dict | None:
     return _attach_tags_to_tasks([task])[0]
 
 
+def task_events(task_id, user_id, cursor, limit):
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN")
+        if not conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, task_id)).fetchone():
+            return None
+        rows = conn.execute("""SELECT e.id, e.actor_id, e.source, e.event_type, e.payload_json, e.created_at, e.task_version,
+                    COALESCE(NULLIF(u.full_name, ''), NULLIF(u.username, '')) AS actor_name
+            FROM task_events e LEFT JOIN users u ON u.id = e.actor_id
+            WHERE e.task_id = ? AND (? IS NULL OR e.id < ?) ORDER BY e.id DESC LIMIT ?""",
+            (task_id, cursor, cursor, limit + 1)).fetchall()
+        events = [dict(row) for row in rows[:limit]]
+        for event in events:
+            event["changes"] = json.loads(event.pop("payload_json"))["changes"]
+        return {"events": events, "next_cursor": events[-1]["id"] if len(rows) > limit else None}
+
+
+def _task_tag_labels(conn, task_id):
+    return [dict(row) for row in conn.execute("""SELECT g.id, g.name FROM task_tags tt JOIN tags g ON g.id = tt.tag_id
+        WHERE tt.task_id = ? ORDER BY g.id""", (task_id,))]
+
+
 def list_tasks(user_id, *, scope, board_id, department_id, status, cursor, limit, archived):
     filters = {"mine": "t.assignee_id = actor.id", "created": "t.user_id = actor.id",
                "assigned_by": "t.assigned_by_id = actor.id AND t.assignee_id != actor.id",
@@ -808,7 +827,7 @@ def list_tasks(user_id, *, scope, board_id, department_id, status, cursor, limit
 
 
 def update_task(task_id: int, user_id: int, fields: dict, *, version, tag_ids=None,
-                action="edit", before_id=None):
+                action="edit", before_id=None, source_kind="system"):
     allowed = {"title", "description", "column_id", "priority", "deadline", "assignee_id"}
     if fields.keys() - allowed:
         raise ValueError("Unknown task fields")
@@ -887,10 +906,11 @@ def update_task(task_id: int, user_id: int, fields: dict, *, version, tag_ids=No
                              ((position, card_id, position) for position, card_id in enumerate(cards) if card_id != task_id))
             updates["position"] = slot
         if tag_ids is not None:
+            old_tags = _task_tag_labels(conn, task_id)
             owners = conn.execute("SELECT user_id FROM boards WHERE id IN (?, ?)",
                                   (original["board_id"], original["origin_board_id"])).fetchall()
             _check_tags(conn, tag_ids, *(row[0] for row in owners))
-            if set(tag_ids) == {row[0] for row in conn.execute("SELECT tag_id FROM task_tags WHERE task_id = ?", (task_id,))}:
+            if set(tag_ids) == {tag["id"] for tag in old_tags}:
                 tag_ids = None
         updates = {key: value for key, value in updates.items() if value != original[key]}
         if action == "move" and not updates:
@@ -902,13 +922,23 @@ def update_task(task_id: int, user_id: int, fields: dict, *, version, tag_ids=No
         if tag_ids is not None:
             _set_task_tags(conn, task_id, tag_ids)
         row = conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, task_id)).fetchone()
+        if updates or tag_ids is not None:
+            changes = {key: {"old": original[key], "new": row[key]} for key in updates if key != "column_id"}
+            if "column_id" in updates:
+                changes["column"] = {"old": {"id": original["column_id"], "name": original["col_name"]},
+                                     "new": {"id": row["column_id"], "name": row["col_name"]}}
+            if tag_ids is not None:
+                changes["tags"] = {"old": old_tags, "new": _task_tag_labels(conn, task_id)}
+            kind = {"archive": "archived", "restore": "restored", "move": "moved", "advance": "moved"}.get(action)
+            record_task_event(conn, task_id, user_id, source_kind, "task." + (kind or ("moved" if "column_id" in updates else "updated")),
+                              row["version"], changes)
     return _attach_tags_to_tasks([dict(row)])[0], original["assignee_id"]
 
 
-def move_task(task_id: int, user_id: int, column_id: int, *, version) -> bool:
+def move_task(task_id: int, user_id: int, column_id: int, *, version, source_kind="system") -> bool:
     """Advance a task only to the next column on its board."""
     try:
-        return update_task(task_id, user_id, {"column_id": column_id}, version=version, action="advance")[0] is not None
+        return update_task(task_id, user_id, {"column_id": column_id}, version=version, action="advance", source_kind=source_kind)[0] is not None
     except TaskConflict:
         return False
 

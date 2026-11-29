@@ -122,6 +122,16 @@ class OrganizationTests(TestCase):
         self.assertEqual(self.client.get("/api/me").json["role"], "employee")
         self.assertEqual(self.client.get("/admin").status_code, 403)
 
+    def test_audit_records_admin_actor_and_membership_change(self):
+        self.assertEqual(self.save_employee("applicant", "active", "ОА", ["ОМ"]).status_code, 200)
+        result = self.client.get("/api/admin/audit").json["events"][0]
+        self.assertEqual((result["actor_id"], result["resource_id"], result["event_type"], result["source"]),
+                         (self.users["admin"], self.users["applicant"], "employee.access", "web"))
+        self.assertEqual(result["old"]["status"], "pending")
+        self.assertEqual(result["new"]["departments"], {str(self.departments["ОА"]): 1, str(self.departments["ОМ"]): 0})
+        sign_in(self.client, self.users["director"])
+        self.assertEqual(self.client.get("/api/admin/audit").status_code, 403)
+
     def test_project_roles_change_only_opted_in_boards_and_stable_invitations(self):
         admin, analyst = self.users["admin"], self.users["analyst"]
         project = self.client.post("/api/projects", json={"name": "Синтетический проект", "owner_id": admin}).json["id"]

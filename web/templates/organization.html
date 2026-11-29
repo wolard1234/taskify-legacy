@@ -17,12 +17,14 @@
   <title>Сотрудники и доступ — ЦККО</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
   <script defer src="{{ url_for('static', filename='js/organization.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='js/events.js') }}"></script>
 </head>
 <body class="organization-page">
   <main>
     <a class="btn-ghost" href="{{ url_for('board') }}">← К доскам</a>
     <h1>Сотрудники и доступ</h1>
     <p>Отделы определяют маршрутизацию и отчёты. Членство в отделе само по себе не открывает доску.</p>
+    {% with events_path=url_for('api_audit'), events_label='Административный аудит' %}{% include 'events.html' %}{% endwith %}
     <section>
       <h2>Сотрудники</h2>
       {% set roles = {'employee': 'Сотрудник', 'director': 'Руководитель центра', 'admin': 'Администратор'} %}

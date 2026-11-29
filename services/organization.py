@@ -2,6 +2,7 @@ from contextlib import closing
 
 from database.access import revoke_user_access
 from database.db import get_connection
+from services.events import record_audit
 from services.permissions import organization_role
 
 ROLES = ("employee", "director", "admin")
@@ -122,7 +123,10 @@ def update_employee(actor_id, user_id, *, status, role, primary, additional):
                          ((department_id, user_id, is_primary) for department_id, is_primary in membership.items()))
         revoke_user_access(conn, user_id)
         conn.execute("""INSERT INTO admission_events (user_id, previous_status, status, is_admin, department_id)
-            VALUES (?, ?, ?, ?, ?)""", (user_id, user["admission_status"], status, int(role == "admin"), user["department_id"]))
+             VALUES (?, ?, ?, ?, ?)""", (user_id, user["admission_status"], status, int(role == "admin"), user["department_id"]))
+        record_audit(conn, actor_id, "employee.access", "user", user_id,
+                     old={"status": user["admission_status"], "role": user["role"], "departments": current_departments},
+                     new={"status": status, "role": role, "departments": membership})
         return True
 
 
@@ -143,19 +147,33 @@ def save_structure(actor_id, kind, resource_id, data):
             ).fetchone()):
                 raise ValueError("Для маршрутизации выберите собственную закрытую доску")
             if resource_id is None:
-                return conn.execute("INSERT INTO departments (org_id, name, lead_id, routing_board_id) VALUES (1, ?, ?, ?)",
-                                    (name.strip(), lead_id, board_id)).lastrowid
-            result = conn.execute("UPDATE departments SET name = ?, lead_id = ?, routing_board_id = ? WHERE org_id = 1 AND id = ?",
+                resource_id = conn.execute("INSERT INTO departments (org_id, name, lead_id, routing_board_id) VALUES (1, ?, ?, ?)",
+                                     (name.strip(), lead_id, board_id)).lastrowid
+                old = None
+            else:
+                old = conn.execute("SELECT name, lead_id, routing_board_id FROM departments WHERE org_id = 1 AND id = ?", (resource_id,)).fetchone()
+                if old is None:
+                    return None
+                conn.execute("UPDATE departments SET name = ?, lead_id = ?, routing_board_id = ? WHERE org_id = 1 AND id = ?",
                                   (name.strip(), lead_id, board_id, resource_id))
+            new = {"name": name.strip(), "lead_id": lead_id, "routing_board_id": board_id}
         else:
             owner_id = data.get("owner_id")
             if type(owner_id) is not int or not 0 < owner_id < 2**63 or organization_role(conn, owner_id) is None:
                 raise ValueError("Выберите активного владельца")
             if resource_id is None:
-                return conn.execute("INSERT INTO projects (org_id, name, owner_id) VALUES (1, ?, ?)", (name.strip(), owner_id)).lastrowid
-            result = conn.execute("UPDATE projects SET name = ?, owner_id = ? WHERE org_id = 1 AND id = ?",
+                resource_id = conn.execute("INSERT INTO projects (org_id, name, owner_id) VALUES (1, ?, ?)", (name.strip(), owner_id)).lastrowid
+                old = None
+            else:
+                old = conn.execute("SELECT name, owner_id FROM projects WHERE org_id = 1 AND id = ?", (resource_id,)).fetchone()
+                if old is None:
+                    return None
+                conn.execute("UPDATE projects SET name = ?, owner_id = ? WHERE org_id = 1 AND id = ?",
                                   (name.strip(), owner_id, resource_id))
-        return resource_id if result.rowcount else None
+            new = {"name": name.strip(), "owner_id": owner_id}
+        resource = "department" if kind == "departments" else "project"
+        record_audit(conn, actor_id, resource + ".saved", resource, resource_id, old=dict(old) if old else None, new=new)
+        return resource_id
 
 
 def project_members(actor_id, project_id, *, user_id=None, role=None):
@@ -169,11 +187,14 @@ def project_members(actor_id, project_id, *, user_id=None, role=None):
             if (type(user_id) is not int or not 0 < user_id < 2**63 or project["owner_id"] == user_id
                     or role not in ("viewer", "editor", None) or (role is not None and organization_role(conn, user_id) is None)):
                 raise ValueError("Выберите участника и допустимую роль")
+            previous = conn.execute("SELECT role FROM project_members WHERE project_id = ? AND user_id = ?", (project_id, user_id)).fetchone()
             if role is None:
                 conn.execute("DELETE FROM project_members WHERE project_id = ? AND user_id = ?", (project_id, user_id))
             else:
                 conn.execute("""INSERT INTO project_members (project_id, user_id, role) VALUES (?, ?, ?)
                     ON CONFLICT (project_id, user_id) DO UPDATE SET role = excluded.role""", (project_id, user_id, role))
+            record_audit(conn, actor_id, "project.membership", "project", project_id,
+                         old={"user_id": user_id, "role": previous["role"] if previous else None}, new={"user_id": user_id, "role": role})
         return [dict(row) for row in conn.execute("SELECT user_id, role FROM project_members WHERE project_id = ? ORDER BY user_id", (project_id,))]
 
 
@@ -184,9 +205,9 @@ def set_board_scope(actor_id, board_id, data):
         raise ValueError("Выберите допустимую область доступа")
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        if organization_role(conn, actor_id) != "admin" or not conn.execute(
-            "SELECT 1 FROM boards WHERE id = ? AND user_id = ?", (board_id, actor_id),
-        ).fetchone():
+        previous = conn.execute("SELECT project_id, department_id, visibility FROM boards WHERE id = ? AND user_id = ?",
+                                (board_id, actor_id)).fetchone()
+        if organization_role(conn, actor_id) != "admin" or not previous:
             raise PermissionError
         if project_id is not None and not conn.execute("SELECT 1 FROM projects WHERE id = ? AND org_id = 1 AND archived_at IS NULL", (project_id,)).fetchone():
             raise ValueError("Выберите действующий проект")
@@ -196,3 +217,15 @@ def set_board_scope(actor_id, board_id, data):
             raise ValueError("Маршрутная доска должна оставаться закрытой")
         conn.execute("UPDATE boards SET project_id = ?, department_id = ?, visibility = ? WHERE id = ?",
                      (project_id, department_id, visibility, board_id))
+        record_audit(conn, actor_id, "board.scope", "board", board_id, old=dict(previous),
+                     new={"project_id": project_id, "department_id": department_id, "visibility": visibility})
+
+
+def audit_events(actor_id, cursor, limit):
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN")
+        if organization_role(conn, actor_id) != "admin":
+            raise PermissionError
+        return [dict(row) for row in conn.execute("""SELECT id, actor_id, source, event_type, resource_type, resource_id,
+            payload_json, created_at FROM audit_events WHERE (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?""",
+            (cursor, cursor, limit))]

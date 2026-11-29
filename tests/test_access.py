@@ -77,6 +77,7 @@ class AccessTests(TestCase):
     def test_expiry_disable_and_critical_change_revoke(self):
         set_admission(181, "active")
         lead = db.get_or_create_user(182, "lead")["id"]
+        set_admission(182, "active")
         board = db.add_board(lead, "Synthetic department")["id"]
         db.update_department(board, lead, lead, set())
         with patch("database.access.time", return_value=0):

@@ -286,6 +286,7 @@
       </div>
     </dl>
   </div>
+  {% include 'events.html' %}
   <form method="dialog" class="modal-ft" id="task-details-close">
     <button class="btn-ghost">{{ 'Закрыть' if lang == 'ru' else 'Close' }}</button>
   </form>
@@ -373,6 +374,7 @@
       </div>
       <p id="task-error" role="alert"></p>
     </div>
+    {% include 'events.html' %}
     <div class="modal-ft">
       <button type="button" class="btn-ghost" id="modal-cancel">{{ 'Отмена' if lang == 'ru' else 'Cancel' }}</button>
       <button type="submit" class="btn-primary" id="modal-save">{{ 'Сохранить' if lang == 'ru' else 'Save' }}</button>
@@ -649,5 +651,6 @@
   }[LANG] || {};
 </script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+<script src="{{ url_for('static', filename='js/events.js') }}"></script>
 </body>
 </html>

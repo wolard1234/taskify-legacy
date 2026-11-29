@@ -36,14 +36,14 @@ from database.db import (
     # tags
     get_tags, add_tag, delete_tag,
     # tasks
-    get_tasks_by_column, get_task, list_tasks, add_task, update_task, InvalidAssignee, TaskConflict,
+    get_tasks_by_column, get_task, list_tasks, add_task, update_task, task_events, InvalidAssignee, TaskConflict,
     # stats
     get_board_stats,
 )
 from database.access import redeem_challenge, resolve_session, revoke_session
 from database.migrations import require_schema
 from services.organization import (
-    legacy_mapping,
+    legacy_mapping, audit_events,
     admin_directory, department_reports, employee_scope, project_members, save_structure, set_board_scope, update_employee,
 )
 from settings import web_origin
@@ -239,6 +239,21 @@ def api_legacy_mapping():
         return jsonify(legacy_mapping(g.user["id"]))
     except PermissionError:
         return jsonify(error="Forbidden"), 403
+
+
+@app.get("/api/admin/audit")
+@login_required
+def api_audit():
+    cursor = request.args.get("cursor", type=int)
+    if "cursor" in request.args and (cursor is None or not 0 < cursor < 2**63):
+        return jsonify(error="Invalid cursor"), 400
+    try:
+        rows = audit_events(g.user["id"], cursor, 51)
+    except PermissionError:
+        return jsonify(error="Forbidden"), 403
+    for row in rows:
+        row.update(json.loads(row.pop("payload_json")))
+    return jsonify(events=rows[:50], next_cursor=rows[49]["id"] if len(rows) > 50 else None)
 
 
 @app.get("/api/users")
@@ -633,6 +648,17 @@ def api_get_task(task_id):
     return jsonify(task_dto(task))
 
 
+@app.get("/api/tasks/<int:task_id>/events")
+@login_required
+def api_task_events(task_id):
+    cursor = request.args.get("cursor", type=int)
+    limit = request.args.get("limit", 30, type=int)
+    if not 1 <= limit <= 100 or ("cursor" in request.args and (cursor is None or not 0 < cursor < 2**63)):
+        return jsonify(error="Invalid pagination"), 400
+    events = task_events(task_id, g.user["id"], cursor, limit) if 0 < task_id < 2**63 else None
+    return jsonify(events) if events is not None else (jsonify(error="Not found"), 404)
+
+
 def task_dto(task):
     return {key: task[key] for key in (
         "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "column_id", "col_name", "is_done",
@@ -678,7 +704,7 @@ def restore_archived_task(task_id):
     if not (0 < task_id < 2**63 and version is not None and 0 < version < 2**63):
         return "Некорректная версия задачи", 400
     try:
-        task, _ = update_task(task_id, g.user["id"], {}, version=version, action="restore")
+        task, _ = update_task(task_id, g.user["id"], {}, version=version, action="restore", source_kind="web")
     except TaskConflict:
         return render_template("archive.html", tasks=[], next_cursor=None, error="Задача изменилась. Откройте архив заново."), 409
     if not task:
@@ -749,6 +775,7 @@ def api_add_task():
             assignee_id=data.get("assignee_id"),
             department_id=department_id,
             target_department_id=target_department_id,
+            source_kind="web",
         )
     except PermissionError:
         return jsonify({"error": "Forbidden"}), 403
@@ -782,7 +809,7 @@ def api_update_task(task_id, action="edit"):
         return jsonify(error="Invalid command"), 400
     try:
         task, previous_assignee = update_task(task_id, user["id"], data, tag_ids=tag_ids,
-                                              version=version, action=action, before_id=before_id)
+                                              version=version, action=action, before_id=before_id, source_kind="web")
     except TaskConflict as error:
         current = get_task(task_id, user["id"])
         if current is None:

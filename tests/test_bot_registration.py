@@ -41,6 +41,7 @@ class RegistrationMigrationTests(TestCase):
             task_id = conn.execute("INSERT INTO tasks (user_id, board_id, title) VALUES (?, ?, 'Keep this task')",
                                    (user["id"], personal)).lastrowid
         owner = db.get_or_create_user(110, "owner")["id"]
+        set_admission(110, "active")
         department = db.add_board(owner, "CX")["id"]
         self.assertFalse(db.register_user(user["id"], department, "Иванов Иван"))
         db.update_department(department, owner, owner, set())
@@ -223,10 +224,11 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
     async def test_navigation_edits_current_message_and_sends_for_older_buttons(self):
         telegram_id = 201
         user = db.get_or_create_user(telegram_id, "tester201")["id"]
+        set_admission(telegram_id, "active")
         board = db.add_board(user, "CX")["id"]
         db.update_department(board, user, user, set())
-        db.register_user(user, board, "Иванов Иван")
-        set_admission(telegram_id, "active")
+        with closing(db.get_connection()) as conn, conn:
+            conn.execute("UPDATE users SET full_name = ?, department_id = ? WHERE id = ?", ("Иванов Иван", board, user))
         todo = db.get_columns(board)[0]
         task = db.add_task(user, board, todo["id"], "Задача", assignee_id=user)
 
@@ -280,11 +282,11 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         telegram_id = 301
         owner = db.get_or_create_user(300, "owner")["id"]
         employee = db.get_or_create_user(telegram_id, "tester301")["id"]
+        set_admission(300, "active")
         profile_board = db.add_board(owner, "CX")["id"]
         task_board = db.add_board(owner, "Аналитики", columns=["Бэклог", "В работе", "На проверке", "Готово"])["id"]
         db.update_department(profile_board, owner, owner, set())
         db.register_user(employee, profile_board, "Иванов Иван")
-        set_admission(300, "active")
         set_admission(telegram_id, "active")
         db.add_board_member(task_board, "tester301")
         backlog, working, review, done = [column["id"] for column in db.get_columns(task_board)]

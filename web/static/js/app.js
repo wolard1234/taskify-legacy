@@ -169,6 +169,10 @@ function openTaskModal(data = {}) {
   modalTitleEl.textContent = editing ? data.title : T.newTask;
   taskModal.toggleAttribute('data-editing', editing);
   taskError.textContent = '';
+  const history = $('.event-log', taskModal);
+  history.open = false;
+  history.hidden = !editing;
+  history.dataset.events = editing ? `/api/tasks/${data.id}/events` : '';
   fId.value        = data.id        || '';
   taskModal.dataset.version = data.version || '';
   fTitle.value     = data.title     || '';
@@ -316,6 +320,10 @@ document.addEventListener('click', async e => {
   const tags = task.tags.map(tag => Object.assign(document.createElement('span'), {className: 'tag-badge', textContent: tag.name}));
   $('#task-details-tags-row').hidden = !tags.length;
   $('#task-details-tags').replaceChildren(...tags);
+  const history = $('.event-log', taskDetails);
+  history.open = false;
+  history.hidden = false;
+  history.dataset.events = `/api/tasks/${task.id}/events`;
   taskDetails.showModal();
   taskDetails.scrollTop = 0;
 });

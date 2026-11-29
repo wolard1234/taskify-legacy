@@ -2,6 +2,7 @@ import re
 from contextlib import closing
 from hashlib import sha256
 from secrets import token_urlsafe
+from services.events import record_audit
 from time import time
 
 from database.db import get_connection
@@ -90,6 +91,9 @@ def set_admission(telegram_id: int, status: str, *, admin: bool = False, departm
             revoke_user_access(conn, user["id"])
             conn.execute("""INSERT INTO admission_events (user_id, previous_status, status, is_admin, department_id)
                             VALUES (?, ?, ?, ?, ?)""", (user["id"], user["admission_status"], status, role, department_id))
+            record_audit(conn, None, "employee.access", "user", user["id"], source="system",
+                         old={"status": user["admission_status"], "is_admin": user["is_admin"], "legacy_department_id": user["department_id"]},
+                         new={"status": status, "is_admin": role, "legacy_department_id": department_id})
         if status == "active":
             conn.execute("""INSERT INTO organization_members (org_id, user_id, role) VALUES (1, ?, ?)
                 ON CONFLICT (org_id, user_id) DO UPDATE SET role = excluded.role

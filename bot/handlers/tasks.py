@@ -165,7 +165,7 @@ async def cmd_add(message: Message, state: FSMContext):
         if not col:
             await message.answer("Нет столбцов в доске. Создайте их в веб-панели.")
             return
-        task = add_task(user["id"], board["id"], col["id"], title, priority=priority, deadline=deadline)
+        task = add_task(user["id"], board["id"], col["id"], title, priority=priority, deadline=deadline, source_kind="telegram")
         dl_text = f"\n📅 {_fmt_dl_display(deadline)}" if deadline else ""
         await message.answer(
             f"✅ Задача добавлена! <code>#{task['id']}</code>\n"
@@ -335,7 +335,7 @@ async def cb_task_view(call: CallbackQuery, user: dict):
     if task_id > 2**63 - 1 or any(column_id > 2**63 - 1 for column_id in target):
         await call.answer("Задача недоступна.", show_alert=True)
         return
-    moved = action == "m" and move_task(task_id, user["id"], target[0], version=target[1])
+    moved = action == "m" and move_task(task_id, user["id"], target[0], version=target[1], source_kind="telegram")
     task = get_task(task_id, user["id"])
     if not task:
         await call.answer("Задача не найдена.", show_alert=True)
@@ -365,7 +365,7 @@ async def cb_task_archive(call: CallbackQuery, user: dict):
         await call.answer("Задача недоступна.", show_alert=True)
         return
     try:
-        task, _ = update_task(task_id, user["id"], {}, version=version, action="archive" if action == "a" else "restore")
+        task, _ = update_task(task_id, user["id"], {}, version=version, action="archive" if action == "a" else "restore", source_kind="telegram")
     except TaskConflict:
         await call.answer("Задача изменилась. Откройте её заново.", show_alert=True)
         return
@@ -552,7 +552,7 @@ async def _finish_add(target: Message | CallbackQuery, state: FSMContext, deadli
         await respond(target, text, reply_markup=back_to_menu_kb())
         return
 
-    task = add_task(user["id"], board_id, col["id"], title, priority=priority, deadline=deadline, tag_ids=tag_ids)
+    task = add_task(user["id"], board_id, col["id"], title, priority=priority, deadline=deadline, tag_ids=tag_ids, source_kind="telegram")
 
     dl_txt = f"\n📅 {_fmt_dl_display(deadline)}" if deadline else ""
     tags_txt = ""
