@@ -16,7 +16,7 @@
       <h1>{{ task.title }}</h1>
       <p class="task-page-description">{{ task.description or 'Нет описания' }}</p>
       <p>Статус: {{ task.col_name or '—' }}{% if task.deadline %} · Срок: {{ task.deadline|fmt_deadline }}{% endif %}</p>
-      {% if task.assignee_id %}<p>Исполнитель: {{ 'вы' if task.assignee_id == g.user.id else '#' ~ task.assignee_id }}</p>{% endif %}
+      {% for assignee in task.assignees %}<p>{{ 'Основной исполнитель' if assignee.role == 'primary' else 'Соисполнитель' }}: {{ 'вы' if assignee.user_id == g.user.id else assignee.name }}</p>{% endfor %}
       {% if task.tags %}<p>Метки: {{ task.tags|map(attribute='name')|join(', ') }}</p>{% endif %}
       {% if task.can_open_board and not task.archived_at %}<a class="btn-ghost" href="{{ url_for('board', board_id=task.board_id, task_id=task.id) }}">Открыть на доске</a>{% endif %}
       {% if task.archived_at %}<a class="btn-ghost" href="{{ url_for('archive_page') }}">Открыть архив</a>{% endif %}

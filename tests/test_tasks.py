@@ -78,6 +78,37 @@ class TaskCommandsTests(TestCase):
         self.assertEqual(self.client.get(f"/api/tasks?scope=mine&cursor={response['next_cursor']}").json["tasks"][0]["id"], ids[0])
         self.assertEqual(self.client.post(f"/api/tasks/{ids[0]}/archive", json={"version": 1}).status_code, 404)
 
+    def test_shared_assignments_update_reads_and_stats_without_board_access(self):
+        for employee in (self.worker, self.other):
+            db.add_board_member(self.board, user_id=employee, role="viewer")
+        body = {"board_id": self.board, "title": "Командное поручение", "assignee_id": self.worker,
+                "co_assignee_ids": [self.other], "deadline": "2099-01-01"}
+        created = self.client.post("/api/tasks", json=body)
+        self.assertEqual(created.status_code, 201, created.json)
+        task_id = created.json["id"]
+        url = f"/api/tasks/{task_id}/assignees"
+        self.assertTrue(db.remove_board_member(self.board, self.other, self.owner))
+        sign_in(self.client, self.other)
+        roles = [{"user_id": a["user_id"], "role": a["role"]} for a in self.client.get(url).json["assignees"]]
+        self.assertEqual(roles, [{"user_id": self.worker, "role": "primary"}, {"user_id": self.other, "role": "co"}])
+        self.assertEqual(self.client.put(url, json={"assignees": [], "version": 1}).status_code, 404)
+        self.assertFalse(db.get_task(task_id, self.other)["can_open_board"])
+        self.assertFalse(db.move_task(task_id, self.other, self.doing, version=1))
+        self.assertEqual([t["id"] for t in self.client.get("/api/tasks?scope=mine").json["tasks"]], [task_id])
+        self.assertEqual(db.get_stats(self.other)["total"], 1)
+        self.assertEqual(db.get_board_stats(self.board)["total"], 1)
+        self.assertEqual({t["telegram_id"] for t in db.get_all_active_tasks_for_digest()}, {92002, 92003})
+        sign_in(self.client, self.owner)
+        self.assertEqual(self.client.put(url, json={"assignees": roles + roles, "version": 1}).status_code, 400)
+        self.assertEqual(self.client.patch(f"/api/tasks/{task_id}", json={"assignee_id": self.other, "version": 1}).status_code, 400)
+        db.add_board_member(self.board, user_id=self.other, role="viewer")
+        swapped = [dict(roles[1], role="primary"), dict(roles[0], role="co")]
+        self.assertEqual(self.client.put(url, json={"assignees": swapped, "version": 1}).json["version"], 2)
+        self.assertEqual(self.client.put(url, json={"assignees": [], "version": 1}).status_code, 409)
+        self.assertEqual(self.client.get(f"/api/tasks/{task_id}").json["assignee_id"], self.other)
+        self.assertEqual(self.client.put(url, json={"assignees": [], "version": 2}).json["assignees"], [])
+        self.assertEqual(db.get_stats(self.other)["total"], 0)
+
     def test_history_acl_immutability_and_atomicity(self):
         task = self.client.post("/api/tasks", json={"board_id": self.board, "title": "Исходное название"}).json
         task_id = task["id"]

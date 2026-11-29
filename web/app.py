@@ -679,7 +679,7 @@ def api_task_events(task_id):
 
 def task_dto(task):
     return {key: task[key] for key in (
-        "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "column_id", "col_name", "is_done",
+        "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "assignees", "column_id", "col_name", "is_done",
         "board_id", "department_id", "project_id", "origin_board_id", "version", "updated_at", "completed_at", "archived_at",
         "can_open_board", "can_edit", "can_transition", "can_archive", "sender_name", "self_assigned",
     )}
@@ -763,7 +763,7 @@ def api_add_task():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Invalid task"}), 400
-    if data.keys() - {"title", "description", "board_id", "column_id", "tag_ids", "deadline", "priority", "assignee_id", "department_id", "target_department_id"}:
+    if data.keys() - {"title", "description", "board_id", "column_id", "tag_ids", "deadline", "priority", "assignee_id", "co_assignee_ids", "department_id", "target_department_id"}:
         return jsonify(error="Unknown task fields"), 400
     request_key = request.headers.get("Idempotency-Key")
     if request_key is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_key):
@@ -796,6 +796,7 @@ def api_add_task():
             deadline=data.get("deadline"),
             priority=data.get("priority", "medium"),
             assignee_id=data.get("assignee_id"),
+            co_assignee_ids=data.get("co_assignee_ids"),
             department_id=department_id,
             target_department_id=target_department_id,
             source_kind="web",
@@ -812,6 +813,14 @@ def api_add_task():
     return jsonify(task_dto(task)), 201
 
 
+@app.get("/api/tasks/<int:task_id>/assignees")
+@login_required
+def api_task_assignees(task_id):
+    task = get_task(task_id, g.user["id"]) if 0 < task_id < 2**63 else None
+    return jsonify(assignees=task["assignees"], version=task["version"]) if task else (jsonify(error="Not found"), 404)
+
+
+@app.put("/api/tasks/<int:task_id>/assignees", defaults={"action": "assign"})
 @app.route("/api/tasks/<int:task_id>", methods=["PATCH"])
 @app.post("/api/tasks/<int:task_id>/<any(move,archive,restore):action>")
 @app.delete("/api/tasks/<int:task_id>", defaults={"action": "archive"})
@@ -828,6 +837,17 @@ def api_update_task(task_id, action="edit"):
         version = int(request.headers["If-Match"][1:-1])
     if type(version) is not int or not 0 < version < 2**63:
         return jsonify(error="Task version required"), 400
+    if action == "assign":
+        assignees = data.get("assignees")
+        if (data.keys() != {"assignees"} or not isinstance(assignees, list) or len(assignees) > 101 or any(
+                not isinstance(entry, dict) or entry.keys() != {"user_id", "role"} or entry["role"] not in ("primary", "co")
+                or type(entry["user_id"]) is not int for entry in assignees)):
+            return jsonify(error="Invalid assignments"), 400
+        primary = [entry["user_id"] for entry in assignees if entry["role"] == "primary"]
+        if assignees and len(primary) != 1:
+            return jsonify(error="Exactly one primary assignee required"), 400
+        data = {"assignee_id": primary[0] if primary else None,
+                "co_assignee_ids": [entry["user_id"] for entry in assignees if entry["role"] == "co"]}
     tag_ids = data.pop("tag_ids", None) if action == "edit" else None
     before_id = data.pop("before_id", None) if action == "move" else None
     if ((action == "move" and (data.keys() != {"column_id"} or
@@ -847,7 +867,7 @@ def api_update_task(task_id, action="edit"):
     if not task:
         return jsonify({"error": "Not found"}), 404
     notify_task_assignee(task, user, previous_assignee)
-    return jsonify(task_dto(task))
+    return jsonify(assignees=task["assignees"], version=task["version"]) if action == "assign" else jsonify(task_dto(task))
 
 
 # ── Tag API ───────────────────────────────────────────────────────────────────

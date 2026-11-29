@@ -130,6 +130,7 @@ const fTitle       = $('#f-title');
 const fDesc        = $('#f-desc');
 const fDepartment  = $('#f-department');
 const fAssignee    = $('#f-assignee');
+const fCoAssignees = $('#f-co-assignees');
 const fColumn      = $('#f-column');
 const fPriority    = $('#f-priority');
 const fDeadline    = $('#f-deadline');
@@ -176,7 +177,7 @@ fTagSelect?.addEventListener('change', () => {
   renderSelectedTags();
 });
 
-function renderAssignees() {
+function renderAssignees(existing = []) {
   const editing = Boolean(fId.value);
   const department = editing ? undefined : DEPARTMENTS[fDepartment.value];
   const assignees = department ? department.staff : ASSIGNEES;
@@ -188,9 +189,36 @@ function renderAssignees() {
   for (const [id, label] of Object.entries(assignees).sort(([, a], [, b]) => a.localeCompare(b, LANG))) {
     if (id !== String(CURRENT_USER_ID) && !routed.has(id)) fAssignee.add(new Option(label, id));
   }
+  const primary = existing.find(a => a.role === 'primary');
+  if (primary) {
+    if (!assignees[primary.user_id]) fAssignee.add(Object.assign(new Option(primary.name, primary.user_id), {disabled: true}));
+    fAssignee.value = primary.user_id;
+  }
+  const people = new Map([...fAssignee.options].filter(option => option.value && !option.disabled).map(option => [Number(option.value), option.text]));
+  const previous = new Set(existing.filter(a => a.role === 'co').map(a => a.user_id));
+  for (const a of existing) if (a.role === 'co' && !people.has(a.user_id)) people.set(a.user_id, a.name);
+  $('.assignee-options', fCoAssignees).replaceChildren(...[...people].map(([id, name]) => {
+    const label = document.createElement('label');
+    label.append(Object.assign(document.createElement('input'), {type: 'checkbox', value: id, checked: previous.has(id)}), ` ${name}`);
+    return label;
+  }));
+  updateCoAssignees();
 }
 
-fDepartment?.addEventListener('change', renderAssignees);
+function updateCoAssignees() {
+  const selected = Number(fAssignee.value) || DEPARTMENTS[fDepartment.value]?.lead_id;
+  let count = 0;
+  for (const input of fCoAssignees.querySelectorAll('input')) {
+    input.disabled = Number(input.value) === selected;
+    if (input.disabled) input.checked = false;
+    if (input.checked) count++;
+  }
+  $('summary span', fCoAssignees).textContent = count ? `(${count})` : '';
+}
+
+fDepartment?.addEventListener('change', () => renderAssignees());
+fAssignee?.addEventListener('change', updateCoAssignees);
+fCoAssignees?.addEventListener('change', updateCoAssignees);
 
 let originalDraft;
 let pendingConflict;
@@ -204,6 +232,7 @@ function taskDraft() {
     deadline: fDeadline.value ? fDeadline.value.replace('T', ' ') : null,
     tag_ids: [...selectedTagIds].sort((a, b) => a - b),
     assignee_id: fAssignee.value ? Number(fAssignee.value) : null,
+    co_assignee_ids: [...fCoAssignees.querySelectorAll('input:checked')].map(input => Number(input.value)).sort((a, b) => a - b),
     column_id: fColumn.value ? Number(fColumn.value) : null,
     department: fDepartment.value,
   };
@@ -235,13 +264,8 @@ function openTaskModal(data = {}) {
   $('#f-sender-row').hidden = !data.sender;
   $('#f-sender').textContent = data.sender ?? '';
   fDepartment.value = '';
-  renderAssignees();
-  if (data.assignee_id) {
-    if (![...fAssignee.options].some(option => Number(option.value) === data.assignee_id)) {
-      fAssignee.add(Object.assign(new Option(`#${data.assignee_id}`, data.assignee_id), {disabled: true}));
-    }
-    fAssignee.value = data.assignee_id;
-  }
+  fCoAssignees.open = false;
+  renderAssignees(data.assignees);
   fColumn.value    = data.column_id || '';
   fPriority.value  = data.priority  || 'medium';
   fDeadline.value  = data.deadline ? (data.deadline.length === 10 ? `${data.deadline}T00:00` : data.deadline.replace(' ', 'T').slice(0, 16)) : '';
@@ -327,14 +351,16 @@ $('#task-form')?.addEventListener('submit', async event => {
         pendingConflict = error.current;
         const values = $('#task-conflict-fields');
         const labels = LANG === 'ru' ? {title: 'Название', description: 'Описание', priority: 'Приоритет', deadline: 'Срок',
-          tag_ids: 'Метки', assignee_id: 'Исполнитель', column_id: 'Статус'} : {title: 'Title', description: 'Description',
-          priority: 'Priority', deadline: 'Due date', tag_ids: 'Tags', assignee_id: 'Assignee', column_id: 'Status'};
+          tag_ids: 'Метки', assignee_id: 'Исполнитель', co_assignee_ids: 'Соисполнители', column_id: 'Статус'} : {title: 'Title', description: 'Description',
+          priority: 'Priority', deadline: 'Due date', tag_ids: 'Tags', assignee_id: 'Assignee', co_assignee_ids: 'Co-assignees', column_id: 'Status'};
         const [currentLabel, draftLabel] = LANG === 'ru' ? ['Сейчас', 'Черновик'] : ['Current', 'Draft'];
         const currentValue = key => key === 'tag_ids' ? error.current.tags.map(tag => tag.name).join(', ') :
           key === 'assignee_id' ? ASSIGNEES[error.current.assignee_id] || error.current.assignee_id :
+          key === 'co_assignee_ids' ? error.current.assignees.filter(a => a.role === 'co').map(a => a.name).join(', ') :
           key === 'column_id' ? error.current.col_name : error.current[key];
         const draftValue = key => key === 'tag_ids' ? TAGS.filter(tag => draft.tag_ids.includes(tag.id)).map(tag => tag.name).join(', ') :
           key === 'assignee_id' ? ASSIGNEES[draft.assignee_id] || draft.assignee_id :
+          key === 'co_assignee_ids' ? draft.co_assignee_ids.map(id => ASSIGNEES[id] ?? `#${id}`).join(', ') :
           key === 'column_id' ? COLUMNS_DATA.find(col => col.id === draft.column_id)?.name : draft[key];
         values.replaceChildren(...Object.keys(body).filter(key => key !== 'version').flatMap(key => {
           const term = Object.assign(document.createElement('dt'), {textContent: labels[key]});
@@ -456,7 +482,8 @@ function buildCardHTML(task) {
   const now = new Date().toISOString().slice(0,16).replace('T',' ');
   const overdue = dl && dl < now ? ' overdue' : '';
   const dlDisplay = dl ? fmtDeadline(dl) : '';
-  const assignee = ASSIGNEES[task.assignee_id];
+  const assignee = ASSIGNEES[task.assignee_id] ?? task.assignees[0]?.name;
+  const coworkers = task.assignees.length > 1 ? ` +${task.assignees.length - 1}` : '';
 
   const tagsHTML = taskTags.length
     ? `<div class="card-tags-row">${taskTags.map(t =>
@@ -473,7 +500,7 @@ function buildCardHTML(task) {
         ${task.description ? `<p class="card-desc">${esc(task.description)}</p>` : ''}
         ${task.sender_name ? `<p class="card-sender"${task.self_assigned ? ' hidden' : ''}>${esc(T.taskFrom)} <strong>${esc(task.sender_name)}</strong></p>` : ''}
         <div class="card-meta-row">
-          ${assignee ? `<span class="card-assignee" title="${esc(T.taskAssignee)}: ${esc(assignee)}"><svg width="13" height="13" role="img" aria-label="${esc(T.taskAssignee)}"><use href="#person-icon"/></svg><span>${esc(assignee)}</span></span>` : ''}
+          ${assignee ? `<span class="card-assignee" title="${esc(T.taskAssignee)}: ${esc(assignee)}"><svg width="13" height="13" role="img" aria-label="${esc(T.taskAssignee)}"><use href="#person-icon"/></svg><span>${esc(assignee)}${coworkers}</span></span>` : ''}
           ${dl ? `<span class="card-deadline${overdue}"><svg width="11" height="11" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>${esc(dlDisplay)}</span>` : ''}
           <span class="prio-badge prio-badge-${esc(prio)}">${esc(prioLabel)}</span>
         </div>

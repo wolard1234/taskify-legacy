@@ -7,7 +7,7 @@ const eventLabels = {
 };
 const fieldLabels = {
   title: 'Название', description: 'Описание', board_id: 'Доска', department_id: 'Отдел', column: 'Столбец',
-  assignee_id: 'Исполнитель', assigned_by_id: 'Назначил', priority: 'Приоритет', deadline: 'Срок', tags: 'Метки',
+  assignee_id: 'Исполнитель', assignees: 'Состав исполнителей', assigned_by_id: 'Назначил', priority: 'Приоритет', deadline: 'Срок', tags: 'Метки',
   completed_at: 'Завершено', archived_at: 'Архивировано', archived_by_id: 'Архивировал', position: 'Порядок',
   origin_board_id: 'Исходная доска', origin_project_id: 'Исходный проект',
 };

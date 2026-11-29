@@ -208,12 +208,12 @@
               <p class="card-sender"{% if task.self_assigned %} hidden{% endif %}>{{ 'От' if lang == 'ru' else 'From' }} <strong>{{ task.sender_name }}</strong></p>
               {% endif %}
               <div class="card-meta-row">
-                {% if not readonly|default(false) and task.assignee_id %}
-                {% set assignee = assignees[task.assignee_id] %}
+                 {% if task.assignees %}
+                 {% set assignee = assignees.get(task.assignee_id, task.assignees[0].name) %}
                 {% set assignee_label = 'Исполнитель' if lang == 'ru' else 'Assignee' %}
                 <span class="card-assignee" title="{{ assignee_label }}: {{ assignee }}">
                   <svg width="13" height="13" role="img" aria-label="{{ assignee_label }}"><use href="#person-icon"/></svg>
-                  <span>{{ assignee }}</span>
+                   <span>{{ assignee }}{% if task.assignees|length > 1 %} +{{ task.assignees|length - 1 }}{% endif %}</span>
                 </span>
                 {% endif %}
                  {% if task.deadline %}
@@ -328,8 +328,12 @@
         </select>
       </div>
       <div class="form-group">
-        <label class="form-label" for="f-assignee">{{ 'Исполнитель' if lang == 'ru' else 'Assignee' }}</label>
+        <label class="form-label" for="f-assignee">{{ 'Основной исполнитель' if lang == 'ru' else 'Primary assignee' }}</label>
         <select id="f-assignee" class="form-input form-select"></select>
+        <details id="f-co-assignees">
+          <summary>{{ 'Соисполнители' if lang == 'ru' else 'Co-assignees' }} <span></span></summary>
+          <div class="assignee-options"></div>
+        </details>
       </div>
 
       <div class="form-row-2">

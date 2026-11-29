@@ -1008,3 +1008,10 @@ ul, ol { list-style: none; }
 #task-conflict dd { margin: .25rem 0 .75rem; }
 #task-conflict button { margin-block: .25rem; }
 [aria-busy="true"] { cursor: progress; }
+.assignee-options {
+  display: grid;
+  gap: 6px;
+  max-height: 9rem;
+  overflow-y: auto;
+  padding-block: 8px;
+}

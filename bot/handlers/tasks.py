@@ -139,7 +139,11 @@ def _fmt_full(t: dict) -> str:
     dl   = f"\n📅 {_fmt_dl_display(t['deadline'])}" if t.get("deadline") else ""
     board = f"\n📋 Доска: <b>{escape(t['board_name'])}</b>" if t["board_name"] else ""
     col  = f"\n📂 {escape(t['col_name'])}" if t.get("col_name") else ""
-    return f"<code>#{t['id']}</code> <b>{escape(t['title'])}</b>\n{prio}{tag_str}{dl}{board}{col}"
+    assignees = t["assignees"]
+    people = "\nИсполнители: " + ", ".join(escape(a["name"][:60]) for a in assignees[:8]) if assignees else ""
+    if len(assignees) > 8:
+        people += f" +{len(assignees) - 8}"
+    return f"<code>#{t['id']}</code> <b>{escape(t['title'])}</b>\n{prio}{tag_str}{dl}{board}{col}{people}"
 
 
 def _parse_add(text: str):
@@ -274,7 +278,7 @@ async def cb_menu_tasks(call: CallbackQuery, user: dict):
 async def show_task_list(target: Message | CallbackQuery, user_id: int, kind: str, page: int):
     tasks = get_all_tasks_for_user(user_id)
     if kind == "list":
-        tasks = [task for task in tasks if task["assignee_id"] == user_id and not task["is_done"]]
+        tasks = [task for task in tasks if any(a["user_id"] == user_id for a in task["assignees"]) and not task["is_done"]]
     if not tasks:
         await respond(
             target,

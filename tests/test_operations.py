@@ -47,8 +47,10 @@ class OperationsTests(TestCase):
                 require_schema()
                 with closing(db.get_connection()) as conn:
                     dump = list(conn.iterdump())
-                    self.assertEqual(tuple(conn.execute("SELECT id, user_id, assignee_id, assigned_by_id, board_id, column_id, tag_id, created_at FROM tasks").fetchone()),
+                    self.assertEqual(tuple(conn.execute("SELECT id, user_id, assignee_id, assigned_by_id, board_id, column_id, tag_id, created_at FROM tasks_with_assignees").fetchone()),
                                      (71, 11, 12, 11, 31, 41, 51, "2020-01-02 03:04:05"))
+                    self.assertEqual(tuple(conn.execute("SELECT task_id, user_id, role, assigned_by_id, assigned_at FROM task_assignees").fetchone()),
+                                     (71, 12, "primary", 11, None))
                     self.assertEqual([tuple(row) for row in conn.execute("SELECT * FROM task_tags")], [] if junction_exists else [(71, 51)])
                     self.assertEqual(conn.execute("SELECT admission_status FROM users WHERE id = 12").fetchone()[0], "pending")
                     self.assertEqual(conn.execute("SELECT department_staff FROM board_members").fetchone()[0], 1)
