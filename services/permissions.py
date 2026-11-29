@@ -17,7 +17,10 @@ BOARD_READ = f"""({BOARD_EDIT} OR EXISTS (
 TASK_ASSIGNED = "EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id = t.id AND a.user_id = actor.id)"
 TASK_PARTICIPANT = f"(actor.id IN (t.user_id, t.assigned_by_id) OR {TASK_ASSIGNED})"
 TASK_READ = f"({TASK_PARTICIPANT} OR {BOARD_READ})"
+TASK_COLLAB = f"(t.archived_at IS NULL AND ({TASK_PARTICIPANT} OR {BOARD_EDIT}))"
 TASK_TRANSITION = f"({BOARD_EDIT} OR actor.id = t.assignee_id OR (t.assignee_id IS NULL AND actor.id = t.user_id))"
+UNREAD_COMMENTS = """(SELECT COUNT(*) FROM comments cm WHERE cm.task_id=t.id AND cm.author_id!=actor.id
+    AND cm.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM task_comment_reads rd WHERE rd.comment_id=cm.id AND rd.user_id=actor.id))"""
 
 
 def organization_role(conn, user_id):

@@ -1,6 +1,7 @@
 const eventLabels = {
   'task.imported': 'Срез при миграции', 'task.created': 'Создание задачи', 'task.updated': 'Изменение задачи',
   'task.moved': 'Перемещение', 'task.archived': 'Архивирование', 'task.restored': 'Восстановление',
+  'comment.created': 'Новый комментарий', 'comment.updated': 'Правка комментария', 'comment.deleted': 'Удаление комментария',
   'employee.access': 'Изменение допуска', 'department.saved': 'Изменение отдела', 'project.saved': 'Изменение проекта',
   'project.membership': 'Участие в проекте', 'board.scope': 'Область доступа доски', 'board.membership': 'Участие в доске',
   'board.legacy_routing': 'Настройка прежнего маршрута', 'board.deleted': 'Удаление пустой доски', 'tag.deleted': 'Удаление метки',
@@ -9,7 +10,7 @@ const fieldLabels = {
   title: 'Название', description: 'Описание', board_id: 'Доска', department_id: 'Отдел', column: 'Столбец',
   assignee_id: 'Исполнитель', assignees: 'Состав исполнителей', assigned_by_id: 'Назначил', priority: 'Приоритет', deadline: 'Срок', tags: 'Метки',
   completed_at: 'Завершено', archived_at: 'Архивировано', archived_by_id: 'Архивировал', position: 'Порядок',
-  origin_board_id: 'Исходная доска', origin_project_id: 'Исходный проект',
+  origin_board_id: 'Исходная доска', origin_project_id: 'Исходный проект', comment: 'Комментарий', mentions: 'Упоминания',
 };
 
 document.addEventListener('toggle', event => {
@@ -39,7 +40,7 @@ document.addEventListener('toggle', event => {
         item.append(heading);
         if (entry.resource_type) item.append(document.createTextNode(` · ${entry.resource_type} #${entry.resource_id}`));
         const differences = entry.changes ?? {change: {old: entry.old, new: entry.new}};
-        const display = value => value === null ? '—' : (Array.isArray(value) ? value.map(tag => tag.name).join(', ') || '—' :
+        const display = value => value === null ? '—' : (Array.isArray(value) ? value.map(entry => entry.name ?? entry).join(', ') || '—' :
           (typeof value === 'object' ? value.name || JSON.stringify(value) : String(value)));
         for (const [key, change] of Object.entries(differences)) {
           const line = document.createElement('p');

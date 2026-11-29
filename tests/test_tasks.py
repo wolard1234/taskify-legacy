@@ -133,6 +133,42 @@ class TaskCommandsTests(TestCase):
         sign_in(self.client, self.other)
         self.assertEqual(self.client.get(url + "/events").status_code, 404)
 
+    def test_comments_mentions_replies_versions_and_read_state(self):
+        db.get_or_create_user(92002, "")
+        with closing(db.get_connection()) as conn, conn:
+            conn.execute("UPDATE users SET full_name='Тестовый Сотрудник' WHERE id=?", (self.worker,))
+        db.add_board_member(self.board, user_id=self.worker, role="viewer")
+        task = db.add_task(self.owner, self.board, self.todo, "Обсуждение", assignee_id=self.worker)
+        path = f"/api/tasks/{task['id']}"
+        self.assertEqual(self.client.get(path + "/mention-candidates?q=сотрудник").json["people"], [
+            {"id": self.worker, "name": "Тестовый Сотрудник", "username": ""}])
+        self.assertEqual(self.client.post(path + "/comments", json={"body": "Чужому", "mentions": [self.other]}).status_code, 400)
+        body, headers = {"body": "<script>\nЗдравствуйте", "mentions": [self.worker]}, {"Idempotency-Key": "comment-once"}
+        first = self.client.post(path + "/comments", json=body, headers=headers)
+        self.assertEqual(first.status_code, 201, first.json)
+        self.assertEqual(self.client.post(path + "/comments", json=body, headers=headers).json, first.json)
+        comment_id = first.json["id"]
+        reader = app.test_client()
+        sign_in(reader, self.worker)
+        self.assertEqual(reader.get(path + "/comments").json["comments"][0]["body"], body["body"])
+        second = self.client.post(path + "/comments", json={"body": "Новый после открытия"})
+        self.assertEqual(reader.post(path + "/comments/read", json={"ids": [comment_id]}).json["unread"], 1)
+        self.assertEqual(reader.get(path).json["unread_comments"], 1)
+        reply = reader.post(path + "/comments", json={"body": "Ответ", "parent_id": comment_id})
+        self.assertEqual(reply.status_code, 201)
+        self.assertEqual(reader.post(path + "/comments", json={"body": "Второй уровень", "parent_id": reply.json["id"]}).status_code, 400)
+        comment_url = f"/api/comments/{comment_id}"
+        self.assertEqual(reader.delete(comment_url, json={"version": 1}).status_code, 404)
+        self.assertEqual(self.client.patch(comment_url, json={"version": 1, **body, "body": "Правка"}).json["version"], 2)
+        self.assertEqual(self.client.delete(comment_url, json={"version": 1}).status_code, 409)
+        self.assertEqual(self.client.delete(comment_url, json={"version": 2}).status_code, 200)
+        comments = {c["id"]: c for c in reader.get(path + "/comments").json["comments"]}
+        self.assertIsNone(comments[comment_id]["body"])
+        self.assertEqual(comments[reply.json["id"]]["parent_id"], comment_id)
+        self.assertTrue(comments[second.json["id"]]["unread"])
+        sign_in(reader, self.other)
+        self.assertEqual(reader.get(path + "/comments").status_code, 404)
+
     def test_direct_link_opens_only_the_assigned_task_after_login(self):
         db.add_board_member(self.board, user_id=self.worker, role="viewer")
         task = db.add_task(self.owner, self.board, self.todo, "Личное поручение", assignee_id=self.worker)

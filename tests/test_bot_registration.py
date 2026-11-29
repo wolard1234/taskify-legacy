@@ -17,6 +17,7 @@ from database.access import redeem_challenge, set_admission
 from database.migrations import migrate
 from services.organization import save_structure, update_employee
 from run_bot import create_dispatcher
+from services.comments import write_comment
 
 
 class RegistrationMigrationTests(TestCase):
@@ -120,6 +121,29 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         self.assertIn("Доступ отключён", (await self.feed(501, text="/web"))[0].text)
         self.assertTrue((await self.feed(501, callback="menu:list"))[0].show_alert)
         self.assertEqual(db.get_user_by_id(outsider)["admission_status"], "active")
+
+    async def test_comment_read_reply_and_revocation_in_telegram(self):
+        owner = db.get_or_create_user(511, "tester511")["id"]
+        worker = db.get_or_create_user(512, "tester512")["id"]
+        set_admission(511, "active")
+        set_admission(512, "active")
+        board = db.add_board(owner, "Synthetic")['id']
+        db.add_board_member(board, user_id=worker, role="viewer")
+        task = db.add_task(owner, board, None, "Согласование", assignee_id=worker)
+        comment = write_comment(owner, task_id=task["id"], body="<проверка>")
+        self.assertEqual(db.get_task(task["id"], worker)["unread_comments"], 1)
+        prefix = f"comments:l:{task['id']:x}"
+        methods = await self.feed(512, callback=prefix)
+        self.assertIn("&lt;проверка&gt;", methods[0].text)
+        self.assertEqual(db.get_task(task["id"], worker)["unread_comments"], 0)
+        await self.feed(512, callback=f"comments:r:{task['id']:x}:{comment['id']:x}")
+        self.assertIn("сохранён", (await self.feed(512, text="Подтверждаю"))[0].text)
+        self.assertEqual(db.get_task(task["id"], owner)["unread_comments"], 1)
+        await self.feed(512, callback=f"comments:r:{task['id']:x}:{comment['id']:x}")
+        db.remove_board_member(board, worker, owner)
+        db.update_task(task["id"], owner, {"assignee_id": None}, version=3)
+        self.assertIn("недоступно", (await self.feed(512, text="Не сохранять"))[0].text)
+        self.assertTrue((await self.feed(512, callback=prefix))[0].show_alert)
 
     async def test_archive_confirmation_and_replayed_add_message(self):
         user = db.get_or_create_user(504, "tester504")["id"]
@@ -322,7 +346,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         card, _ = await self.feed(telegram_id, callback=view_button)
         self.assertIn("Доска: <b>Аналитики</b>", card.text)
         buttons = card.reply_markup.inline_keyboard
-        self.assertEqual([row[0].text for row in buttons], ["На проверке", "◀️ Назад", "◀️ Главное меню"])
+        self.assertEqual([row[0].text for row in buttons], ["На проверке", "Комментарии", "◀️ Назад", "◀️ Главное меню"])
         self.assertEqual(buttons[-2][0].callback_data, "menu:all:1")
         review_button = buttons[0][0].callback_data
 
@@ -338,7 +362,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         self.assertNotIn("На проверке", refreshed.text)
         card, _ = await self.feed(telegram_id, callback=review_button)
         self.assertEqual(db.get_task(task_id, employee)["column_id"], working)
-        self.assertEqual([row[0].text for row in card.reply_markup.inline_keyboard], ["Готово", "◀️ Назад", "◀️ Главное меню"])
+        self.assertEqual([row[0].text for row in card.reply_markup.inline_keyboard], ["Готово", "Комментарии", "◀️ Назад", "◀️ Главное меню"])
 
         mine, _ = await self.feed(telegram_id, callback="menu:list:1")
         self.assertLess(mine.text.index("Согласование"), mine.text.index("В работе"))
@@ -346,7 +370,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         mine_button = mine.reply_markup.inline_keyboard[1][0].callback_data
         self.assertEqual(mine_button, f"task:view:{task_id}:list:1")
         card, _ = await self.feed(telegram_id, callback=mine_button)
-        self.assertEqual([row[0].text for row in card.reply_markup.inline_keyboard], ["Готово", "◀️ Назад", "◀️ Главное меню"])
+        self.assertEqual([row[0].text for row in card.reply_markup.inline_keyboard], ["Готово", "Комментарии", "◀️ Назад", "◀️ Главное меню"])
         self.assertEqual(card.reply_markup.inline_keyboard[-2][0].callback_data, "menu:list:1")
 
         self.assertTrue(db.reorder_columns(task_board, owner, [backlog, review, working, done], [backlog, working, done, review]))
@@ -359,7 +383,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         self.assertEqual(next_button.text, "Согласование")
         card, _ = await self.feed(telegram_id, callback=next_button.callback_data)
         self.assertEqual(db.get_task(task_id, employee)["column_id"], review)
-        self.assertEqual([row[0].callback_data for row in card.reply_markup.inline_keyboard], ["menu:all:1", "menu:main"])
+        self.assertEqual([row[0].callback_data for row in card.reply_markup.inline_keyboard], [f"comments:l:{task_id:x}", "menu:all:1", "menu:main"])
 
 
 if __name__ == "__main__":

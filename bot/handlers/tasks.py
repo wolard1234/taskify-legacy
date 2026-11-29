@@ -107,6 +107,8 @@ def task_actions_kb(task: dict, next_column: dict | None, source: str) -> Inline
         kb.append([InlineKeyboardButton(
             text=next_column["name"], callback_data=move,
         )])
+    unread = f" ({task['unread_comments']} новых)" if task["unread_comments"] else ""
+    kb.append([InlineKeyboardButton(text=f"Комментарии{unread}", callback_data=f"comments:l:{task['id']:x}")])
     footer = []
     if task["can_archive"]:
         action, label = ("r", "Восстановить") if task["archived_at"] else ("a", "В архив")

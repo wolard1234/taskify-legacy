@@ -97,6 +97,16 @@ def notification_message(conn, row, reasons):
     else:
         reasons = [r for r in reasons if r != "archived"]
     reasons = [r for r in reasons if r not in ("primary", "co", "removed") or (roles is None if r == "removed" else r == roles)]
+    comment_id = context.get("comment_id")
+    if comment_id is not None:
+        comment = conn.execute("SELECT parent_id FROM comments WHERE id=? AND task_id=? AND deleted_at IS NULL", (comment_id, task["id"])).fetchone()
+        if comment is None:
+            return None
+        if not conn.execute("SELECT 1 FROM comment_mentions WHERE comment_id=? AND user_id=?", (comment_id, user_id)).fetchone():
+            reasons = [reason for reason in reasons if reason != "mention"]
+        if roles is None and user_id not in (task["user_id"], task["assigned_by_id"]) and not conn.execute(
+                "SELECT 1 FROM task_subscribers WHERE task_id=? AND user_id=?", (task["id"], user_id)).fetchone():
+            reasons = [reason for reason in reasons if reason not in ("comment", "attachment")]
     if row["kind"] in ("overdue", "reminder"):
         if task["is_done"] or task["deadline"] != context["deadline"] or (roles is None and
                 (row["kind"] == "reminder" or user_id not in (task["user_id"], task["assigned_by_id"]))):
@@ -118,7 +128,12 @@ def notification_message(conn, row, reasons):
         text += "\nСрок: " + " → ".join(escape(change[key] or "—") for key in ("old", "new"))
     elif reason in ("overdue", "reminder"):
         text += f"\nСрок: {escape(task['deadline'])}"
-    return text, [[InlineKeyboardButton(text="Открыть задачу", callback_data=f"task:view:{task['id']}")]]
+    buttons = [[InlineKeyboardButton(text="Открыть задачу", callback_data=f"task:view:{task['id']}")]]
+    if comment_id is not None:
+        buttons.append([InlineKeyboardButton(text="Комментарии", callback_data=f"comments:l:{task['id']:x}")])
+        parent = comment["parent_id"] or comment_id
+        buttons.append([InlineKeyboardButton(text="Ответить", callback_data=f"comments:r:{task['id']:x}:{parent:x}")])
+    return text, buttons
 
 
 async def deliver_notification(bot):

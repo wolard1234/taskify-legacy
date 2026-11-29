@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from services.events import record_audit, record_task_event
-from services.permissions import BOARD_EDIT, BOARD_READ, TASK_ASSIGNED, TASK_READ, TASK_TRANSITION, organization_role
+from services.permissions import BOARD_EDIT, BOARD_READ, TASK_ASSIGNED, TASK_READ, TASK_TRANSITION, UNREAD_COMMENTS, organization_role
 from services.notifications import enqueue
 
 DB_PATH = os.getenv("TASKIFY_DB_PATH") or os.path.join(os.path.dirname(__file__), "taskify.db")
@@ -594,8 +594,8 @@ def _attach_tags_to_tasks(tasks: list[dict]) -> list[dict]:
 
 # ── Tasks ─────────────────────────────────────────────────────────────────────
 
-TASKS_WITH_SENDER = """
-    SELECT t.*,
+TASKS_WITH_SENDER = f"""
+    SELECT t.*, {UNREAD_COMMENTS} AS unread_comments,
            COALESCE(sender.id = t.assignee_id, 0) AS self_assigned,
            CASE WHEN sender.username IS NULL OR sender.username = '' THEN '#' || sender.id
                 ELSE '@' || sender.username END AS sender_name
@@ -625,7 +625,7 @@ def get_all_tasks_for_user(user_id: int) -> list[dict]:
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
-         f"""SELECT t.*,
+         f"""SELECT t.*, {UNREAD_COMMENTS} AS unread_comments,
                   c.name as col_name, c.key as col_key, c.is_done, b.name as board_name
            FROM tasks_with_assignees t
            LEFT JOIN columns c ON t.column_id = c.id
@@ -817,7 +817,7 @@ def add_task(
     return task
 
 
-SCOPED_TASKS = f"""SELECT t.*, c.name AS col_name, c.is_done, scoped_board.name AS board_name,
+SCOPED_TASKS = f"""SELECT t.*, {UNREAD_COMMENTS} AS unread_comments, c.name AS col_name, c.is_done, scoped_board.name AS board_name,
                   COALESCE(sender.id = t.assignee_id, 0) AS self_assigned,
                   CASE WHEN sender.username IS NULL OR sender.username = '' THEN '#' || sender.id
                        ELSE '@' || sender.username END AS sender_name,

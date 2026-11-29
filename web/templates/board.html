@@ -223,7 +223,8 @@
                    {{ task.deadline | fmt_deadline }}
                  </span>
                 {% endif %}
-                <span class="prio-badge prio-badge-{{ task.priority }}">{{ priority_labels[task.priority][lang] }}</span>
+                 <span class="prio-badge prio-badge-{{ task.priority }}">{{ priority_labels[task.priority][lang] }}</span>
+                 {% if task.unread_comments %}<a class="card-comments" href="{{ url_for('task_page', task_id=task.id) }}#comments" aria-label="Непрочитанные комментарии">{{ task.unread_comments }} комм.</a>{% endif %}
               </div>
             </div>
             {% if not readonly|default(false) %}
@@ -292,6 +293,7 @@
   {% include 'events.html' %}
   <form method="dialog" class="modal-ft" id="task-details-close">
     <button type="button" class="btn-ghost" data-copy-task="">{{ 'Копировать ссылку' if lang == 'ru' else 'Copy link' }}</button>
+    <a class="btn-ghost" data-task-discussion>{{ 'Обсуждение' if lang == 'ru' else 'Discussion' }}</a>
     <button class="btn-ghost">{{ 'Закрыть' if lang == 'ru' else 'Close' }}</button>
   </form>
 </dialog>
@@ -392,6 +394,7 @@
     {% include 'events.html' %}
     <div class="modal-ft">
       <button type="button" class="btn-ghost" data-copy-task="" hidden>{{ 'Копировать ссылку' if lang == 'ru' else 'Copy link' }}</button>
+      <a class="btn-ghost" data-task-discussion hidden>{{ 'Обсуждение' if lang == 'ru' else 'Discussion' }}</a>
       <button type="button" class="btn-ghost" id="modal-cancel">{{ 'Отмена' if lang == 'ru' else 'Cancel' }}</button>
       <button type="submit" class="btn-primary" id="modal-save">{{ 'Сохранить' if lang == 'ru' else 'Save' }}</button>
     </div>

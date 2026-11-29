@@ -1015,3 +1015,9 @@ ul, ol { list-style: none; }
   overflow-y: auto;
   padding-block: 8px;
 }
+.task-section { margin-block: 12px; padding-block: 8px; border-top: 1px solid var(--border); }
+.task-section summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
+.comment-list { list-style: none; padding: 0; }
+.comment-list li { padding: 10px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.comment-list p { white-space: pre-wrap; }
+.card-comments { font-size: .75rem; color: inherit; }

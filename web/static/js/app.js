@@ -250,6 +250,9 @@ function openTaskModal(data = {}) {
   const copy = $('[data-copy-task]', taskModal);
   copy.hidden = !editing;
   copy.dataset.copyTask = editing ? data.id : '';
+  const discussion = $('[data-task-discussion]', taskModal);
+  discussion.hidden = !editing;
+  if (editing) discussion.href = `/tasks/${data.id}#comments`;
   const history = $('.event-log', taskModal);
   history.open = false;
   history.hidden = !editing;
@@ -457,6 +460,7 @@ document.addEventListener('click', async e => {
   history.hidden = false;
   history.dataset.events = `/api/tasks/${task.id}/events`;
   $('[data-copy-task]', taskDetails).dataset.copyTask = task.id;
+  $('[data-task-discussion]', taskDetails).href = `/tasks/${task.id}#comments`;
   taskDetails.showModal();
   taskDetails.scrollTop = 0;
 });
@@ -503,6 +507,7 @@ function buildCardHTML(task) {
           ${assignee ? `<span class="card-assignee" title="${esc(T.taskAssignee)}: ${esc(assignee)}"><svg width="13" height="13" role="img" aria-label="${esc(T.taskAssignee)}"><use href="#person-icon"/></svg><span>${esc(assignee)}${coworkers}</span></span>` : ''}
           ${dl ? `<span class="card-deadline${overdue}"><svg width="11" height="11" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>${esc(dlDisplay)}</span>` : ''}
           <span class="prio-badge prio-badge-${esc(prio)}">${esc(prioLabel)}</span>
+          ${task.unread_comments ? `<a class="card-comments" href="/tasks/${task.id}#comments" aria-label="Непрочитанные комментарии">${task.unread_comments} комм.</a>` : ''}
         </div>
       </div>
       <div class="card-actions">

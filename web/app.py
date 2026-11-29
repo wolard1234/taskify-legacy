@@ -40,6 +40,7 @@ from database.db import (
 )
 from database.access import redeem_challenge, resolve_session, revoke_session
 from database.migrations import require_schema
+from services.comments import list_comments, mark_comments_read, mention_candidates, write_comment
 from services.notifications import CATEGORIES, TASK_SCOPE, preferences
 from services.organization import (
     legacy_mapping, audit_events,
@@ -461,7 +462,7 @@ def board():
 
 
 def board_signature(columns):
-    return sha256(json.dumps([(col["id"], col["name"], col["is_done"], [(task["id"], task["version"], task["position"])
+    return sha256(json.dumps([(col["id"], col["name"], col["is_done"], [(task["id"], task["version"], task["position"], task["unread_comments"])
                               for task in col["tasks"]]) for col in columns], ensure_ascii=False).encode()).hexdigest()
 
 
@@ -699,7 +700,7 @@ def task_dto(task):
     return {key: task[key] for key in (
         "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "assignees", "column_id", "col_name", "is_done",
         "board_id", "department_id", "project_id", "origin_board_id", "version", "updated_at", "completed_at", "archived_at",
-        "can_open_board", "can_edit", "can_transition", "can_archive", "sender_name", "self_assigned",
+        "can_open_board", "can_edit", "can_transition", "can_archive", "sender_name", "self_assigned", "unread_comments",
     )}
 
 
@@ -816,6 +817,66 @@ def api_add_task():
 def api_task_assignees(task_id):
     task = get_task(task_id, g.user["id"]) if 0 < task_id < 2**63 else None
     return jsonify(assignees=task["assignees"], version=task["version"]) if task else (jsonify(error="Not found"), 404)
+
+
+@app.get("/api/tasks/<int:task_id>/comments")
+@login_required
+def api_list_comments(task_id):
+    cursor = request.args.get("cursor", type=int)
+    if "cursor" in request.args and (cursor is None or not 0 < cursor < 2**63):
+        return jsonify(error="Invalid pagination"), 400
+    result = list_comments(task_id, g.user["id"], cursor=cursor) if 0 < task_id < 2**63 else None
+    return jsonify(result) if result is not None else (jsonify(error="Not found"), 404)
+
+
+@app.post("/api/tasks/<int:task_id>/comments/read")
+@login_required
+def api_mark_comments_read(task_id):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or body.keys() != {"ids"}:
+        return jsonify(error="Invalid comments"), 400
+    try:
+        unread = mark_comments_read(task_id, g.user["id"], body["ids"]) if 0 < task_id < 2**63 else None
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(unread=unread) if unread is not None else (jsonify(error="Not found"), 404)
+
+
+@app.get("/api/tasks/<int:task_id>/mention-candidates")
+@login_required
+def api_mention_candidates(task_id):
+    try:
+        people = mention_candidates(task_id, g.user["id"], request.args.get("q", "")) if 0 < task_id < 2**63 else None
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(people=people) if people is not None else (jsonify(error="Not found"), 404)
+
+
+@app.post("/api/tasks/<int:task_id>/comments")
+@app.route("/api/comments/<int:comment_id>", methods=["PATCH", "DELETE"])
+@login_required
+def api_write_comment(task_id=None, comment_id=None):
+    if any(value is not None and not 0 < value < 2**63 for value in (task_id, comment_id)):
+        return jsonify(error="Not found"), 404
+    data = request.get_json(silent=True)
+    create = comment_id is None
+    delete = request.method == "DELETE"
+    if not isinstance(data, dict) or data.keys() - ({"body", "mentions", "parent_id"} if create else {"version"} if delete else {"version", "body", "mentions"}):
+        return jsonify(error="Invalid comment"), 400
+    version = data.get("version")
+    if not create and (type(version) is not int or not 0 < version < 2**63):
+        return jsonify(error="Comment version required"), 400
+    key = request.headers.get("Idempotency-Key") if create else None
+    if key is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", key):
+        return jsonify(error="Invalid Idempotency-Key"), 400
+    try:
+        result = write_comment(g.user["id"], task_id=task_id, comment_id=comment_id, parent_id=data.get("parent_id"),
+                               body=data.get("body", ""), mentions=data.get("mentions"), version=version, delete=delete, request_key=key)
+    except TaskConflict as exc:
+        return jsonify(error=str(exc)), 409
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return (jsonify(result), 201 if create else 200) if result else (jsonify(error="Not found"), 404)
 
 
 @app.put("/api/tasks/<int:task_id>/assignees", defaults={"action": "assign"})
