@@ -3,14 +3,13 @@ import sys
 import json
 import logging
 import re
+from contextlib import closing
 from datetime import datetime
 from functools import wraps
 from hashlib import sha256
 from hmac import compare_digest, digest
-from html import escape
 from secrets import token_urlsafe
 from sqlite3 import Error as DatabaseError, IntegrityError
-from urllib.request import urlopen, Request
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -20,9 +19,8 @@ from flask import (
 )
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-from bot.navigation import back_to_menu_kb
 from database.db import (
-    record_telegram_message, get_user_by_id,
+    get_connection,
     # boards
     get_boards, get_board, add_board, update_board, delete_board,
     get_or_create_default_board,
@@ -42,6 +40,7 @@ from database.db import (
 )
 from database.access import redeem_challenge, resolve_session, revoke_session
 from database.migrations import require_schema
+from services.notifications import CATEGORIES, TASK_SCOPE, preferences
 from services.organization import (
     legacy_mapping, audit_events,
     admin_directory, department_reports, employee_scope, project_members, save_structure, set_board_scope, update_employee,
@@ -92,29 +91,7 @@ BOARD_COLORS = [
     "#0099cc", "#9b59b6", "#e91e8c", "#1abc9c",
 ]
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "").lstrip("@")
-
-
-def notify_telegram(chat_id: int, text: str, reply_markup: dict = None):
-    """Send a Telegram notification and remember its message ID for navigation."""
-    if not BOT_TOKEN or not chat_id or chat_id == 0:
-        return
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    menu_rows = back_to_menu_kb().model_dump(exclude_none=True)["inline_keyboard"]
-    rows = reply_markup["inline_keyboard"] if reply_markup else []
-    payload = {
-        "chat_id": chat_id, "text": text, "parse_mode": "HTML",
-        "reply_markup": {"inline_keyboard": [*rows, *menu_rows]},
-    }
-    try:
-        req = Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
-        with urlopen(req, timeout=5) as resp:
-            message = json.load(resp)["result"]
-            record_telegram_message(chat_id, message["message_id"])
-            logging.info("telegram_delivery status=sent")
-    except Exception as e:
-        logging.warning("telegram_delivery status=failed error_type=%s", type(e).__name__)
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
@@ -150,7 +127,48 @@ def _valid_csrf():
 
 
 def _next_path(value):
-    return value if value in ("/admin", "/archive") or re.fullmatch(r"(?:/\?board_id=|/tasks/)[1-9][0-9]{0,18}", value) else "/"
+    return value if value in ("/admin", "/archive", "/notifications") or re.fullmatch(r"(?:/\?board_id=|/tasks/)[1-9][0-9]{0,18}", value) else "/"
+
+
+@app.get("/notifications")
+@login_required
+def notification_settings():
+    with closing(get_connection()) as conn:
+        return render_template("notifications.html", settings=preferences(conn, g.user["id"]), categories=CATEGORIES)
+
+
+@app.route("/api/me/notification-preferences", methods=["GET", "PATCH"])
+@login_required
+def api_notification_preferences():
+    patch = request.get_json(silent=True) if request.method == "PATCH" else None
+    if request.method == "PATCH" and not isinstance(patch, dict):
+        return jsonify(error="Invalid preferences"), 400
+    with closing(get_connection()) as conn, conn:
+        if patch is not None:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            return jsonify(preferences(conn, g.user["id"], patch))
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+
+
+@app.route("/api/tasks/<int:task_id>/subscription", methods=["GET", "PUT"])
+@login_required
+def api_task_subscription(task_id):
+    user_id = g.user["id"]
+    data = request.get_json(silent=True) if request.method == "PUT" else None
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE" if request.method == "PUT" else "BEGIN")
+        if not 0 < task_id < 2**63 or not conn.execute("SELECT 1 " + TASK_SCOPE + " AND t.id = ?", (user_id, task_id)).fetchone():
+            return jsonify(error="Not found"), 404
+        if request.method == "PUT":
+            if not isinstance(data, dict) or data.keys() != {"subscribed"} or type(data["subscribed"]) is not bool:
+                return jsonify(error="Invalid subscription"), 400
+            if data["subscribed"]:
+                conn.execute("INSERT OR IGNORE INTO task_subscribers VALUES (?, ?)", (task_id, user_id))
+            else:
+                conn.execute("DELETE FROM task_subscribers WHERE task_id=? AND user_id=?", (task_id, user_id))
+        return jsonify(subscribed=bool(conn.execute("SELECT 1 FROM task_subscribers WHERE task_id=? AND user_id=?", (task_id, user_id)).fetchone()))
 
 
 @app.after_request
@@ -729,24 +747,6 @@ def restore_archived_task(task_id):
         return "Задача не найдена", 404
     return redirect(url_for("archive_page"), code=303)
 
-def notify_task_assignee(task, actor, previous_assignee=None):
-    assignee_id = task["assignee_id"]
-    if assignee_id is None or assignee_id in (actor["id"], previous_assignee):
-        return
-    assignee = get_user_by_id(assignee_id)
-    current = get_task(task["id"], assignee_id)
-    if assignee and assignee["telegram_id"] and current and current["assignee_id"] == assignee_id and not current["archived_at"]:
-        actor_name = f"@{actor['username']}" if actor["username"] else f"пользователя #{actor['id']}"
-        notify_telegram(
-            assignee["telegram_id"],
-            f"📋 <b>Вам назначена задача</b>\n{escape(current['title'])}\n\nОт {escape(actor_name)}",
-            {"inline_keyboard": [[{
-                "text": "Открыть задачу",
-                "callback_data": f"task:view:{task['id']}",
-            }]]},
-        )
-
-
 def task_validation_error(error):
     if session.get("lang", "ru") == "ru":
         if isinstance(error, InvalidAssignee):
@@ -808,8 +808,6 @@ def api_add_task():
         return jsonify(error=str(error), code="idempotency_conflict"), 409
     except ValueError as error:
         return task_validation_error(error)
-    if not task.get("_replayed"):
-        notify_task_assignee(task, user)
     return jsonify(task_dto(task)), 201
 
 
@@ -855,7 +853,7 @@ def api_update_task(task_id, action="edit"):
             or (action in ("archive", "restore") and data)):
         return jsonify(error="Invalid command"), 400
     try:
-        task, previous_assignee = update_task(task_id, user["id"], data, tag_ids=tag_ids,
+        task, _ = update_task(task_id, user["id"], data, tag_ids=tag_ids,
                                               version=version, action=action, before_id=before_id, source_kind="web")
     except TaskConflict as error:
         current = get_task(task_id, user["id"])
@@ -866,7 +864,6 @@ def api_update_task(task_id, action="edit"):
         return task_validation_error(error)
     if not task:
         return jsonify({"error": "Not found"}), 404
-    notify_task_assignee(task, user, previous_assignee)
     return jsonify(assignees=task["assignees"], version=task["version"]) if action == "assign" else jsonify(task_dto(task))
 
 
@@ -955,29 +952,6 @@ def api_add_member(board_id):
     if not member:
         err_msg = "Пользователь не найден или уже участник" if "ru" in session.get("lang", "ru") else "User not found or already a member"
         return jsonify({"error": err_msg}), 400
-
-    board_url = f"{WEB_URL}/?board_id={board_id}"
-    inviter = escape(user.get("username") or "User")
-    board_name = escape(b["name"])
-    access = "Теперь вы можете редактировать задачи на этой доске." if role == "editor" else "Доска доступна для просмотра."
-    msg = (
-        f"📋 <b>Вас добавили в доску «{board_name}»</b>\n\n"
-        f"Пригласил: @{inviter}\n"
-        f"{access}\n\n"
-        f"🔗 <a href=\"{escape(board_url, quote=True)}\">Открыть доску</a>"
-    )
-    # Telegram rejects localhost URLs in inline keyboards,
-    # so use inline button only for real HTTPS domains
-    markup = None
-    if WEB_URL.startswith("https://"):
-        markup = {
-            "inline_keyboard": [[
-                {"text": "🔗 Открыть доску", "url": board_url}
-            ]]
-        }
-    recipient = get_user_by_id(member["user_id"])
-    if recipient and get_board(board_id, member["user_id"]):
-        notify_telegram(member["telegram_id"], msg, markup)
 
     return jsonify({key: member[key] for key in ("id", "user_id", "username", "role")}), 201
 

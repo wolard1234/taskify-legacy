@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ session.csrf }}">
+  <meta name="actor-id" content="{{ g.user.id }}">
+  <title>Уведомления — ЦККО</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='js/notifications.js') }}"></script>
+</head>
+<body class="organization-page">
+  <main>
+    <a class="btn-ghost" href="{{ url_for('board') }}">← К доскам</a>
+    <section class="task-page">
+      <h1>Уведомления в Telegram</h1>
+      <form id="notification-preferences">
+        <fieldset>
+          <legend>События</legend>
+          {% for name, label in categories.items() %}<p><label><input type="checkbox" name="{{ name }}" {% if settings.enabled[name] %}checked{% endif %}> {{ label }}</label></p>{% endfor %}
+        </fieldset>
+        <p><label>Часовой пояс <input class="form-input" name="timezone" maxlength="100" required value="{{ settings.timezone }}" placeholder="Europe/Moscow"></label></p>
+        <p>Тихие часы: оставьте оба поля пустыми, чтобы отключить.</p>
+        <p><label>С <input class="form-input" type="time" name="quiet_start" value="{{ settings.quiet_start or '' }}"></label>
+           <label>До <input class="form-input" type="time" name="quiet_end" value="{{ settings.quiet_end or '' }}"></label></p>
+        <button type="submit" class="btn-ghost">Сохранить</button>
+        <p role="status"></p>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

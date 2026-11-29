@@ -9,6 +9,7 @@ from pathlib import Path
 
 from services.events import record_audit, record_task_event
 from services.permissions import BOARD_EDIT, BOARD_READ, TASK_ASSIGNED, TASK_READ, TASK_TRANSITION, organization_role
+from services.notifications import enqueue
 
 DB_PATH = os.getenv("TASKIFY_DB_PATH") or os.path.join(os.path.dirname(__file__), "taskify.db")
 
@@ -196,8 +197,10 @@ def add_board_member(board_id: int, username: str = "", *, user_id=None, role="e
             ON CONFLICT (board_id, user_id) DO NOTHING RETURNING *""", (board_id, target["id"], role)).fetchone()
         if member is None:
             return None
-        record_audit(conn, actor_id, "board.membership", "board", board_id,
-                     new={"user_id": target["id"], "role": role}, source="system" if actor_id is None else "web")
+        audit_id = record_audit(conn, actor_id, "board.membership", "board", board_id,
+                      new={"user_id": target["id"], "role": role}, source="system" if actor_id is None else "web")
+        if actor_id is not None:
+            enqueue(conn, "invited", {"board_id": board_id}, {target["id"]: {"invited"}}, key=f"audit:{audit_id}")
         return {**member, "username": target["username"], "telegram_id": target["telegram_id"]}
 
 

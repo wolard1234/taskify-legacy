@@ -52,6 +52,7 @@
   {% if shared_boards %}
   <div class="sidebar-divider"></div>
   <a class="btn-ghost" href="{{ url_for('archive_page') }}">{{ 'Архив задач' if lang == 'ru' else 'Task archive' }}</a>
+  <a class="btn-ghost" href="{{ url_for('notification_settings') }}">{{ 'Уведомления' if lang == 'ru' else 'Notifications' }}</a>
   <div class="sidebar-section-label">{{ 'Общие доски' if lang == 'ru' else 'Shared with me' }}</div>
   <nav class="boards-nav">
     {% for b in shared_boards %}

@@ -35,6 +35,8 @@ def main():
     recover.add_argument("source", type=Path)
     recover.add_argument("destination", type=Path)
     commands.add_parser("bot-health")
+    commands.add_parser("notifications").add_argument("--failed", action="store_true")
+    commands.add_parser("retry-notification").add_argument("delivery_id", type=int)
     args = parser.parse_args()
     try:
         if args.command == "migrate":
@@ -48,6 +50,18 @@ def main():
             if args.command == "bot-health":
                 if not HEARTBEAT.exists() or not 0 <= time() - HEARTBEAT.stat().st_mtime < 90:
                     raise RuntimeError("No recent successful Telegram poll")
+            elif args.command == "notifications":
+                with closing(get_connection()) as conn:
+                    query = ("SELECT id, attempts, last_error FROM notification_deliveries WHERE status='undeliverable' ORDER BY id LIMIT 200"
+                             if args.failed else "SELECT status, COUNT(*) AS count FROM notification_deliveries GROUP BY status")
+                    print(json.dumps([dict(row) for row in conn.execute(query)]))
+            elif args.command == "retry-notification":
+                with closing(get_connection()) as conn, conn:
+                    changed = conn.execute("""UPDATE notification_deliveries SET status='pending', attempts=0, last_error=NULL,
+                        next_attempt_at=unixepoch() WHERE id=? AND status='undeliverable' RETURNING job_id""", (args.delivery_id,)).fetchone()
+                    if not changed:
+                        raise ValueError("Only undeliverable notifications can be retried")
+                    conn.execute("UPDATE outbox_events SET status='queued' WHERE id=(SELECT outbox_id FROM notification_jobs WHERE id=?)", changed)
             elif args.command == "admissions":
                 with closing(get_connection()) as conn:
                     for row in conn.execute("""SELECT telegram_id, username, full_name, department_id, is_admin

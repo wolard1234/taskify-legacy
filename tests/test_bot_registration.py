@@ -1,9 +1,7 @@
-import json
 import os
 import re
 from contextlib import closing
 from datetime import datetime, timezone
-from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase, main
@@ -19,7 +17,6 @@ from database.access import redeem_challenge, set_admission
 from database.migrations import migrate
 from services.organization import save_structure, update_employee
 from run_bot import create_dispatcher
-from web import app as web
 
 
 class RegistrationMigrationTests(TestCase):
@@ -278,17 +275,9 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
 
         self.message_id += 1
         notification_id = self.message_id
-        result = BytesIO(json.dumps({"result": {"message_id": notification_id}}).encode())
-        result.status = 200
-        with patch.object(web, "BOT_TOKEN", "test"), patch.object(web, "urlopen", return_value=result) as send:
-            web.notify_task_assignee(task, {"id": user + 1, "username": "owner"})
-        rows = json.loads(send.call_args.args[0].data)["reply_markup"]["inline_keyboard"]
-        self.assertEqual([row[0]["callback_data"] for row in rows], [f"task:view:{task['id']}", "menu:main"])
-
-        db.record_telegram_message(telegram_id, new_menu_id)
+        self.assertTrue(db.is_latest_telegram_message(telegram_id, new_menu_id))
         card, _ = await self.feed(telegram_id, callback=f"task:view:{task['id']}", message_id=notification_id)
-        self.assertIsInstance(card, EditMessageText)
-        self.assertEqual(card.message_id, notification_id)
+        self.assertIsInstance(card, SendMessage)
         profile, _ = await self.feed(telegram_id, callback="menu:profile", message_id=new_menu_id)
         self.assertIsInstance(profile, SendMessage)
 

@@ -3,6 +3,7 @@ from contextlib import closing
 from database.access import revoke_user_access
 from database.db import get_connection
 from services.events import record_audit
+from services.notifications import enqueue
 from services.permissions import organization_role
 
 ROLES = ("employee", "director", "admin")
@@ -124,9 +125,11 @@ def update_employee(actor_id, user_id, *, status, role, primary, additional):
         revoke_user_access(conn, user_id)
         conn.execute("""INSERT INTO admission_events (user_id, previous_status, status, is_admin, department_id)
              VALUES (?, ?, ?, ?, ?)""", (user_id, user["admission_status"], status, int(role == "admin"), user["department_id"]))
-        record_audit(conn, actor_id, "employee.access", "user", user_id,
+        audit_id = record_audit(conn, actor_id, "employee.access", "user", user_id,
                      old={"status": user["admission_status"], "role": user["role"], "departments": current_departments},
                      new={"status": status, "role": role, "departments": membership})
+        if status == "active" and user["admission_status"] != status:
+            enqueue(conn, "admitted", {}, {user_id: {"admitted"}}, key=f"audit:{audit_id}")
         return True
 
 

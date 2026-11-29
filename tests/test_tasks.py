@@ -18,7 +18,6 @@ class TaskCommandsTests(TestCase):
         directory = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.object(db, "DB_PATH", Path(directory) / "tasks.sqlite"))
         self.enterContext(patch.dict(app.config, SECRET_KEY="synthetic-only" * 4))
-        self.notify = self.enterContext(patch("web.app.notify_telegram"))
         migrate()
         self.owner = db.get_or_create_user(92001, "owner")["id"]
         self.worker = db.get_or_create_user(92002, "worker")["id"]
@@ -126,7 +125,7 @@ class TaskCommandsTests(TestCase):
         ])
         self.assertEqual(events[2]["changes"]["title"], {"old": "Исходное название", "new": "Новое название"})
         with closing(db.get_connection()) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox_events WHERE status = 'held'").fetchone()[0], 4)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox_events WHERE status = 'ignored'").fetchone()[0], 4)
             with self.assertRaises(IntegrityError):
                 conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         self.assertEqual(self.client.post(url + "/archive", json={"version": 4}).status_code, 200)
@@ -168,7 +167,8 @@ class TaskCommandsTests(TestCase):
             responses = list(pool.map(lambda client: client.post("/api/tasks", json=body, headers=headers), (self.client, second)))
         self.assertEqual([res.status_code for res in responses], [201, 201])
         self.assertEqual(responses[0].json, responses[1].json)
-        self.notify.assert_called_once()
+        with closing(db.get_connection()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM notification_jobs WHERE kind='task.created'").fetchone()[0], 1)
         self.assertEqual(self.client.post("/api/tasks", json={**body, "title": "Другое"}, headers=headers).status_code, 409)
         self.assertEqual(len(self.client.get("/api/tasks?scope=all").json["tasks"]), 1)
         sign_in(second, self.other)

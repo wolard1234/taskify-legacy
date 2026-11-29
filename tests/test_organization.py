@@ -15,7 +15,6 @@ class OrganizationTests(TestCase):
         directory = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.object(db, "DB_PATH", Path(directory) / "organization.sqlite"))
         self.enterContext(patch.dict(app.config, SECRET_KEY="synthetic-tests-only-" * 2))
-        self.enterContext(patch("web.app.notify_telegram"))
         migrate()
         self.users = {name: db.get_or_create_user(9000 + i, name)["id"] for i, name in enumerate(
             ("admin", "director", "opi_lead", "oiko_lead", "om_lead", "oa_lead", "operator", "analyst", "applicant"), start=1

@@ -14,9 +14,9 @@ load_dotenv()
 
 from database.db import DB_PATH
 from database.migrations import require_schema
-from bot.handlers import start, tasks
+from bot.handlers import notifications, start, tasks
 from bot.navigation import track_sent_messages
-from bot.scheduler import setup_scheduler
+from bot.scheduler import notification_worker
 from settings import HEARTBEAT, web_origin
 
 def create_dispatcher() -> Dispatcher:
@@ -25,6 +25,7 @@ def create_dispatcher() -> Dispatcher:
     dp.callback_query.outer_middleware(start.registration_gate)
     dp.errors.register(report_update_failure)
     dp.include_router(start.router)
+    dp.include_router(notifications.router)
     dp.include_router(tasks.router)
     return dp
 
@@ -68,19 +69,17 @@ async def poll(token: str):
 
     dp = create_dispatcher()
 
-    scheduler = setup_scheduler(bot)
-    scheduler.start()
-    logging.info("Scheduler started")
+    sender = Bot(token=token)
+    worker = asyncio.create_task(notification_worker(sender))
 
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, close_bot_session=False)
     except asyncio.CancelledError:
         pass
     finally:
-        try:
-            scheduler.shutdown(wait=False)
-        except Exception:
-            pass
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        await sender.session.close()
         await bot.session.close()
         HEARTBEAT.unlink(missing_ok=True)
         logging.info("Bot stopped gracefully")

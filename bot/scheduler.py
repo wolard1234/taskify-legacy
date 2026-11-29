@@ -1,139 +1,185 @@
-"""
-Notifications scheduler for Taskify bot.
-- Daily digest at 09:00 (configured via DIGEST_HOUR env var)
-- Deadline reminders: checks every 30 min, notifies 24h before deadline
-"""
 import asyncio
+import json
 import logging
 import os
-import re
-import sys
-from collections import defaultdict
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timedelta
 from html import escape
+from time import time
+from zoneinfo import ZoneInfo
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from aiogram import Bot
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from bot.navigation import back_to_menu_kb
-from database.db import get_upcoming_deadlines, get_all_active_tasks_for_digest
-
-logger = logging.getLogger(__name__)
-
-PRIO_EMOJI = {"high": "🔴", "medium": "🟡", "low": "🟢"}
-
-# track already notified task deadlines to avoid duplicate alerts
-_notified_deadlines: set[tuple[int, int, str]] = set()
+from database.db import get_connection
+from services.notifications import REASONS, TASK_SCOPE, WORK_TZ, enqueue, preferences, quiet_until
+from services.permissions import TASK_ASSIGNED
+from settings import web_origin
 
 
-def _fmt_dl(iso: str | None) -> str:
-    """'YYYY-MM-DD HH:MM' → 'DD.MM.YYYY HH:MM'"""
-    if not iso:
-        return ""
-    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}:\d{2}))?", iso)
-    if not m:
-        return iso
-    y, mo, d, t = m.group(1), m.group(2), m.group(3), m.group(4)
-    return f"{d}.{mo}.{y} {t}" if t else f"{d}.{mo}.{y}"
-
-
-async def send_deadline_reminders(bot: Bot):
-    """Sends reminders for tasks with deadlines within 24 hours."""
-    try:
-        tasks = get_upcoming_deadlines(hours=24)
-        # group by user
-        by_user: dict[int, list] = defaultdict(list)
-        for t in tasks:
-            if t["telegram_id"] and (t["id"], t["telegram_id"], t["deadline"]) not in _notified_deadlines:
-                by_user[t["telegram_id"]].append(t)
-
-        for tg_id, user_tasks in by_user.items():
-            lines = ["⏰ <b>Напоминание о дедлайнах:</b>\n"]
-            for t in user_tasks:
-                prio = PRIO_EMOJI.get(t.get("priority", "medium"), "")
-                lines.append(f"{prio} <b>{escape(t['title'])}</b>\n   📅 {_fmt_dl(t['deadline'])}")
-            try:
-                await bot.send_message(tg_id, "\n".join(lines), parse_mode="HTML", reply_markup=back_to_menu_kb())
-                _notified_deadlines.update((t["id"], tg_id, t["deadline"]) for t in user_tasks)
-            except Exception as e:
-                logger.warning("telegram_delivery kind=deadline status=failed error_type=%s", type(e).__name__)
-    except Exception as e:
-        logger.error("scheduler kind=deadline status=failed error_type=%s", type(e).__name__)
-
-
-async def send_daily_digest(bot: Bot):
-    """Sends daily digest of active tasks to all users at configured hour."""
-    try:
-        tasks = get_all_active_tasks_for_digest()
-        if not tasks:
-            return
-
-        by_user: dict[int, list] = defaultdict(list)
-        for t in tasks:
-            if t["telegram_id"]:
-                by_user[t["telegram_id"]].append(t)
-
-        for tg_id, user_tasks in by_user.items():
-            total = len(user_tasks)
-            high  = sum(1 for t in user_tasks if t.get("priority") == "high")
-            overdue = [
-                t for t in user_tasks
-                if t.get("deadline") and t["deadline"] < datetime.now().strftime("%Y-%m-%d %H:%M")
-            ]
-
-            lines = [
-                f"☀️ <b>Доброе утро! Дайджест задач на сегодня:</b>\n",
-                f"Активных задач: <b>{total}</b>",
-            ]
-            if high:
-                lines.append(f"Высокий приоритет: <b>{high}</b> 🔴")
-            if overdue:
-                lines.append(f"Просроченных: <b>{len(overdue)}</b> ⚠️")
-
-            # top 5 high priority
-            top = sorted(user_tasks, key=lambda t: (
-                {"high": 0, "medium": 1, "low": 2}.get(t.get("priority", "medium"), 1),
-                t.get("deadline") or "9999",
-            ))[:5]
-
-            if top:
-                lines.append("\n<b>Приоритетные задачи:</b>")
-                for t in top:
-                    prio = PRIO_EMOJI.get(t.get("priority", "medium"), "")
-                    dl = f" 📅 {_fmt_dl(t['deadline'])}" if t.get("deadline") else ""
-                    lines.append(f"{prio} {escape(t['title'])}{dl}")
-
-            try:
-                await bot.send_message(tg_id, "\n".join(lines), parse_mode="HTML", reply_markup=back_to_menu_kb())
-            except Exception as e:
-                logger.warning("telegram_delivery kind=digest status=failed error_type=%s", type(e).__name__)
-    except Exception as e:
-        logger.error("scheduler kind=digest status=failed error_type=%s", type(e).__name__)
-
-
-def setup_scheduler(bot: Bot) -> AsyncIOScheduler:
-    scheduler = AsyncIOScheduler(timezone="Europe/Moscow")
-
+def schedule_notifications(now):
+    local = datetime.fromtimestamp(now, ZoneInfo(WORK_TZ))
+    day, clock = local.strftime("%Y-%m-%d %H:%M").split()
+    horizon = (local + timedelta(hours=24)).strftime("%Y-%m-%d %H:%M")
     digest_hour = int(os.getenv("DIGEST_HOUR", "9"))
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for task in conn.execute("""SELECT t.id, t.deadline, t.user_id, t.assigned_by_id, a.user_id AS assignee
+            FROM tasks t JOIN columns c ON c.id = t.column_id LEFT JOIN task_assignees a ON a.task_id = t.id
+            WHERE t.archived_at IS NULL AND NOT c.is_done AND t.deadline IS NOT NULL AND t.deadline <= substr(?,1,10) || ' 23:59'""", (horizon,)):
+            deadline = task["deadline"] + (" 23:59" if len(task["deadline"]) == 10 else "")
+            overdue = deadline <= f"{day} {clock}"
+            if deadline > horizon:
+                continue
+            reason = "overdue" if overdue else "reminder"
+            users = {task["assignee"]}
+            if overdue:
+                users.update((task["user_id"], task["assigned_by_id"]))
+            for user in users - {None}:
+                if conn.execute("SELECT 1 " + TASK_SCOPE + " AND t.id = ? AND actor.telegram_id > 0", (user, task["id"])).fetchone():
+                    enqueue(conn, reason, {"task_id": task["id"], "deadline": task["deadline"]}, {user: {reason}},
+                            key=f"{reason}:{task['id']}:{task['deadline']}:{user}")
+        for person in conn.execute("""SELECT u.id, COALESCE(p.timezone, ?) AS zone FROM users u
+            LEFT JOIN notification_preferences p ON u.id = p.user_id WHERE u.admission_status = 'active' AND u.telegram_id > 0
+            AND (EXISTS (SELECT 1 FROM task_assignees a WHERE a.user_id=u.id) OR
+                EXISTS (SELECT 1 FROM departments d WHERE d.lead_id=u.id) OR
+                EXISTS (SELECT 1 FROM organization_members m WHERE m.user_id=u.id AND m.role IN ('director','admin')))""", (WORK_TZ,)):
+            at = datetime.fromtimestamp(now, ZoneInfo(person["zone"]))
+            if at.hour < digest_hour:
+                continue
+            for reason in ("digest", "team_digest"):
+                enqueue(conn, reason, {}, {person["id"]: {reason}}, key=f"{reason}:{person['id']}:{at.date().isoformat()}")
 
-    # Daily digest
-    scheduler.add_job(
-        send_daily_digest,
-        trigger="cron",
-        hour=digest_hour,
-        minute=0,
-        args=[bot],
-        id="daily_digest",
-    )
 
-    # Deadline reminders every 30 minutes
-    scheduler.add_job(
-        send_deadline_reminders,
-        trigger="interval",
-        minutes=30,
-        args=[bot],
-        id="deadline_reminders",
-    )
+def notification_message(conn, row, reasons):
+    context = json.loads(row["context"])
+    user_id = row["recipient_id"]
+    if row["kind"] == "digest":
+        tasks = conn.execute("SELECT t.id, t.title, t.deadline " + TASK_SCOPE + f""" AND {TASK_ASSIGNED} AND t.archived_at IS NULL AND NOT c.is_done
+            ORDER BY t.deadline IS NULL, t.deadline, t.id LIMIT 11""", (user_id,)).fetchall()
+        if not tasks:
+            return None
+        now = datetime.now(ZoneInfo(WORK_TZ)).strftime("%Y-%m-%d %H:%M")
+        text = "<b>Ваши задачи</b>\n" + "\n".join(
+            f"#{t['id']} {escape(t['title'][:140])}" + (" · просрочена" if t["deadline"] and t["deadline"].ljust(16) < now
+                and (len(t["deadline"]) != 10 or t["deadline"] < now[:10]) else "") for t in tasks[:10])
+        if len(tasks) > 10:
+            text += "\nОстальные — в списке «Мои задачи»."
+        return text, [[InlineKeyboardButton(text="Мои задачи", callback_data="menu:list")]]
+    if row["kind"] == "team_digest":
+        departments = conn.execute("""SELECT d.id, d.name FROM departments d WHERE d.lead_id = ? OR EXISTS (
+            SELECT 1 FROM organization_members m WHERE m.user_id = ? AND m.org_id = d.org_id AND m.role IN ('director','admin'))
+            ORDER BY d.name LIMIT 12""", (user_id, user_id)).fetchall()
+        if not departments:
+            return None
+        lines = []
+        for d in departments:
+            count = conn.execute("""SELECT COUNT(*) FROM tasks t JOIN columns c ON c.id=t.column_id
+                WHERE t.department_id=? AND t.archived_at IS NULL AND NOT c.is_done""", (d["id"],)).fetchone()[0]
+            lines.append(f"{escape(d['name'][:90])}: {count} активных")
+        return "<b>Сводка по отделам</b>\n" + "\n".join(lines), []
+    if row["kind"] == "admitted":
+        return "<b>Доступ подтверждён</b>\nОткройте меню бота.", []
+    if row["kind"] == "invited":
+        if not conn.execute("SELECT 1 FROM board_members WHERE board_id = ? AND user_id = ?", (context["board_id"], user_id)).fetchone():
+            return None
+        origin = web_origin()
+        rows = [[InlineKeyboardButton(text="Открыть доску", url=f"{origin}/?board_id={context['board_id']}")]] if origin.startswith("https://") else []
+        return "<b>Вас добавили в доску</b>", rows
+    task = conn.execute("SELECT t.*, c.is_done " + TASK_SCOPE + " AND t.id = ?", (user_id, context["task_id"])).fetchone()
+    if task is None:
+        return None
+    role = conn.execute("SELECT role FROM task_assignees WHERE task_id = ? AND user_id = ?", (task["id"], user_id)).fetchone()
+    roles = role[0] if role else None
+    if task["archived_at"]:
+        reasons = [r for r in reasons if r == "archived"]
+    else:
+        reasons = [r for r in reasons if r != "archived"]
+    reasons = [r for r in reasons if r not in ("primary", "co", "removed") or (roles is None if r == "removed" else r == roles)]
+    if row["kind"] in ("overdue", "reminder"):
+        if task["is_done"] or task["deadline"] != context["deadline"] or (roles is None and
+                (row["kind"] == "reminder" or user_id not in (task["user_id"], task["assigned_by_id"]))):
+            return None
+        if row["kind"] == "reminder" and datetime.now(ZoneInfo(WORK_TZ)).strftime("%Y-%m-%d %H:%M") >= (
+                task["deadline"] + (" 23:59" if len(task["deadline"]) == 10 else "")):
+            return None
+    if not reasons:
+        return None
+    reason = reasons[0]
+    text = f"<b>{REASONS[reason][1]}</b>"
+    if reason == "removed":
+        return text, []
+    text += f"\n#{task['id']} {escape(task['title'][:250])}"
+    if row["actor_name"]:
+        text += f"\nОт: {escape(row['actor_name'][:100])}"
+    if reason == "due_changed":
+        change = json.loads(row["change_payload"])["changes"]["deadline"]
+        text += "\nСрок: " + " → ".join(escape(change[key] or "—") for key in ("old", "new"))
+    elif reason in ("overdue", "reminder"):
+        text += f"\nСрок: {escape(task['deadline'])}"
+    return text, [[InlineKeyboardButton(text="Открыть задачу", callback_data=f"task:view:{task['id']}")]]
 
-    return scheduler
+
+async def deliver_notification(bot):
+    now = int(time())
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        claimed = conn.execute("""UPDATE notification_deliveries SET status='processing', lease_until=? WHERE id=(
+            SELECT id FROM notification_deliveries WHERE (status='pending' AND next_attempt_at<=?) OR
+            (status='processing' AND lease_until<=?) ORDER BY next_attempt_at, id LIMIT 1) RETURNING *""", (now + 60, now, now)).fetchone()
+        if claimed is None:
+            return False
+        row = conn.execute("""SELECT j.*, u.telegram_id, u.admission_status, e.payload_json AS change_payload,
+            COALESCE(NULLIF(a.full_name, ''), NULLIF(a.username, '')) AS actor_name
+            FROM notification_jobs j JOIN users u ON u.id = ? LEFT JOIN outbox_events o ON o.id = j.outbox_id
+            LEFT JOIN task_events e ON e.id = o.event_id LEFT JOIN users a ON a.id=e.actor_id WHERE j.id=?""",
+            (claimed["recipient_id"], claimed["job_id"])).fetchone()
+        row = {**row, "recipient_id": claimed["recipient_id"]}
+        settings = preferences(conn, claimed["recipient_id"])
+        reasons = [r for r in json.loads(claimed["reasons"]) if settings["enabled"][REASONS[r][0]]]
+        message = notification_message(conn, row, reasons) if reasons and row["admission_status"] == "active" and row["telegram_id"] > 0 else None
+        status, error, next_at, message_id = "suppressed", "ineligible", now, None
+        if message:
+            quiet = quiet_until(settings, now)
+            if quiet is not None:
+                status, error, next_at = "pending", None, quiet
+            else:
+                conn.execute("UPDATE notification_deliveries SET attempts=attempts+1 WHERE id=?", (claimed["id"],))
+    if message and quiet is None:
+        text, buttons = message
+        try:
+            sent = await bot.send_message(row["telegram_id"], text, request_timeout=20, parse_mode="HTML",
+                                          reply_markup=InlineKeyboardMarkup(inline_keyboard=[*buttons, *back_to_menu_kb().inline_keyboard]))
+            status, error, message_id = "sent", None, sent.message_id
+        except TelegramRetryAfter as exc:
+            status, error, next_at = "pending", "rate_limit", now + max(1, exc.retry_after)
+        except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound) as exc:
+            status, error = "undeliverable", type(exc).__name__
+        except Exception as exc:
+            status, error = ("undeliverable" if claimed["attempts"] >= 7 else "pending"), type(exc).__name__
+            next_at = now + min(3600, 15 * 2**min(claimed["attempts"], 8))
+    with closing(get_connection()) as conn, conn:
+        conn.execute("""UPDATE notification_deliveries SET status=?, last_error=?, next_attempt_at=?,
+            lease_until=NULL, sent_at=?, telegram_message_id=? WHERE id=? AND lease_until=?""",
+            (status, error, next_at, now if status == "sent" else None, message_id, claimed["id"], claimed["lease_until"]))
+        if row["outbox_id"] is not None and status not in ("pending", "processing"):
+            conn.execute("""UPDATE outbox_events SET status='processed' WHERE id=? AND NOT EXISTS (
+                SELECT 1 FROM notification_deliveries WHERE job_id=? AND status IN ('pending','processing'))""", (row["outbox_id"], row["id"]))
+    return True
+
+
+async def notification_worker(bot):
+    next_schedule = 0
+    while True:
+        try:
+            now = int(time())
+            if now >= next_schedule:
+                next_schedule = now + 60
+                await asyncio.to_thread(schedule_notifications, now)
+            if await deliver_notification(bot):
+                await asyncio.sleep(0.08)
+                continue
+        except Exception as exc:
+            logging.warning("notification_worker status=failed error_type=%s", type(exc).__name__)
+        await asyncio.sleep(2)

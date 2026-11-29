@@ -38,6 +38,7 @@ def main_menu_kb(user: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🌐 Веб-панель",   callback_data="menu:web"),
             InlineKeyboardButton(text="Мой профиль", callback_data="menu:profile"),
         ],
+        [InlineKeyboardButton(text="Уведомления", callback_data="menu:notifications")],
     ]
     scope = employee_scope(user["id"])
     if scope["role"] in ("admin", "director") or scope["leads"]:

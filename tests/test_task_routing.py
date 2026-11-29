@@ -1,3 +1,4 @@
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,7 +32,12 @@ class TaskRoutingTests(TestCase):
         db.update_department(self.target, self.users["owner"], self.users["lead"], {self.users["worker"]})
         self.client = app.test_client()
         self.sign_in("sender")
-        self.notify = self.enterContext(patch("web.app.notify_telegram"))
+
+    def queued_assignments(self):
+        with closing(db.get_connection()) as conn:
+            return [tuple(row) for row in conn.execute("""SELECT e.actor_id, d.recipient_id
+                FROM task_events e JOIN outbox_events o ON o.event_id=e.id JOIN notification_jobs j ON j.outbox_id=o.id
+                JOIN notification_deliveries d ON d.job_id=j.id WHERE d.reasons LIKE '%"primary"%' ORDER BY d.id""")]
 
     def sign_in(self, name):
         sign_in(self.client, self.users[name])
@@ -51,7 +57,7 @@ class TaskRoutingTests(TestCase):
             db.add_task(owner, self.target, None, "New assignment", assignee_id=worker)
         self.sign_in("owner")
         self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"description": "Updated", "version": 1}).json["assignee_id"], worker)
-        self.notify.assert_not_called()
+        self.assertEqual(self.queued_assignments(), [(owner, worker)])
 
     def test_department_goes_to_lead_and_lead_can_delegate(self):
         response = self.client.post("/api/tasks", json={
@@ -64,12 +70,12 @@ class TaskRoutingTests(TestCase):
         ))
         self.assertFalse(task["can_open_board"])
         self.assertEqual(self.client.get(f"/api/boards/{self.target}/columns").status_code, 404)
-        self.assertIn("От @sender", self.notify.call_args.args[1])
+        self.assertEqual(self.queued_assignments(), [(self.users["sender"], self.users["lead"])])
 
         self.sign_in("lead")
         response = self.client.patch(f"/api/tasks/{task['id']}", json={"assignee_id": self.users["worker"], "version": 1})
         self.assertEqual(response.status_code, 200)
-        self.assertIn("От @lead", self.notify.call_args.args[1])
+        self.assertEqual(self.queued_assignments()[-1], (self.users["lead"], self.users["worker"]))
         self.assertEqual([t["id"] for t in db.get_all_tasks_for_user(self.users["worker"])], [task["id"]])
         self.assertEqual(db.get_all_tasks_for_user(self.users["lead"]), [])
 
@@ -93,7 +99,7 @@ class TaskRoutingTests(TestCase):
         self.assertIn('<p class="card-sender" hidden>От <strong>@sender</strong></p>', page)
         self.assertIn('title="Исполнитель: @sender"', page)
         self.assertIn('aria-label="Исполнитель"><use href="#person-icon"', page)
-        self.assertEqual(self.notify.call_count, 1)
+        self.assertEqual(self.queued_assignments(), [(self.users["sender"], self.users["worker"])])
 
     def test_department_permissions(self):
         foreign = db.add_board(self.users["outsider"], "Other org")["id"]
@@ -115,7 +121,7 @@ class TaskRoutingTests(TestCase):
         self.assertEqual(self.client.post("/api/tasks", json={
             "title": "Guest route", "board_id": self.source, "department_id": self.target,
         }).status_code, 400)
-        self.notify.assert_not_called()
+        self.assertEqual(self.queued_assignments(), [])
 
     def test_registered_employees_are_assignable_without_board_access(self):
         employee = self.users["newemployee"] = db.get_or_create_user(204, "newemployee")["id"]
@@ -164,7 +170,7 @@ class TaskRoutingTests(TestCase):
         self.assertEqual(self.client.post("/api/tasks", json={
             "title": "Missing lead", "board_id": self.source, "department_id": self.target,
         }).status_code, 400)
-        self.notify.assert_not_called()
+        self.assertEqual(self.queued_assignments(), [])
 
 
 if __name__ == "__main__":
