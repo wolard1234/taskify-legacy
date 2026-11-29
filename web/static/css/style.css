@@ -1003,3 +1003,8 @@ ul, ol { list-style: none; }
 .event-log ol { padding-inline-start: 1.25rem; }
 .event-log li + li { margin-block-start: .85rem; }
 .event-log li p { white-space: pre-wrap; margin: .2rem 0; }
+.task-page-description, #task-conflict dd { white-space: pre-wrap; overflow-wrap: anywhere; }
+#task-conflict dt { font-weight: 600; }
+#task-conflict dd { margin: .25rem 0 .75rem; }
+#task-conflict button { margin-block: .25rem; }
+[aria-busy="true"] { cursor: progress; }

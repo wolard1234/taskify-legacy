@@ -4,6 +4,7 @@ import os
 import json
 from contextlib import closing
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
 from services.events import record_audit, record_task_event
@@ -702,10 +703,26 @@ def add_task(
     department_id: int | None = None,
     target_department_id: int | None = None,
     source_kind="system",
+    request_key=None,
 ) -> dict:
     _validate_task_fields({"title": title, "description": description, "priority": priority, "deadline": deadline}, tag_ids)
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
+        if request_key is not None:
+            identity = (user_id, f"{source_kind}:task.create", request_key)
+            payload = (board_id, column_id, title, description, tag_id, tag_ids, deadline, priority,
+                       assignee_id, department_id, target_department_id)
+            payload_hash = sha256(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+            previous = conn.execute("""SELECT payload_hash, resource_id, response_json FROM operation_requests
+                WHERE actor_id = ? AND operation = ? AND request_key = ?""", identity).fetchone()
+            if previous is not None:
+                task = conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, previous["resource_id"])).fetchone()
+                if task is None:
+                    raise PermissionError("Task access required")
+                if previous["payload_hash"] != payload_hash:
+                    raise TaskConflict("Idempotency key already used with different data")
+                return {**json.loads(previous["response_json"]), "_replayed": True,
+                        **{key: task[key] for key in ("can_open_board", "can_edit", "can_transition", "can_archive")}}
         if not _board_has_editor(conn, board_id, user_id):
             raise PermissionError("Board access required")
         source = conn.execute("""SELECT b.user_id, b.project_id, COALESCE(d.id, b.department_id) AS department_id
@@ -758,8 +775,11 @@ def add_task(
             "column": {"old": None, "new": {"id": row["column_id"], "name": row["col_name"]}},
             "tags": {"old": [], "new": _task_tag_labels(conn, task_id)},
         })
-    task = dict(row)
-    return _attach_tags_to_tasks([task])[0]
+        task = {**row, "tags": _task_tag_labels(conn, task_id, with_color=True)}
+        if request_key is not None:
+            conn.execute("""INSERT INTO operation_requests (actor_id, operation, request_key, payload_hash, resource_id, response_json)
+                VALUES (?, ?, ?, ?, ?, ?)""", (*identity, payload_hash, task_id, json.dumps(task, ensure_ascii=False)))
+    return task
 
 
 SCOPED_TASKS = f"""SELECT t.*, c.name AS col_name, c.is_done, scoped_board.name AS board_name,
@@ -802,9 +822,10 @@ def task_events(task_id, user_id, cursor, limit):
         return {"events": events, "next_cursor": events[-1]["id"] if len(rows) > limit else None}
 
 
-def _task_tag_labels(conn, task_id):
-    return [dict(row) for row in conn.execute("""SELECT g.id, g.name FROM task_tags tt JOIN tags g ON g.id = tt.tag_id
-        WHERE tt.task_id = ? ORDER BY g.id""", (task_id,))]
+def _task_tag_labels(conn, task_id, *, with_color=False):
+    fields = "g.id, g.name, g.color" if with_color else "g.id, g.name"
+    return [dict(row) for row in conn.execute(f"""SELECT {fields} FROM task_tags tt JOIN tags g ON g.id = tt.tag_id
+        WHERE tt.task_id = ? ORDER BY g.name, g.id""", (task_id,))]
 
 
 def list_tasks(user_id, *, scope, board_id, department_id, status, cursor, limit, archived):

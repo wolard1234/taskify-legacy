@@ -131,7 +131,7 @@ def login_required(f):
                 session["lang"] = lang
             if request.path.startswith("/api/"):
                 return jsonify(error="Authentication required"), 401
-            path = _next_path(request.full_path)
+            path = _next_path(request.full_path if request.query_string else request.path)
             return redirect(url_for("login", next=path) if path != "/" else url_for("login"))
         if request.method not in ("GET", "HEAD", "OPTIONS") and not _valid_csrf():
             return jsonify(error="Invalid CSRF token"), 403
@@ -150,7 +150,7 @@ def _valid_csrf():
 
 
 def _next_path(value):
-    return value if value == "/admin" or re.fullmatch(r"/\?board_id=[1-9][0-9]{0,17}", value) else "/"
+    return value if value in ("/admin", "/archive") or re.fullmatch(r"(?:/\?board_id=|/tasks/)[1-9][0-9]{0,18}", value) else "/"
 
 
 @app.after_request
@@ -179,6 +179,8 @@ def login():
     bot_link = f"https://t.me/{BOT_USERNAME}" if re.fullmatch(r"[A-Za-z0-9_]+", BOT_USERNAME) else ""
     if bot_link and board_id:
         bot_link += f"?start=web_board_{board_id}"
+    elif bot_link and next_path.startswith("/tasks/"):
+        bot_link += f"?start=web_task_{next_path.rsplit('/', 1)[1]}"
     csrf = session.setdefault("csrf", token_urlsafe(32))
     return render_template("login.html", lang=lang, bot_link=bot_link, csrf=csrf,
                            next_path=next_path, invalid=bool(request.args.get("token") or request.args.get("invalid")))
@@ -194,7 +196,8 @@ def auth_redeem():
     except OverflowError:
         return jsonify(error="Too many sign-in attempts / Слишком много попыток входа"), 429, {"Retry-After": "300"}
     if result is None:
-        return redirect(url_for("login", invalid=1), code=303)
+        next_path = _next_path(request.form.get("next", ""))
+        return redirect(url_for("login", invalid=1, next=next_path if next_path != "/" else None), code=303)
     auth, next_path = result
     if previous := session.get("auth"):
         revoke_session(previous)
@@ -230,6 +233,12 @@ def admin():
 @login_required
 def api_me():
     return jsonify(id=g.user["id"], **employee_scope(g.user["id"]))
+
+
+@app.get("/api/session")
+@login_required
+def api_session():
+    return jsonify(id=g.user["id"], csrf=session["csrf"])
 
 
 @app.get("/api/admin/legacy-mapping")
@@ -648,6 +657,15 @@ def api_get_task(task_id):
     return jsonify(task_dto(task))
 
 
+@app.get("/tasks/<int:task_id>")
+@login_required
+def task_page(task_id):
+    task = get_task(task_id, g.user["id"]) if 0 < task_id < 2**63 else None
+    if task is None:
+        return "Задача не найдена", 404
+    return render_template("task.html", task=task)
+
+
 @app.get("/api/tasks/<int:task_id>/events")
 @login_required
 def api_task_events(task_id):
@@ -745,6 +763,11 @@ def api_add_task():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Invalid task"}), 400
+    if data.keys() - {"title", "description", "board_id", "column_id", "tag_ids", "deadline", "priority", "assignee_id", "department_id", "target_department_id"}:
+        return jsonify(error="Unknown task fields"), 400
+    request_key = request.headers.get("Idempotency-Key")
+    if request_key is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_key):
+        return jsonify(error="Invalid Idempotency-Key"), 400
     title = data.get("title")
     if not isinstance(title, str) or not title.strip():
         return jsonify({"error": "Title required"}), 400
@@ -770,18 +793,22 @@ def api_add_task():
             title=title.strip(),
             description=data.get("description", ""),
             tag_ids=data.get("tag_ids"),
-            deadline=data.get("deadline") or None,
+            deadline=data.get("deadline"),
             priority=data.get("priority", "medium"),
             assignee_id=data.get("assignee_id"),
             department_id=department_id,
             target_department_id=target_department_id,
             source_kind="web",
+            request_key=request_key,
         )
     except PermissionError:
         return jsonify({"error": "Forbidden"}), 403
+    except TaskConflict as error:
+        return jsonify(error=str(error), code="idempotency_conflict"), 409
     except ValueError as error:
         return task_validation_error(error)
-    notify_task_assignee(task, user)
+    if not task.get("_replayed"):
+        notify_task_assignee(task, user)
     return jsonify(task_dto(task)), 201
 
 

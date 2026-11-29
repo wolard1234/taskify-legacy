@@ -38,9 +38,9 @@
         <span class="auth-step-num">2</span>
         <div>
           {% if lang == 'ru' %}
-            Нажмите кнопку <b>🌐 Веб-панель</b>
+            {{ 'Бот выдаст ссылку именно на запрошенную задачу.' if next_path.startswith('/tasks/') else 'Нажмите кнопку «Веб-панель».' }}
           {% else %}
-            Tap the <b>🌐 Web panel</b> button
+            {{ 'The bot will give you a link to the requested task.' if next_path.startswith('/tasks/') else 'Tap Web panel.' }}
           {% endif %}
         </div>
       </div>
@@ -71,6 +71,7 @@
     <form id="redeem-form" method="post" action="{{ url_for('auth_redeem') }}" hidden>
       <p class="auth-sub">{{ 'Подтвердите, чтобы открыть веб-панель. Ссылка действует один раз.' if lang == 'ru' else 'Confirm to open the web panel. This link only works once.' }}</p>
       <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="next" value="{{ next_path }}">
       <input type="hidden" name="challenge" id="login-challenge">
       <button class="btn-primary" type="submit">{{ 'Подтвердить вход' if lang == 'ru' else 'Confirm sign-in' }}</button>
     </form>

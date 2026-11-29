@@ -9,17 +9,17 @@ function apiFetch(path, options = {}) {
 const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 
 let syncing = false;
+const boardIdle = () => !movingCard && !draggedCard && !savingColumnOrder && !hasDirtyForms() && !$('dialog[open], [aria-busy="true"]') &&
+  !$$('.modal-backdrop').some(modal => modal.style.display === 'flex') && !document.activeElement?.matches('input, textarea, select');
 async function syncBoard() {
-  if (syncing || document.hidden || movingCard || draggedCard || $('dialog[open]') ||
-      $$('.modal-backdrop').some(modal => modal.style.display === 'flex') || document.activeElement?.matches('input, textarea, select')) return;
+  if (syncing || document.hidden || !boardIdle()) return;
   syncing = true;
   try {
     const response = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/sync`);
-    if (response.status === 404) { location.assign('/'); return; }
+    if (response.status === 404 || response.status === 401) { if (boardIdle()) location.assign('/'); return; }
     if (!response.ok) return;
     const state = await response.json();
-    if ((state.signature !== BOARD_SIGNATURE || state.can_edit === READONLY) && !movingCard && !draggedCard && !$('dialog[open]') &&
-        !$$('.modal-backdrop').some(modal => modal.style.display === 'flex') && !document.activeElement?.matches('input, textarea, select')) location.reload();
+    if ((state.signature !== BOARD_SIGNATURE || state.can_edit === READONLY) && boardIdle()) location.reload();
   } catch {
     // A disconnected board stays usable; the next poll retries.
   } finally {
@@ -37,9 +37,9 @@ const confirmOkBtn   = document.getElementById('confirm-ok');
 const confirmCancel  = document.getElementById('confirm-cancel');
 let _confirmResolve  = null;
 
-function showConfirm(message, onOk) {
+function showConfirm(message, onOk, label = T.delete || 'Delete') {
   confirmMsg.textContent = message;
-  confirmOkBtn.textContent = T.delete || 'Delete';
+  confirmOkBtn.textContent = label;
   confirmDialog.style.display = 'flex';
   _confirmResolve = onOk;
 }
@@ -52,6 +52,7 @@ confirmDialog.addEventListener('click', e => { if (e.target === confirmDialog) c
 function showToast(msg, type = 'info') {
   const t = document.createElement('div');
   t.className = `toast toast-${type}`;
+  t.setAttribute('role', type === 'error' ? 'alert' : 'status');
   t.textContent = msg;
   document.body.appendChild(t);
   requestAnimationFrame(() => t.classList.add('toast-visible'));
@@ -59,6 +60,33 @@ function showToast(msg, type = 'info') {
     t.classList.remove('toast-visible');
     setTimeout(() => t.remove(), 300);
   }, 3000);
+}
+
+async function boardMutation(container, button, path, options, saved) {
+  if (container.getAttribute('aria-busy') === 'true' || button.disabled) return;
+  setFormBusy(container, button, true);
+  try {
+    if (container.dataset.reauth && !await refreshFormSession()) { showReauth($('[data-form-status]', container)); return; }
+    delete container.dataset.reauth;
+    const response = await apiFetch(path, options);
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      if ((response.status === 401 || error.error === 'Invalid CSRF token') && $('[data-form-status]', container)) {
+        container.dataset.reauth = '1';
+        showReauth($('[data-form-status]', container));
+      } else showToast({invalid_template: T.templateInvalid, template_name_taken: T.templateNameTaken}[error.error] || error.error || T.taskSaveError, 'error');
+      return;
+    }
+    const data = await response.json();
+    const status = $('[data-form-status]', container);
+    if (status) status.textContent = '';
+    setFormBusy(container, button, false);
+    saved(data);
+  } catch {
+    showToast(T.taskSaveError, 'error');
+  } finally {
+    setFormBusy(container, button, false);
+  }
 }
 
 /* ── Date helpers ──────────────────────────────────────────────────────────── */
@@ -134,7 +162,7 @@ function renderSelectedTags() {
 
 tagPickerSel?.addEventListener('click', e => {
   const x = e.target.closest('.tag-picker-pill-x');
-  if (!x) return;
+  if (!x || taskModal.getAttribute('aria-busy') === 'true') return;
   const id = parseInt(x.dataset.tagId);
   selectedTagIds = selectedTagIds.filter(t => t !== id);
   renderSelectedTags();
@@ -164,11 +192,35 @@ function renderAssignees() {
 
 fDepartment?.addEventListener('change', renderAssignees);
 
+let originalDraft;
+let pendingConflict;
+let createKey;
+let resumeSession = false;
+const taskConflict = $('#task-conflict');
+
+function taskDraft() {
+  return {
+    title: fTitle.value, description: fDesc.value, priority: fPriority.value,
+    deadline: fDeadline.value ? fDeadline.value.replace('T', ' ') : null,
+    tag_ids: [...selectedTagIds].sort((a, b) => a - b),
+    assignee_id: fAssignee.value ? Number(fAssignee.value) : null,
+    column_id: fColumn.value ? Number(fColumn.value) : null,
+    department: fDepartment.value,
+  };
+}
+
 function openTaskModal(data = {}) {
   const editing = Boolean(data.id);
   modalTitleEl.textContent = editing ? data.title : T.newTask;
   taskModal.toggleAttribute('data-editing', editing);
   taskError.textContent = '';
+  pendingConflict = null;
+  taskConflict.hidden = true;
+  createKey = editing ? null : crypto.randomUUID();
+  saveTaskBtn.disabled = false;
+  const copy = $('[data-copy-task]', taskModal);
+  copy.hidden = !editing;
+  copy.dataset.copyTask = editing ? data.id : '';
   const history = $('.event-log', taskModal);
   history.open = false;
   history.hidden = !editing;
@@ -184,26 +236,50 @@ function openTaskModal(data = {}) {
   $('#f-sender').textContent = data.sender ?? '';
   fDepartment.value = '';
   renderAssignees();
-  if (data.assignee_id) fAssignee.value = data.assignee_id;
-  fAssignee.dataset.original = fAssignee.value;
+  if (data.assignee_id) {
+    if (![...fAssignee.options].some(option => Number(option.value) === data.assignee_id)) {
+      fAssignee.add(Object.assign(new Option(`#${data.assignee_id}`, data.assignee_id), {disabled: true}));
+    }
+    fAssignee.value = data.assignee_id;
+  }
   fColumn.value    = data.column_id || '';
   fPriority.value  = data.priority  || 'medium';
-  fDeadline.value  = data.deadline  ? data.deadline.replace(' ', 'T').slice(0, 16) : '';
+  fDeadline.value  = data.deadline ? (data.deadline.length === 10 ? `${data.deadline}T00:00` : data.deadline.replace(' ', 'T').slice(0, 16)) : '';
 
   // multi-tag: restore selected tags
   selectedTagIds = (data.tag_ids || []).map(Number).filter(Boolean);
   renderSelectedTags();
 
-  taskModal.showModal();
+  originalDraft = taskDraft();
+  watchForm(taskModal, () => JSON.stringify(taskDraft()));
+  if (!taskModal.open) taskModal.showModal();
   taskModal.scrollTop = 0;
   if (!editing) fTitle.focus();
 }
 
-function closeTaskModal() { if (!saveTaskBtn.disabled) taskModal.close(); }
+function closeTaskModal() { if (canDiscard(taskModal)) taskModal.close(); }
 
 $('#modal-close')?.addEventListener('click', closeTaskModal);
 $('#modal-cancel')?.addEventListener('click', closeTaskModal);
-taskModal?.addEventListener('cancel', e => { if (saveTaskBtn.disabled) e.preventDefault(); });
+taskModal?.addEventListener('cancel', e => { e.preventDefault(); closeTaskModal(); });
+
+$('#task-conflict-keep')?.addEventListener('click', () => {
+  taskModal.dataset.version = pendingConflict.version;
+  pendingConflict = null;
+  taskConflict.hidden = true;
+  saveTaskBtn.disabled = false;
+  taskError.textContent = LANG === 'ru' ? 'Черновик сохранён в форме. Нажмите «Сохранить», чтобы применить правки.' : 'Draft kept. Press Save to apply your changes.';
+});
+$('#task-conflict-load')?.addEventListener('click', () => {
+  if (!window.confirm(discardMessage)) return;
+  if (pendingConflict.archived_at || !pendingConflict.can_edit) {
+    location.assign(`/tasks/${pendingConflict.id}`);
+    formBaselines.delete(taskModal);
+    return;
+  }
+  const task = pendingConflict;
+  openTaskModal({...task, sender: task.self_assigned ? '' : task.sender_name, tag_ids: task.tags.map(tag => tag.id)});
+});
 
 $('#task-form')?.addEventListener('submit', async event => {
   event.preventDefault();
@@ -214,42 +290,70 @@ $('#task-form')?.addEventListener('submit', async event => {
   fTitle.classList.remove('input-error');
 
   const editing = Boolean(fId.value);
-  const body = {
-    title,
-    description: fDesc.value.trim(),
-    priority:    fPriority.value,
-    deadline:    fDeadline.value ? fDeadline.value.replace('T', ' ') : null,
-    tag_ids:     selectedTagIds,
-  };
+  const {department, ...draft} = taskDraft();
+  let body;
   if (editing) {
+    body = Object.fromEntries(Object.entries(draft).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(originalDraft[key])));
+    if (!Object.keys(body).length) { formBaselines.delete(taskModal); taskModal.close(); return; }
     body.version = Number(taskModal.dataset.version);
-    body.column_id = Number(fColumn.value);
-    if (fAssignee.value !== fAssignee.dataset.original) {
-      body.assignee_id = fAssignee.value ? Number(fAssignee.value) : null;
-    }
   } else {
-    body.board_id = ACTIVE_BOARD_ID;
-    if (fAssignee.value) body.assignee_id = Number(fAssignee.value);
-    if (fDepartment.value) {
-      const department = DEPARTMENTS[fDepartment.value];
-      if (department.department_id) body.target_department_id = department.department_id;
-      else body.department_id = Number(fDepartment.value);
+    body = {...draft, title, description: draft.description.trim(), board_id: ACTIVE_BOARD_ID};
+    delete body.column_id;
+    if (department) {
+      const route = DEPARTMENTS[department];
+      const confirm = LANG === 'ru' ? `Направить задачу в «${route.name}»? Карточка появится на рабочей доске отдела, а доступ к остальным задачам не изменится.` :
+        `Route the task to ${route.name}? It will appear on that department’s board; other tasks stay private.`;
+      if (!window.confirm(confirm)) return;
+      if (route.department_id) body.target_department_id = route.department_id;
+      else body.department_id = Number(department);
     }
   }
 
-  saveTaskBtn.disabled = true;
+  setFormBusy(taskModal, saveTaskBtn, true);
   try {
+    if (resumeSession && !await refreshFormSession()) { showReauth(taskError); return; }
+    resumeSession = false;
     const res = await apiFetch(editing ? `/api/tasks/${fId.value}` : '/api/tasks', {
       method: editing ? 'PATCH' : 'POST',
-      headers: {'Content-Type':'application/json'},
+      headers: {'Content-Type':'application/json', ...(!editing && {'Idempotency-Key': createKey})},
       body: JSON.stringify(body),
     });
     if (!res.ok || res.redirected) {
       const error = await res.json().catch(() => ({}));
-      taskError.textContent = error.error || T.taskSaveError;
+      if (res.status === 401 || error.error === 'Invalid CSRF token') {
+        resumeSession = true;
+        showReauth(taskError);
+      } else if (res.status === 409 && error.current) {
+        pendingConflict = error.current;
+        const values = $('#task-conflict-fields');
+        const labels = LANG === 'ru' ? {title: 'Название', description: 'Описание', priority: 'Приоритет', deadline: 'Срок',
+          tag_ids: 'Метки', assignee_id: 'Исполнитель', column_id: 'Статус'} : {title: 'Title', description: 'Description',
+          priority: 'Priority', deadline: 'Due date', tag_ids: 'Tags', assignee_id: 'Assignee', column_id: 'Status'};
+        const [currentLabel, draftLabel] = LANG === 'ru' ? ['Сейчас', 'Черновик'] : ['Current', 'Draft'];
+        const currentValue = key => key === 'tag_ids' ? error.current.tags.map(tag => tag.name).join(', ') :
+          key === 'assignee_id' ? ASSIGNEES[error.current.assignee_id] || error.current.assignee_id :
+          key === 'column_id' ? error.current.col_name : error.current[key];
+        const draftValue = key => key === 'tag_ids' ? TAGS.filter(tag => draft.tag_ids.includes(tag.id)).map(tag => tag.name).join(', ') :
+          key === 'assignee_id' ? ASSIGNEES[draft.assignee_id] || draft.assignee_id :
+          key === 'column_id' ? COLUMNS_DATA.find(col => col.id === draft.column_id)?.name : draft[key];
+        values.replaceChildren(...Object.keys(body).filter(key => key !== 'version').flatMap(key => {
+          const term = Object.assign(document.createElement('dt'), {textContent: labels[key]});
+          const value = Object.assign(document.createElement('dd'), {textContent: `${currentLabel}: ${currentValue(key) ?? '—'}\n${draftLabel}: ${draftValue(key) ?? '—'}`});
+          return [term, value];
+        }));
+        $('#task-conflict-keep').hidden = Boolean(error.current.archived_at) || !error.current.can_edit;
+        taskConflict.hidden = false;
+        taskConflict.scrollIntoView({block: 'nearest'});
+        taskError.textContent = LANG === 'ru' ? 'Конфликт версий. Ваши правки не потеряны.' : 'Version conflict. Your draft is still here.';
+      } else if (error.code === 'idempotency_conflict') {
+        taskError.textContent = LANG === 'ru' ? 'Предыдущая отправка уже создала задачу. Верните первоначальные значения для безопасного повтора или проверьте доску перед новым созданием.' :
+          'This request already created a task. Retry with the original values or check the board before creating another task.';
+      } else taskError.textContent = error.error || T.taskSaveError;
       return;
     }
     const task = await res.json();
+    formBaselines.delete(taskModal);
+    setFormBusy(taskModal, saveTaskBtn, false);
     if (!editing && task.board_id !== ACTIVE_BOARD_ID) {
       if (task.can_open_board) location.href = `/?board_id=${task.board_id}`;
       else {
@@ -262,13 +366,15 @@ $('#task-form')?.addEventListener('submit', async event => {
     if (editing) {
       replaceCard(task)?.querySelector('.card-title').focus({preventScroll: true});
     } else {
-      prependCard(task);
+      if (!$(`.card[data-id="${task.id}"]`)) prependCard(task);
       updateCounts();
     }
+    showToast(LANG === 'ru' ? 'Задача сохранена' : 'Task saved', 'success');
   } catch {
     taskError.textContent = T.taskSaveError;
   } finally {
-    saveTaskBtn.disabled = false;
+    setFormBusy(taskModal, saveTaskBtn, false);
+    saveTaskBtn.disabled = Boolean(pendingConflict);
   }
 });
 
@@ -279,22 +385,21 @@ document.addEventListener('click', async e => {
   if (!card) return;
 
   if (e.target.closest('.btn-delete')) {
-    showConfirm(LANG === 'ru' ? 'Перенести задачу в архив?' : 'Archive this task?', async () => {
-      const res = await apiFetch(`/api/tasks/${card.dataset.id}/archive`, {
+    const button = e.target.closest('.btn-delete');
+    if (card.getAttribute('aria-busy') === 'true' || button.disabled) return;
+    const label = LANG === 'ru' ? 'В архив' : 'Archive';
+    showConfirm(LANG === 'ru' ? 'Перенести задачу в архив? Она исчезнет с доски, но её можно восстановить.' :
+      'Archive this task? It will leave the board but can be restored.', () => {
+      boardMutation(card, button, `/api/tasks/${card.dataset.id}/archive`, {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({version: Number(card.dataset.version)}),
-      }).catch(() => null);
-      if (!res?.ok) { showToast(T.taskSaveError, 'error'); return; }
-      card.style.transition = 'opacity .15s, transform .15s';
-      card.style.opacity    = '0';
-      card.style.transform  = 'scale(.96)';
-      setTimeout(() => { card.remove(); updateCounts(); }, 150);
-    });
+      }, () => { card.remove(); updateCounts(); showToast(label, 'success'); });
+    }, label);
     return;
   }
 
-  if (card.dataset.loading) return;
-  card.dataset.loading = '1';
+  if (card.getAttribute('aria-busy') === 'true') return;
+  card.setAttribute('aria-busy', 'true');
   let task;
   try {
     const response = await apiFetch(`/api/tasks/${card.dataset.id}`);
@@ -304,14 +409,15 @@ document.addEventListener('click', async e => {
     showToast(T.taskSaveError, 'error');
     return;
   } finally {
-    delete card.dataset.loading;
+    card.setAttribute('aria-busy', 'false');
   }
   if (!card.isConnected || $('dialog[open]') || task.archived_at) return;
   $('.card-title', card).focus({preventScroll: true});
-  if (!READONLY) {
+  if (!READONLY && task.can_edit) {
     openTaskModal({...task, sender: task.self_assigned ? '' : task.sender_name, tag_ids: task.tags.map(tag => tag.id)});
     return;
   }
+  if (!taskDetails) { location.assign(`/tasks/${task.id}`); return; }
   $('#task-details-title').textContent = task.title;
   $('#task-details-description').textContent = task.description || T.noDescription;
   $('#task-details-status').textContent = task.col_name || '—';
@@ -324,9 +430,17 @@ document.addEventListener('click', async e => {
   history.open = false;
   history.hidden = false;
   history.dataset.events = `/api/tasks/${task.id}/events`;
+  $('[data-copy-task]', taskDetails).dataset.copyTask = task.id;
   taskDetails.showModal();
   taskDetails.scrollTop = 0;
 });
+
+const linkedTask = new URLSearchParams(location.search).get('task_id');
+if (linkedTask && /^[1-9]\d{0,18}$/.test(linkedTask)) {
+  const card = $(`.card[data-id="${linkedTask}"]`);
+  if (card) card.click();
+  else location.replace(`/tasks/${linkedTask}`);
+}
 
 /* ── Build card HTML ───────────────────────────────────────────────────────── */
 function buildCardHTML(task) {
@@ -625,39 +739,33 @@ const colNameInput = $('#col-name-input');
 function openColModal(id, name) {
   colModalId.value   = id;
   colNameInput.value = name;
+  watchForm(colModal);
   colModal.style.display = 'flex';
   colNameInput.focus();
 }
-function closeColModal() { colModal.style.display = 'none'; }
+function closeColModal() { if (colModal && canDiscard(colModal)) colModal.style.display = 'none'; }
 
 $('#col-modal-close')?.addEventListener('click', closeColModal);
 $('#col-modal-cancel')?.addEventListener('click', closeColModal);
 colModal?.addEventListener('click', e => { if (e.target === colModal) closeColModal(); });
 
-$('#col-modal-save')?.addEventListener('click', async () => {
+$('#col-modal-save')?.addEventListener('click', event => {
   const id   = colModalId.value;
   const name = colNameInput.value.trim();
   if (!name) return;
-  const res = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/columns/${id}`, {
+  boardMutation(colModal, event.currentTarget, `/api/boards/${ACTIVE_BOARD_ID}/columns/${id}`, {
     method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name }),
+  }, () => {
+    const col = $(`#column-${id}`);
+    if (col) {
+      $('.column-title', col).textContent = name;
+      $('.col-rename-btn', col).dataset.name = name;
+      fColumn.querySelector(`option[value="${id}"]`).textContent = name;
+      COLUMNS_DATA.find(c => c.id === Number(id)).name = name;
+    }
+    formBaselines.delete(colModal);
+    closeColModal();
   });
-  if (!res.ok) return;
-  // update DOM
-  const col = $(`#column-${id}`);
-  if (col) {
-    const titleEl = col.querySelector('.column-title');
-    if (titleEl) titleEl.textContent = name;
-    // update rename btn data-name
-    const renameBtn = col.querySelector('.col-rename-btn');
-    if (renameBtn) renameBtn.dataset.name = name;
-    // update modal select option
-    const opt = fColumn.querySelector(`option[value="${id}"]`);
-    if (opt) opt.textContent = name;
-    // update COLUMNS_DATA
-    const cd = COLUMNS_DATA.find(c => c.id === parseInt(id));
-    if (cd) cd.name = name;
-  }
-  closeColModal();
 });
 
 document.addEventListener('click', e => {
@@ -681,6 +789,8 @@ document.addEventListener('click', async e => {
       fColumn.querySelector(`option[value="${id}"]`)?.remove();
       const idx = COLUMNS_DATA.findIndex(c => c.id === parseInt(id));
       if (idx !== -1) COLUMNS_DATA.splice(idx, 1);
+    } catch {
+      showToast(T.taskSaveError, 'error');
     } finally {
       savingColumnOrder = false;
     }
@@ -693,41 +803,36 @@ const addColNameInput  = $('#add-col-name-input');
 
 function showAddColumnUI() {
   addColNameInput.value = '';
+  watchForm(addColModal);
   addColModal.style.display = 'flex';
   addColNameInput.focus();
 }
-function closeAddColModal() { addColModal.style.display = 'none'; }
+function closeAddColModal() {
+  if (!addColModal || !canDiscard(addColModal)) return false;
+  addColModal.style.display = 'none';
+  return true;
+}
 
 $('#add-col-modal-close')?.addEventListener('click', closeAddColModal);
 $('#add-col-modal-cancel')?.addEventListener('click', closeAddColModal);
 addColModal?.addEventListener('click', e => { if (e.target === addColModal) closeAddColModal(); });
 
-$('#add-col-modal-save')?.addEventListener('click', async () => {
+$('#add-col-modal-save')?.addEventListener('click', event => {
   const name = addColNameInput.value.trim();
   if (!name) { addColNameInput.classList.add('input-error'); addColNameInput.focus(); return; }
   addColNameInput.classList.remove('input-error');
-  closeAddColModal();
-  await createColumn(name);
-});
-
-async function createColumn(name) {
   if (savingColumnOrder || columnDrag) return;
-  savingColumnOrder = true;
-  try {
-    const res = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/columns`, {
-      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name }),
-    });
-    if (!res.ok) return;
-    const col = await res.json();
+  boardMutation(addColModal, event.currentTarget, `/api/boards/${ACTIVE_BOARD_ID}/columns`, {
+    method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name }),
+  }, col => {
     COLUMNS_DATA.push(col);
-
     addColumnPlaceholder.insertAdjacentHTML('beforebegin', buildColumnHTML(col));
     initCardDrop($(`#col-${col.id}`));
     fColumn.appendChild(new Option(col.name, col.id));
-  } finally {
-    savingColumnOrder = false;
-  }
-}
+    formBaselines.delete(addColModal);
+    closeAddColModal();
+  });
+});
 
 function buildColumnHTML(col) {
   const renLabel = LANG === 'ru' ? 'Переименовать' : 'Rename';
@@ -779,13 +884,15 @@ if (templateModal) {
   }
 
   $('#btn-column-templates').addEventListener('click', () => {
-    closeAddColModal();
+    if (!closeAddColModal()) return;
     renderTemplate();
+    watchForm(templateModal);
     templateModal.style.display = 'flex';
     select.focus();
   });
   select.addEventListener('change', renderTemplate);
   $('#column-template-close').addEventListener('click', () => {
+    if (!canDiscard(templateModal)) return;
     templateModal.style.display = 'none';
     $('#btn-add-column').focus();
   });
@@ -793,40 +900,32 @@ if (templateModal) {
     if (event.target === templateModal) $('#column-template-close').click();
   });
 
-  $('#column-template-form').addEventListener('submit', async event => {
+  $('#column-template-form').addEventListener('submit', event => {
     event.preventDefault();
     const custom = select.value === 'custom';
     if (submit.disabled || savingColumnOrder || columnDrag) return;
     const body = custom
       ? {name: name.value.trim(), columns: names.value.split('\n').map(col => col.trim()).filter(Boolean)}
       : {template_id: select.value};
-    submit.disabled = true;
-    select.disabled = true;
-    try {
-      const response = await apiFetch(custom ? '/api/column-templates' : `/api/boards/${ACTIVE_BOARD_ID}/column-template`, {
-        method: custom ? 'POST' : 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body),
-      });
-      if (response.redirected) throw new Error();
-      const data = await response.json();
-      if (!response.ok) {
-        showToast({invalid_template: T.templateInvalid, template_name_taken: T.templateNameTaken}[data.error] || T.templateError, 'error');
-      } else if (custom) {
+    if (!custom && !window.confirm(LANG === 'ru' ? 'Применить шаблон? Названия и порядок столбцов могут измениться. Задачи сохранятся.' :
+      'Apply the template? Column names and order may change. Tasks are preserved.')) return;
+    boardMutation(templateModal, submit, custom ? '/api/column-templates' : `/api/boards/${ACTIVE_BOARD_ID}/column-template`, {
+      method: custom ? 'POST' : 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body),
+    }, data => {
+      if (custom) {
         COLUMN_TEMPLATES[data.id] = data;
         select.add(new Option(data.name, data.id), select.options.length - 1);
         boardTemplate.add(new Option(data.name, data.id));
         select.value = data.id;
         name.value = '';
         renderTemplate();
+        watchForm(templateModal);
         showToast(T.templateSaved, 'success');
       } else {
+        formBaselines.delete(templateModal);
         location.href = `/?board_id=${ACTIVE_BOARD_ID}`;
       }
-    } catch {
-      showToast(T.templateError, 'error');
-    } finally {
-      submit.disabled = false;
-      select.disabled = false;
-    }
+    });
   });
 }
 
@@ -851,9 +950,10 @@ function openBoardModal(mode, data = {}) {
   // update swatches
   $$('.color-swatch').forEach(s => s.classList.toggle('selected', s.dataset.color === boardColorVal.value));
   boardModal.style.display = 'flex';
+  watchForm(boardModal);
   boardNameInput.focus();
 }
-function closeBoardModal() { boardModal.style.display = 'none'; }
+function closeBoardModal() { if (boardModal && canDiscard(boardModal)) boardModal.style.display = 'none'; }
 
 $('#board-modal-close')?.addEventListener('click', closeBoardModal);
 $('#board-modal-cancel')?.addEventListener('click', closeBoardModal);
@@ -861,6 +961,7 @@ boardModal?.addEventListener('click', e => { if (e.target === boardModal) closeB
 
 $$('.color-swatch').forEach(btn => {
   btn.addEventListener('click', () => {
+    if (boardModal.getAttribute('aria-busy') === 'true') return;
     boardColorVal.value = btn.dataset.color;
     $$('.color-swatch').forEach(s => s.classList.remove('selected'));
     btn.classList.add('selected');
@@ -881,67 +982,59 @@ document.addEventListener('click', e => {
   }
 });
 
-$('#board-modal-save')?.addEventListener('click', async () => {
+$('#board-modal-save')?.addEventListener('click', event => {
   const name  = boardNameInput.value.trim();
   const color = boardColorVal.value;
   if (!name) return;
   const id = boardModalId.value;
 
-  if (id) {
-    // update
-    await apiFetch(`/api/boards/${id}`, {
-      method: 'PATCH', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ name, color }),
-    });
-    // reload to reflect changes
-    location.href = `/?board_id=${id}`;
-  } else {
-    const res = await apiFetch('/api/boards', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ name, color, template_id: boardTemplate.value }),
-    });
-    if (!res.ok) { showToast(T.templateError, 'error'); return; }
-    const board = await res.json();
-    location.href = `/?board_id=${board.id}`;
-  }
+  boardMutation(boardModal, event.currentTarget, id ? `/api/boards/${id}` : '/api/boards', {
+    method: id ? 'PATCH' : 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(id ? {name, color} : {name, color, template_id: boardTemplate.value}),
+  }, board => {
+    formBaselines.delete(boardModal);
+    location.href = `/?board_id=${id || board.id}`;
+  });
 });
 
-$('#board-delete-btn')?.addEventListener('click', async () => {
-  showConfirm(T.confirmDelBoard, async () => {
+$('#board-delete-btn')?.addEventListener('click', event => {
+  const button = event.currentTarget;
+  if (boardModal.getAttribute('aria-busy') === 'true') return;
+  showConfirm(T.confirmDelBoard, () => {
     const id = boardModalId.value;
-    const res = await apiFetch(`/api/boards/${id}`, { method: 'DELETE' });
-    if (!res.ok) { showToast((await res.json()).error, 'error'); return; }
-    location.href = '/';
+    boardMutation(boardModal, button, `/api/boards/${id}`, {method: 'DELETE'}, () => {
+      formBaselines.delete(boardModal);
+      location.href = '/';
+    });
   });
 });
 
 /* ── Tags ──────────────────────────────────────────────────────────────────── */
-$('#tag-add-form')?.addEventListener('submit', async e => {
+$('#tag-add-form')?.addEventListener('submit', e => {
   e.preventDefault();
   const nameInput  = $('#tag-name-input');
   const colorInput = $('#tag-color-input');
   const name = nameInput.value.trim();
   if (!name) return;
-  const res = await apiFetch('/api/tags', {
+  const form = e.currentTarget;
+  boardMutation(form, $('button', form), '/api/tags', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ name, color: colorInput.value }),
+  }, tag => {
+    TAGS.push(tag);
+    $('#tags-empty')?.remove();
+    const row = document.createElement('div');
+    row.className = 'tag-pill';
+    row.style.setProperty('--tc', tag.color);
+    row.dataset.id = tag.id;
+    row.innerHTML = `<span class="tag-dot" style="background:${tag.color}"></span><span>${esc(tag.name)}</span><button class="tag-del-btn" data-id="${tag.id}">✕</button>`;
+    $('#sidebar-tags-list').appendChild(row);
+    const opt = new Option(tag.name, tag.id);
+    opt.dataset.color = tag.color;
+    fTagSelect?.appendChild(opt);
+    nameInput.value = '';
+    watchForm(form);
   });
-  if (!res.ok) return;
-  const tag = await res.json();
-  TAGS.push(tag);
-
-  $('#tags-empty')?.remove();
-  const row = document.createElement('div');
-  row.className = 'tag-pill';
-  row.style.setProperty('--tc', tag.color);
-  row.dataset.id = tag.id;
-  row.innerHTML = `<span class="tag-dot" style="background:${tag.color}"></span><span>${esc(tag.name)}</span><button class="tag-del-btn" data-id="${tag.id}">✕</button>`;
-  $('#sidebar-tags-list').appendChild(row);
-
-  const opt = document.createElement('option');
-  opt.value = tag.id; opt.textContent = tag.name; opt.dataset.color = tag.color;
-  fTagSelect.appendChild(opt);
-  nameInput.value = '';
 });
 
 $('#sidebar-tags-list')?.addEventListener('click', async e => {
@@ -950,16 +1043,17 @@ $('#sidebar-tags-list')?.addEventListener('click', async e => {
   if (btn) {
     e.stopPropagation();
     const id = parseInt(btn.dataset.id);
-    const res = await apiFetch(`/api/tags/${id}`, { method: 'DELETE' });
-    if (!res.ok) return;
-    btn.closest('.tag-pill').remove();
-    const idx = TAGS.findIndex(t => t.id === id);
-    if (idx !== -1) TAGS.splice(idx, 1);
-    fTagSelect.querySelector(`option[value="${id}"]`)?.remove();
-    selectedTagIds = selectedTagIds.filter(t => t !== id);
-    renderSelectedTags();
-    // clear filter if active tag was deleted
-    if (activeFilterTagId === id) { activeFilterTagId = null; applyTagFilter(); }
+    showConfirm(LANG === 'ru' ? 'Удалить метку? Она будет снята со всех связанных задач.' : 'Delete this tag? It will be removed from all linked tasks.', () => {
+      boardMutation(btn.closest('.tag-pill'), btn, `/api/tags/${id}`, {method: 'DELETE'}, () => {
+        btn.closest('.tag-pill').remove();
+        const idx = TAGS.findIndex(t => t.id === id);
+        if (idx !== -1) TAGS.splice(idx, 1);
+        fTagSelect?.querySelector(`option[value="${id}"]`)?.remove();
+        selectedTagIds = selectedTagIds.filter(t => t !== id);
+        if (tagPickerSel) renderSelectedTags();
+        if (activeFilterTagId === id) { activeFilterTagId = null; applyTagFilter(); }
+      });
+    });
     return;
   }
 
@@ -1038,9 +1132,17 @@ if (typeof IS_OWNER !== 'undefined' && IS_OWNER && !READONLY) {
   const membersList    = $('#members-list');
   const departmentLead = $('#department-lead');
   const departmentStaff = $('#department-staff');
+  const inviteInput = $('#invite-username');
+  const departmentForm = $('#department-form');
 
-  function openShareModal()  { shareModal.style.display = 'flex'; }
-  function closeShareModal() { shareModal.style.display = 'none'; }
+  function openShareModal() {
+    inviteInput.value = '';
+    departmentForm.reset();
+    watchForm(shareModal, () => JSON.stringify([inviteInput.value, departmentLead.value,
+      ...$$('input:checked', departmentStaff).map(field => field.value)]));
+    shareModal.style.display = 'flex';
+  }
+  function closeShareModal() { if (canDiscard(shareModal)) shareModal.style.display = 'none'; }
 
   $('#btn-share')?.addEventListener('click', openShareModal);
   $('#share-modal-close')?.addEventListener('click', closeShareModal);
@@ -1048,62 +1150,60 @@ if (typeof IS_OWNER !== 'undefined' && IS_OWNER && !READONLY) {
   shareModal?.addEventListener('click', e => { if (e.target === shareModal) closeShareModal(); });
 
   // invite member
-  $('#invite-btn')?.addEventListener('click', async () => {
-    const input = $('#invite-username');
-    const username = input.value.trim();
-    if (!username) return;
+  $('#invite-btn')?.addEventListener('click', event => {
+    const username = inviteInput.value.trim();
+    if (!username || shareModal.getAttribute('aria-busy') === 'true') return;
+    if (!window.confirm(LANG === 'ru' ? 'Предоставить сотруднику доступ на редактирование доски и её задач?' :
+      'Give this employee edit access to the board and its tasks?')) return;
     const employee = /^#([1-9][0-9]*)$/.exec(username);
-    const res = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/members`, {
+    boardMutation(shareModal, event.currentTarget, `/api/boards/${ACTIVE_BOARD_ID}/members`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify(employee ? {user_id: Number(employee[1])} : {username}),
+    }, member => {
+      $('#members-empty')?.remove();
+      const row = document.createElement('div');
+      row.className = 'member-row';
+      row.dataset.userId = member.user_id;
+      const label = member.username ? `@${member.username}` : `#${member.user_id}`;
+      row.innerHTML = `<span class="member-name">${esc(label)}</span><button class="btn-ghost btn-sm member-remove-btn" data-user-id="${member.user_id}">${LANG === 'ru' ? 'Удалить' : 'Remove'}</button>`;
+      membersList.appendChild(row);
+      ASSIGNEES[member.user_id] = label;
+      departmentLead.add(new Option(label, member.user_id));
+      departmentStaff.insertAdjacentHTML('beforeend', `<label class="department-staff-item"><input type="checkbox" name="staff_ids" value="${member.user_id}"/><span>${esc(label)}</span></label>`);
+      inviteInput.value = '';
+      showToast(LANG === 'ru' ? 'Участник добавлен' : 'Member added', 'success');
     });
-    if (!res.ok) {
-      const err = await res.json();
-      showToast(err.error || 'Error', 'error');
-      return;
-    }
-    const member = await res.json();
-    $('#members-empty')?.remove();
-    const row = document.createElement('div');
-    row.className = 'member-row';
-    row.dataset.userId = member.user_id;
-    const label = member.username ? `@${member.username}` : `#${member.user_id}`;
-    row.innerHTML = `<span class="member-name">${esc(label)}</span><button class="btn-ghost btn-sm member-remove-btn" data-user-id="${member.user_id}">${LANG === 'ru' ? 'Удалить' : 'Remove'}</button>`;
-    membersList.appendChild(row);
-    ASSIGNEES[member.user_id] = label;
-    departmentLead.add(new Option(label, member.user_id));
-    departmentStaff.insertAdjacentHTML('beforeend', `<label class="department-staff-item"><input type="checkbox" name="staff_ids" value="${member.user_id}"/><span>${esc(label)}</span></label>`);
-    input.value = '';
-    showToast(LANG === 'ru' ? 'Участник добавлен' : 'Member added', 'success');
   });
 
   // remove member
-  membersList?.addEventListener('click', async e => {
+  membersList?.addEventListener('click', e => {
     const btn = e.target.closest('.member-remove-btn');
-    if (!btn) return;
+    if (!btn || shareModal.getAttribute('aria-busy') === 'true') return;
     const userId = btn.dataset.userId;
-    const res = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/members/${userId}`, { method: 'DELETE' });
-    if (!res.ok) return;
-    location.reload();
+    const consequence = LANG === 'ru' ? 'Отозвать доступ к доске? Назначенные задачи останутся доступны сотруднику.' :
+      'Revoke board access? Tasks assigned to this employee will remain accessible.';
+    showConfirm(consequence + (isDirty(shareModal) ? ` ${discardMessage}` : ''), () => {
+      boardMutation(shareModal, btn, `/api/boards/${ACTIVE_BOARD_ID}/members/${userId}`, {method: 'DELETE'}, () => {
+        formBaselines.delete(shareModal);
+        location.reload();
+      });
+    });
   });
 
-  $('#department-form').addEventListener('submit', async event => {
+  departmentForm.addEventListener('submit', event => {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    const button = event.submitter;
-    button.disabled = true;
-    try {
-      const response = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/department`, {
-        method: 'PUT', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({lead_id: departmentLead.value ? Number(departmentLead.value) : null, staff_ids: form.getAll('staff_ids').map(Number)}),
-      });
-      if (!response.ok || response.redirected) throw new Error();
+    if (shareModal.getAttribute('aria-busy') === 'true') return;
+    const consequence = LANG === 'ru' ? 'Изменить маршрут? Это повлияет на получателей новых поручений отдела.' :
+      'Change the route? This changes who can receive new department tasks.';
+    if (!window.confirm(consequence + (inviteInput.value ? ` ${discardMessage}` : ''))) return;
+    const form = new FormData(departmentForm);
+    boardMutation(shareModal, event.submitter || $('button[type="submit"]', departmentForm), `/api/boards/${ACTIVE_BOARD_ID}/department`, {
+      method: 'PUT', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({lead_id: departmentLead.value ? Number(departmentLead.value) : null, staff_ids: form.getAll('staff_ids').map(Number)}),
+    }, () => {
+      formBaselines.delete(shareModal);
       location.reload();
-    } catch {
-      showToast(T.departmentError, 'error');
-    } finally {
-      button.disabled = false;
-    }
+    });
   });
 
   // ESC for share modal

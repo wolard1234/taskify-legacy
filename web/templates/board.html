@@ -4,6 +4,7 @@
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content"/>
   <meta name="csrf-token" content="{{ session.csrf }}"/>
+  <meta name="actor-id" content="{{ user.id }}"/>
   <title>ЦККО — {{ active_board.name }}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}"/>
 </head>
@@ -89,6 +90,7 @@
     <button type="submit" class="btn-icon-accent">
       <svg width="14" height="14" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2.5" stroke-linecap="round" d="M12 5v14M5 12h14"/></svg>
     </button>
+    <p data-form-status role="status" class="form-status"></p>
   </form>
 
   <div class="sidebar-footer">
@@ -288,6 +290,7 @@
   </div>
   {% include 'events.html' %}
   <form method="dialog" class="modal-ft" id="task-details-close">
+    <button type="button" class="btn-ghost" data-copy-task="">{{ 'Копировать ссылку' if lang == 'ru' else 'Copy link' }}</button>
     <button class="btn-ghost">{{ 'Закрыть' if lang == 'ru' else 'Close' }}</button>
   </form>
 </dialog>
@@ -295,7 +298,7 @@
 {% else %}
 <!-- ── Task Modal ─────────────────────────────────────────────────────────────── -->
 <dialog class="modal task-dialog" id="task-modal" aria-labelledby="modal-title-text">
-  <form method="dialog" id="task-form">
+  <form method="dialog" id="task-form" data-mutation>
     <div class="modal-hd">
       <h2 id="modal-title-text">{{ 'Новая задача' if lang == 'ru' else 'New task' }}</h2>
       <button type="button" class="modal-close-btn" id="modal-close" autofocus aria-label="{{ 'Закрыть' if lang == 'ru' else 'Close' }}">
@@ -373,9 +376,17 @@
         <p id="f-sender"></p>
       </div>
       <p id="task-error" role="alert"></p>
+      <section id="task-conflict" hidden>
+        <h3>{{ 'Задача изменилась' if lang == 'ru' else 'Task changed' }}</h3>
+        <p>{{ 'Сравните вашу правку с текущей версией. Повтор изменит только поля черновика.' if lang == 'ru' else 'Compare your draft with the current version. Only draft fields will be changed on retry.' }}</p>
+        <dl id="task-conflict-fields"></dl>
+        <button type="button" class="btn-ghost" id="task-conflict-keep">{{ 'Оставить черновик и принять новую версию' if lang == 'ru' else 'Keep draft and accept new version' }}</button>
+        <button type="button" class="btn-ghost" id="task-conflict-load">{{ 'Открыть актуальную версию' if lang == 'ru' else 'Load current version' }}</button>
+      </section>
     </div>
     {% include 'events.html' %}
     <div class="modal-ft">
+      <button type="button" class="btn-ghost" data-copy-task="" hidden>{{ 'Копировать ссылку' if lang == 'ru' else 'Copy link' }}</button>
       <button type="button" class="btn-ghost" id="modal-cancel">{{ 'Отмена' if lang == 'ru' else 'Cancel' }}</button>
       <button type="submit" class="btn-primary" id="modal-save">{{ 'Сохранить' if lang == 'ru' else 'Save' }}</button>
     </div>
@@ -422,6 +433,7 @@
       <div id="board-delete-row" style="display:none">
         <button class="btn-danger btn-sm" id="board-delete-btn">{{ 'Удалить доску' if lang == 'ru' else 'Delete board' }}</button>
       </div>
+      <p data-form-status role="status"></p>
     </div>
     <div class="modal-ft">
       <button class="btn-ghost" id="board-modal-cancel">{{ 'Отмена' if lang == 'ru' else 'Cancel' }}</button>
@@ -445,6 +457,7 @@
         <label class="form-label">{{ 'Название' if lang == 'ru' else 'Name' }}</label>
         <input type="text" id="col-name-input" class="form-input" maxlength="60"/>
       </div>
+      <p data-form-status role="status"></p>
     </div>
     <div class="modal-ft">
       <button class="btn-ghost" id="col-modal-cancel">{{ 'Отмена' if lang == 'ru' else 'Cancel' }}</button>
@@ -473,6 +486,7 @@
         {{ 'Шаблоны столбцов…' if lang == 'ru' else 'Column templates…' }}
       </button>
       {% endif %}
+      <p data-form-status role="status"></p>
     </div>
     <div class="modal-ft">
       <button class="btn-ghost" id="add-col-modal-cancel">{{ 'Отмена' if lang == 'ru' else 'Cancel' }}</button>
@@ -514,6 +528,7 @@
       <p class="share-section-desc" id="column-template-custom-note" hidden>
         {{ 'Добавьте «Готово», чтобы на новых досках Telegram отмечал выполненные задачи в этом столбце.' if lang == 'ru' else 'Include “Done” so Telegram can mark completed tasks in that column on new boards.' }}
       </p>
+      <p data-form-status role="status"></p>
     </div>
     <div class="modal-ft">
       <button type="submit" class="btn-primary" id="column-template-submit">{{ 'Применить к доске' if lang == 'ru' else 'Apply to board' }}</button>
@@ -590,6 +605,7 @@
         </div>
         <button type="submit" class="btn-primary">{{ 'Сохранить настройки отдела' if lang == 'ru' else 'Save department settings' }}</button>
       </form>
+      <p data-form-status role="status"></p>
     </div>
     <div class="modal-ft">
       <button class="btn-ghost" id="share-modal-done">{{ 'Готово' if lang == 'ru' else 'Done' }}</button>
@@ -625,8 +641,8 @@
       templateNameTaken: 'Шаблон с таким названием уже есть.',
       templateError: 'Не удалось выполнить действие с шаблоном.',
       templateSaved: 'Шаблон сохранён. Теперь его можно применить.',
-      confirmDelete: 'Удалить задачу?', confirmDelCol: 'Удалить столбец вместе со всеми задачами?',
-      confirmDelBoard: 'Удалить эту доску и все её задачи?',
+      confirmDelCol: 'Удалить пустой столбец? Столбец с задачами удалить нельзя.',
+      confirmDelBoard: 'Удалить доску? Доска с задачами или маршрутом не будет удалена.',
       cancel: 'Отмена', delete: 'Удалить', create: 'Создать',
       prio: { low: 'Низкий', medium: 'Средний', high: 'Высокий' },
     },
@@ -643,13 +659,14 @@
       templateNameTaken: 'A template with this name already exists.',
       templateError: 'Could not complete the template action.',
       templateSaved: 'Template saved. You can now apply it.',
-      confirmDelete: 'Delete this task?', confirmDelCol: 'Delete column and all its tasks?',
-      confirmDelBoard: 'Delete this board and all its tasks?',
+      confirmDelCol: 'Delete this empty column? Columns with tasks cannot be deleted.',
+      confirmDelBoard: 'Delete this board? Boards with tasks or routing are protected.',
       cancel: 'Cancel', delete: 'Delete', create: 'Create',
       prio: { low: 'Low', medium: 'Medium', high: 'High' },
     },
   }[LANG] || {};
 </script>
+<script src="{{ url_for('static', filename='js/forms.js') }}"></script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 <script src="{{ url_for('static', filename='js/events.js') }}"></script>
 </body>

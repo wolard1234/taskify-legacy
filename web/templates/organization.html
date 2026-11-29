@@ -14,8 +14,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ session.csrf }}">
+  <meta name="actor-id" content="{{ g.user.id }}">
   <title>Сотрудники и доступ — ЦККО</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/organization.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/events.js') }}"></script>
 </head>
@@ -37,7 +39,7 @@
         <p>Запрошен отдел: {{ department.name }}. Сверьте перед допуском.</p>
         {% endfor %}
         {% if employee.legacy_department_id %}<p>Прежняя привязка к доске #{{ employee.legacy_department_id }} не переносится автоматически.</p>{% endif %}
-        <form data-path="/api/admin/users/{{ employee.id }}/status" data-method="PATCH">
+        <form data-path="/api/admin/users/{{ employee.id }}/status" data-method="PATCH" data-mutation data-confirm="Применить изменение доступа? При смене прав действующие сессии сотрудника будут отозваны.">
           <label>Статус<select name="status">{% for key, label in statuses.items() %}<option value="{{ key }}" {% if key == employee.admission_status %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
           <label>Роль<select name="role">{% for key, label in roles.items() %}<option value="{{ key }}" {% if key == employee.role %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
           <label>Основной отдел<select name="primary_department_id">{{ options(directory.departments, employee.primary_department_id) }}</select></label>
@@ -55,7 +57,7 @@
       {% for department in directory.departments + [none] %}
       <details {% if department is none %}open{% endif %}>
         <summary>{{ department.name if department else 'Новый отдел' }}</summary>
-        <form data-path="/api/departments{% if department %}/{{ department.id }}{% endif %}" data-method="{{ 'PATCH' if department else 'POST' }}">
+        <form data-path="/api/departments{% if department %}/{{ department.id }}{% endif %}" data-method="{{ 'PATCH' if department else 'POST' }}"{% if department %} data-confirm="Сохранить отдел? Изменение лида или маршрутной доски повлияет на новые поручения."{% endif %}>
           <label>Название<input name="name" value="{{ department.name if department else '' }}" maxlength="100" required></label>
           <label>Лид<select name="lead_id">{{ people(department.lead_id) }}</select></label>
           <label>Маршрутная доска<select name="routing_board_id">{{ options(directory.routing_boards|selectattr('visibility', 'equalto', 'private'), department.routing_board_id) }}</select></label>
@@ -78,7 +80,7 @@
           <ul>{% for member in directory.project_members if member.project_id == project.id %}
             {% for person in directory.employees if person.id == member.user_id %}<li>{{ person.full_name or person.username or 'Сотрудник' }} · #{{ member.user_id }} · {{ 'Редактор' if member.role == 'editor' else 'Читатель' }}</li>{% endfor %}
           {% endfor %}</ul>
-          <form data-path="/api/projects/{{ project.id }}/members" data-method="PUT">
+          <form data-path="/api/projects/{{ project.id }}/members" data-method="PUT" data-mutation data-confirm="Применить роль? Это изменит доступ к доскам проекта, где включена видимость для участников.">
             <label>Участник<select name="user_id" required>{{ people(none) }}</select></label>
             <label>Роль<select name="role"><option value="viewer">Читатель</option><option value="editor">Редактор</option><option value="">Убрать из проекта</option></select></label>
             <button class="btn-primary">Сохранить участие</button><p class="form-status" role="status"></p>
@@ -92,7 +94,7 @@
       {% for board in directory.routing_boards %}
       <details>
         <summary>{{ board.name }}</summary>
-        <form data-path="/api/boards/{{ board.id }}/scope" data-method="PUT">
+        <form data-path="/api/boards/{{ board.id }}/scope" data-method="PUT" data-mutation data-confirm="Изменить область доски? Это может открыть или закрыть задачи доски для участников проекта.">
           <label>Проект<select name="project_id">{{ options(directory.projects, board.project_id) }}</select></label>
           <label>Отдел<select name="department_id">{{ options(directory.departments, board.department_id) }}</select></label>
           <label>Доступ<select name="visibility"><option value="private">Только владелец и участники доски</option><option value="project" {% if board.visibility == 'project' %}selected{% endif %}>Также участники проекта</option></select></label>

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Архив задач</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>
 </head>
 <body class="organization-page">
   <main>
@@ -15,8 +16,9 @@
     <details>
       <summary>{{ task.title }} · #{{ task.id }}</summary>
       <p>{{ task.description }}</p>
+      <a class="btn-ghost" href="{{ url_for('task_page', task_id=task.id) }}">Открыть задачу</a>
       {% if task.can_archive %}
-      <form action="{{ url_for('restore_archived_task', task_id=task.id) }}" method="post">
+      <form action="{{ url_for('restore_archived_task', task_id=task.id) }}" method="post" data-native-save>
         <input type="hidden" name="csrf" value="{{ session.csrf }}">
         <input type="hidden" name="version" value="{{ task.version }}">
         <button class="btn-primary" type="submit">Восстановить</button>

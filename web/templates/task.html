@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ task.title }} — ЦККО</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <script defer src="{{ url_for('static', filename='js/events.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>
+</head>
+<body class="organization-page">
+  <main>
+    <a class="btn-ghost" href="{{ url_for('board') }}">← К доскам</a>
+    <section class="task-page">
+      <p>Задача #{{ task.id }}{% if task.archived_at %} · В архиве{% endif %}</p>
+      <h1>{{ task.title }}</h1>
+      <p class="task-page-description">{{ task.description or 'Нет описания' }}</p>
+      <p>Статус: {{ task.col_name or '—' }}{% if task.deadline %} · Срок: {{ task.deadline|fmt_deadline }}{% endif %}</p>
+      {% if task.assignee_id %}<p>Исполнитель: {{ 'вы' if task.assignee_id == g.user.id else '#' ~ task.assignee_id }}</p>{% endif %}
+      {% if task.tags %}<p>Метки: {{ task.tags|map(attribute='name')|join(', ') }}</p>{% endif %}
+      {% if task.can_open_board and not task.archived_at %}<a class="btn-ghost" href="{{ url_for('board', board_id=task.board_id, task_id=task.id) }}">Открыть на доске</a>{% endif %}
+      {% if task.archived_at %}<a class="btn-ghost" href="{{ url_for('archive_page') }}">Открыть архив</a>{% endif %}
+      <button type="button" class="btn-ghost" data-copy-task="{{ task.id }}">Копировать ссылку</button>
+      {% with events_path=url_for('api_task_events', task_id=task.id) %}{% include 'events.html' %}{% endwith %}
+    </section>
+  </main>
+</body>
+</html>

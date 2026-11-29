@@ -11,7 +11,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from bot.login import send_login
 from bot.navigation import back_to_menu_kb, respond
 from database.db import (
-    get_board, get_or_create_user, get_registration_departments,
+    get_board, get_task, get_or_create_user, get_registration_departments,
     record_telegram_message, register_user,
 )
 from services.organization import department_reports, employee_scope
@@ -139,6 +139,19 @@ def registration_callback(entry):
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext, user: dict, command: CommandObject):
     await state.clear()
+    if target := re.fullmatch(r"(web_)?task_([1-9][0-9]{0,18})", command.args or ""):
+        task_id = int(target[2])
+        task = get_task(task_id, user["id"]) if task_id < 2**63 else None
+        if task is None:
+            await message.answer("Задача недоступна.", reply_markup=back_to_menu_kb())
+        elif target[1]:
+            await send_login(message, user["id"], f"/tasks/{task_id}")
+        else:
+            await message.answer(f"Задача #{task_id}", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Открыть задачу", callback_data=f"task:view:{task_id}")],
+                *back_to_menu_kb().inline_keyboard,
+            ]))
+        return
     if target := re.fullmatch(r"web_board_([1-9][0-9]{0,17})", command.args or ""):
         board_id = int(target[1])
         if get_board(board_id, user["id"]):

@@ -1,6 +1,7 @@
 import sys, os
 from html import escape
 from itertools import groupby
+from uuid import uuid4
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 
 from aiogram import Router, F
@@ -13,6 +14,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from bot.login import send_login
 from bot.navigation import back_to_menu_kb, respond
+from settings import web_origin
 from database.db import (
     get_or_create_user, get_or_create_default_board,
     get_all_tasks_for_user,
@@ -109,6 +111,9 @@ def task_actions_kb(task: dict, next_column: dict | None, source: str) -> Inline
     if task["can_archive"]:
         action, label = ("r", "Восстановить") if task["archived_at"] else ("a", "В архив")
         footer.append(InlineKeyboardButton(text=label, callback_data=f"task:{action}:{task['id']:x}:{task['version']:x}"))
+    origin = web_origin()
+    if origin.startswith("https://"):
+        kb.append([InlineKeyboardButton(text="Открыть в вебе", url=f"{origin}/tasks/{task['id']}")])
     footer.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"menu:{source or 'list'}"))
     kb.append(footer)
     kb.extend(back_to_menu_kb().inline_keyboard)
@@ -165,18 +170,24 @@ async def cmd_add(message: Message, state: FSMContext):
         if not col:
             await message.answer("Нет столбцов в доске. Создайте их в веб-панели.")
             return
-        task = add_task(user["id"], board["id"], col["id"], title, priority=priority, deadline=deadline, source_kind="telegram")
+        try:
+            task = add_task(user["id"], board["id"], col["id"], title, priority=priority, deadline=deadline,
+                            source_kind="telegram", request_key=f"telegram_message_{message.message_id}")
+        except (ValueError, PermissionError):
+            await message.answer("Не удалось добавить задачу. Проверьте длину названия, срок и доступ к доске.")
+            return
         dl_text = f"\n📅 {_fmt_dl_display(deadline)}" if deadline else ""
         await message.answer(
             f"✅ Задача добавлена! <code>#{task['id']}</code>\n"
-            f"<b>{title}</b>\n"
+            f"<b>{escape(title)}</b>\n"
             f"Приоритет: {PRIO_LABELS.get(priority, '')}{dl_text}\n"
-            f"📋 Доска: <b>{board['name']}</b>",
+            f"📋 Доска: <b>{escape(board['name'])}</b>",
             parse_mode="HTML",
             reply_markup=back_to_menu_kb(),
         )
     else:
         # start FSM flow — show board selection first
+        await state.set_data({"request_key": "telegram_wizard_" + uuid4().hex})
         user   = get_or_create_user(message.from_user.id, message.from_user.username or "")
         boards = get_boards(user["id"])
         if not boards:
@@ -209,6 +220,7 @@ async def cmd_add(message: Message, state: FSMContext):
 # ── Menu callbacks ─────────────────────────────────────────────────────────────
 @router.callback_query(F.data == "menu:add")
 async def cb_menu_add(call: CallbackQuery, state: FSMContext):
+    await state.set_data({"request_key": "telegram_wizard_" + uuid4().hex})
     user   = get_or_create_user(call.from_user.id, call.from_user.username or "")
     boards = get_boards(user["id"])
     if not boards:
@@ -357,15 +369,27 @@ async def cb_task_view(call: CallbackQuery, user: dict):
     await call.answer(feedback)
 
 
-@router.callback_query(F.data.regexp(r"^task:[ar]:[0-9a-f]{1,16}:[0-9a-f]{1,16}$"))
+@router.callback_query(F.data.regexp(r"^task:[arx]:[0-9a-f]{1,16}:[0-9a-f]{1,16}$"))
 async def cb_task_archive(call: CallbackQuery, user: dict):
     _, action, task_id, version = call.data.split(":")
     task_id, version = int(task_id, 16), int(version, 16)
     if not (0 < task_id < 2**63 and 0 < version < 2**63):
         await call.answer("Задача недоступна.", show_alert=True)
         return
+    if action == "a":
+        task = get_task(task_id, user["id"])
+        if not task or not task["can_archive"] or task["archived_at"] or task["version"] != version:
+            await call.answer("Задача недоступна или изменилась. Откройте её заново.", show_alert=True)
+            return
+        await respond(call, "Перенести задачу в архив? Она исчезнет с доски, но останется в истории и может быть восстановлена.",
+                      reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                          [InlineKeyboardButton(text="Да, в архив", callback_data=f"task:x:{task_id:x}:{version:x}")],
+                          [InlineKeyboardButton(text="Отмена", callback_data=f"task:view:{task_id}")],
+                      ]))
+        await call.answer()
+        return
     try:
-        task, _ = update_task(task_id, user["id"], {}, version=version, action="archive" if action == "a" else "restore", source_kind="telegram")
+        task, _ = update_task(task_id, user["id"], {}, version=version, action="archive" if action == "x" else "restore", source_kind="telegram")
     except TaskConflict:
         await call.answer("Задача изменилась. Откройте её заново.", show_alert=True)
         return
@@ -373,7 +397,7 @@ async def cb_task_archive(call: CallbackQuery, user: dict):
         await call.answer("Задача не найдена.", show_alert=True)
         return
     await respond(call, _fmt_full(task), parse_mode="HTML", reply_markup=task_actions_kb(task, None, ""))
-    await call.answer("Задача в архиве." if action == "a" else "Задача восстановлена.")
+    await call.answer("Задача в архиве." if action == "x" else "Задача восстановлена.")
 
 
 # ── FSM: add task flow ─────────────────────────────────────────────────────────
@@ -535,8 +559,6 @@ async def _finish_add(target: Message | CallbackQuery, state: FSMContext, deadli
     priority = data.get("priority", "medium")
     board_id = data.get("board_id")
     board_name = data.get("board_name", "")
-    await state.clear()
-
     user = get_or_create_user(state.key.chat_id, target.from_user.username or "")
 
     # use selected board or fallback to default
@@ -552,17 +574,23 @@ async def _finish_add(target: Message | CallbackQuery, state: FSMContext, deadli
         await respond(target, text, reply_markup=back_to_menu_kb())
         return
 
-    task = add_task(user["id"], board_id, col["id"], title, priority=priority, deadline=deadline, tag_ids=tag_ids, source_kind="telegram")
+    try:
+        task = add_task(user["id"], board_id, col["id"], title, priority=priority, deadline=deadline, tag_ids=tag_ids,
+                        source_kind="telegram", request_key=data["request_key"])
+    except (ValueError, PermissionError):
+        await respond(target, "Не удалось сохранить задачу. Проверьте доступ к доске или начните заново.", reply_markup=back_to_menu_kb())
+        return
+    await state.clear()
 
     dl_txt = f"\n📅 {_fmt_dl_display(deadline)}" if deadline else ""
     tags_txt = ""
     if task.get("tags"):
-        tags_txt = "\n🏷 " + ", ".join(tg["name"] for tg in task["tags"])
+        tags_txt = "\n🏷 " + ", ".join(escape(tg["name"]) for tg in task["tags"])
     text   = (
         f"✅ Задача добавлена! <code>#{task['id']}</code>\n"
-        f"<b>{title}</b>\n"
+        f"<b>{escape(title)}</b>\n"
         f"Приоритет: {PRIO_LABELS.get(priority, '')}{dl_txt}{tags_txt}\n"
-        f"📋 Доска: <b>{board_name}</b>"
+        f"📋 Доска: <b>{escape(board_name)}</b>"
     )
     await respond(target, text, parse_mode="HTML", reply_markup=back_to_menu_kb())
 

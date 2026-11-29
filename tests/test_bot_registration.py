@@ -1,9 +1,10 @@
 import json
+import os
+import re
 from contextlib import closing
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
-import re
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase, main
 from unittest.mock import AsyncMock, patch
@@ -104,11 +105,16 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         board = db.add_board(owner, "Private fixture")["id"]
         set_admission(501, "active")
         set_admission(502, "active")
+        task = db.add_task(owner, board, None, "Synthetic private task")
+        task_id = task["id"]
         self.assertEqual(await self.feed(501, text="/web", chat_type="group"), [])
         self.assertTrue((await self.feed(501, callback="menu:web", chat_type="group"))[0].show_alert)
         self.assertIn("Доска недоступна", (await self.feed(502, text=f"/start web_board_{board}"))[0].text)
+        self.assertIn("Задача недоступна", (await self.feed(502, text=f"/start web_task_{task_id}"))[0].text)
+        self.assertEqual(await self.feed(501, text=f"/start web_task_{task_id}", chat_type="group"), [])
         for update, next_path in (({"text": "/web"}, "/"), ({"callback": "menu:web"}, "/"),
-                                  ({"text": f"/start web_board_{board}"}, f"/?board_id={board}")):
+                                  ({"text": f"/start web_board_{board}"}, f"/?board_id={board}"),
+                                  ({"text": f"/start web_task_{task_id}"}, f"/tasks/{task_id}")):
             response = (await self.feed(501, **update))[0]
             challenge = re.search(r'/login#challenge=([\w-]{43})"', response.text)[1]
             self.assertTrue(response.disable_web_page_preview)
@@ -117,6 +123,24 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         self.assertIn("Доступ отключён", (await self.feed(501, text="/web"))[0].text)
         self.assertTrue((await self.feed(501, callback="menu:list"))[0].show_alert)
         self.assertEqual(db.get_user_by_id(outsider)["admission_status"], "active")
+
+    async def test_archive_confirmation_and_replayed_add_message(self):
+        user = db.get_or_create_user(504, "tester504")["id"]
+        set_admission(504, "active")
+        board = db.get_or_create_default_board(user)["id"]
+        await self.feed(504, text="/add Проверка", message_id=101)
+        await self.feed(504, text="/add Проверка", message_id=101)
+        tasks = db.get_tasks_by_column(board, db.get_columns(board)[0]["id"], user)
+        self.assertEqual(len(tasks), 1)
+        task = tasks[0]
+        with patch.dict(os.environ, WEB_URL="https://stage.example"):
+            card, _ = await self.feed(504, callback=f"task:view:{task['id']}")
+        self.assertIn(f"https://stage.example/tasks/{task['id']}", [button.url for row in card.reply_markup.inline_keyboard for button in row])
+        prompt, _ = await self.feed(504, callback=f"task:a:{task['id']:x}:1")
+        self.assertIn("может быть восстановлена", prompt.text)
+        self.assertIsNone(db.get_task(task["id"], user)["archived_at"])
+        await self.feed(504, callback=prompt.reply_markup.inline_keyboard[0][0].callback_data)
+        self.assertIsNotNone(db.get_task(task["id"], user)["archived_at"])
 
     async def test_registration_gates_commands_callbacks_and_role_scopes(self):
         owner = db.get_or_create_user(100, "owner")["id"]

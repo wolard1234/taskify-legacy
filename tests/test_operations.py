@@ -54,9 +54,35 @@ class OperationsTests(TestCase):
                     self.assertEqual(conn.execute("SELECT department_staff FROM board_members").fetchone()[0], 1)
                     self.assertEqual(conn.execute("SELECT id FROM column_templates").fetchone()[0], 61)
                     self.assertIsNone(conn.execute("SELECT share_token FROM boards").fetchone()[0])
+                    self.assertEqual(tuple(conn.execute("SELECT task_id, actor_id, source, event_type, payload_json, task_version FROM task_events").fetchone()),
+                                     (71, None, "system", "task.imported", '{"changes":{}}', 1))
+                    self.assertEqual(tuple(conn.execute("SELECT updated_at, completed_at FROM tasks").fetchone()), (None, None))
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox_events").fetchone()[0], 0)
                 migrate()
                 with closing(db.get_connection()) as conn:
                     self.assertEqual(list(conn.iterdump()), dump)
+
+    def test_stage_zero_upgrade_preserves_completed_task_without_inventing_dates(self):
+        with closing(db.get_connection(mode="rwc")) as conn:
+            for version in ("001", "002"):
+                conn.executescript(Path(migrations.__file__).with_name(version + ".sql").read_text())
+            conn.executescript("""
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')));
+                INSERT INTO schema_migrations (version) VALUES (1), (2);
+                PRAGMA user_version = 2;
+                INSERT INTO users (id, telegram_id, admission_status) VALUES (1, 301, 'active'), (2, 302, 'active');
+                INSERT INTO boards (id, user_id) VALUES (31, 1);
+                INSERT INTO columns (id, board_id, key, name) VALUES (41, 31, 'done', 'Утверждено');
+                INSERT INTO tasks (id, user_id, board_id, column_id, assignee_id, assigned_by_id, title)
+                VALUES (71, 1, 31, 41, 2, 1, 'Дореформенная задача');
+            """)
+        before = self.db.read_bytes()
+        self.assertEqual(migrate(dry_run=True)["version"], LATEST_VERSION)
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(migrate()["version"], LATEST_VERSION)
+        task = db.get_task(71, 2)
+        self.assertEqual((task["user_id"], task["assignee_id"], task["column_id"], task["is_done"], task["completed_at"]), (1, 2, 41, 1, None))
+        self.assertEqual(db.task_events(71, 2, None, 1)["events"][0]["event_type"], "task.imported")
 
     def test_readiness_never_creates_and_migration_failure_rolls_back(self):
         self.assertEqual(self.client.get("/health/ready").status_code, 503)

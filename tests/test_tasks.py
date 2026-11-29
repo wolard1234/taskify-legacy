@@ -1,12 +1,13 @@
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 from sqlite3 import IntegrityError
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
 from database import db
-from database.access import set_admission
+from database.access import issue_challenge, set_admission
 from database.migrations import migrate
 from tests.support import sign_in
 from web.app import app
@@ -101,3 +102,46 @@ class TaskCommandsTests(TestCase):
         self.assertEqual(self.client.get(url + "/events").json["events"][0]["event_type"], "task.archived")
         sign_in(self.client, self.other)
         self.assertEqual(self.client.get(url + "/events").status_code, 404)
+
+    def test_direct_link_opens_only_the_assigned_task_after_login(self):
+        db.add_board_member(self.board, user_id=self.worker, role="viewer")
+        task = db.add_task(self.owner, self.board, self.todo, "Личное поручение", assignee_id=self.worker)
+        self.assertTrue(db.remove_board_member(self.board, self.worker, self.owner))
+        db.add_task(self.owner, self.board, self.todo, "Соседняя карточка")
+        path = f"/tasks/{task['id']}"
+        guest = app.test_client()
+        self.assertEqual(guest.get(path).location, f"/login?next={path}")
+        with patch("web.app.BOT_USERNAME", "synthetic_test_bot"):
+            self.assertIn(f"?start=web_task_{task['id']}", guest.get(f"/login?next={path}").get_data(as_text=True))
+        with guest.session_transaction() as state:
+            csrf = state["csrf"]
+        challenge = issue_challenge(self.worker, path)
+        response = guest.post("/auth/redeem", data={"challenge": challenge, "csrf": csrf}, follow_redirects=True)
+        self.assertEqual(response.request.path, path)
+        self.assertIn("Личное поручение", response.get_data(as_text=True))
+        self.assertNotIn("Соседняя карточка", response.get_data(as_text=True))
+        self.assertNotIn("Открыть на доске", response.get_data(as_text=True))
+        self.assertEqual(guest.get(f"/?board_id={self.board}").status_code, 404)
+        self.assertEqual(guest.get("/api/session").json["id"], self.worker)
+        self.assertNotEqual(guest.get("/api/session").json["csrf"], csrf)
+        sign_in(guest, self.other)
+        self.assertEqual(guest.get(path).status_code, 404)
+
+    def test_idempotent_create_concurrent_replay_and_scope(self):
+        db.add_board_member(self.board, user_id=self.worker, role="viewer")
+        body = {"board_id": self.board, "title": "Одно поручение", "assignee_id": self.worker}
+        headers = {"Idempotency-Key": "web-synthetic-request"}
+        second = app.test_client()
+        sign_in(second, self.owner)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda client: client.post("/api/tasks", json=body, headers=headers), (self.client, second)))
+        self.assertEqual([res.status_code for res in responses], [201, 201])
+        self.assertEqual(responses[0].json, responses[1].json)
+        self.notify.assert_called_once()
+        self.assertEqual(self.client.post("/api/tasks", json={**body, "title": "Другое"}, headers=headers).status_code, 409)
+        self.assertEqual(len(self.client.get("/api/tasks?scope=all").json["tasks"]), 1)
+        sign_in(second, self.other)
+        other_board = db.add_board(self.other, "Вторая доска")["id"]
+        third = second.post("/api/tasks", json={"board_id": other_board, "title": "Другой актор"}, headers=headers)
+        self.assertEqual(third.status_code, 201)
+        self.assertNotEqual(third.json["id"], responses[0].json["id"])
