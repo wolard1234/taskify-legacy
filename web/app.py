@@ -5,6 +5,7 @@ import logging
 import re
 from datetime import datetime
 from functools import wraps
+from hashlib import sha256
 from hmac import compare_digest, digest
 from html import escape
 from secrets import token_urlsafe
@@ -35,7 +36,7 @@ from database.db import (
     # tags
     get_tags, add_tag, delete_tag,
     # tasks
-    get_tasks_by_column, get_task, add_task, update_task, delete_task, InvalidAssignee,
+    get_tasks_by_column, get_task, list_tasks, add_task, update_task, InvalidAssignee, TaskConflict,
     # stats
     get_board_stats,
 )
@@ -399,6 +400,7 @@ def board():
         boards=boards,
         shared_boards=shared_boards,
         active_board=active_board,
+        board_signature=board_signature(columns_data),
         is_owner=is_owner,
         readonly=not user_can_edit_board(active_board["id"], user["id"]),
         is_admin=employee_scope(user["id"])["role"] == "admin",
@@ -414,6 +416,21 @@ def board():
         board_colors=BOARD_COLORS,
         now=datetime.now().strftime("%Y-%m-%d %H:%M"),
     )
+
+
+def board_signature(columns):
+    return sha256(json.dumps([(col["id"], col["name"], col["is_done"], [(task["id"], task["version"], task["position"])
+                              for task in col["tasks"]]) for col in columns], ensure_ascii=False).encode()).hexdigest()
+
+
+@app.get("/api/boards/<int:board_id>/sync")
+@login_required
+def api_board_sync(board_id):
+    user_id = g.user["id"]
+    if board_id >= 2**63 or not get_board(board_id, user_id):
+        return jsonify(error="Not found"), 404
+    columns = [{**col, "tasks": get_tasks_by_column(board_id, col["id"], user_id)} for col in get_columns(board_id)]
+    return jsonify(signature=board_signature(columns), can_edit=user_can_edit_board(board_id, user_id))
 
 
 @app.route("/set-lang/<lang>")
@@ -478,10 +495,10 @@ def api_update_board(board_id):
 @login_required
 def api_delete_board(board_id):
     user = get_current_user()
-    boards = get_boards(user["id"])
-    if len(boards) <= 1:
-        return jsonify({"error": "Cannot delete last board"}), 400
-    ok = delete_board(board_id, user["id"])
+    try:
+        ok = board_id < 2**63 and delete_board(board_id, user["id"])
+    except TaskConflict as error:
+        return jsonify(error=str(error)), 409
     if ok:
         return jsonify({"ok": True})
     return jsonify({"error": "Not found"}), 404
@@ -580,32 +597,26 @@ def api_reorder_columns(board_id):
     return jsonify({"column_ids": column_ids})
 
 
-@app.route("/api/columns/<int:col_id>", methods=["PATCH"])
+@app.patch("/api/boards/<int:board_id>/columns/<int:col_id>")
 @login_required
-def api_update_column(col_id):
-    user = get_current_user()
-    data = request.get_json(silent=True) or {}
-    # verify ownership via board
-    board_id = session.get("active_board_id")
-    if not board_id or not user_can_edit_board(board_id, user["id"]):
-        return jsonify({"error": "Forbidden"}), 403
-    ok = update_column(col_id, board_id, **{k: v for k, v in data.items() if k in ("name", "position")})
+def api_update_column(board_id, col_id):
+    data = request.get_json(silent=True)
+    name = data.get("name") if isinstance(data, dict) else None
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 60:
+        return jsonify(error="Invalid column name"), 400
+    ok = max(board_id, col_id) < 2**63 and update_column(col_id, board_id, g.user["id"], name=name.strip())
     if ok:
         return jsonify({"ok": True})
     return jsonify({"error": "Not found"}), 404
 
 
-@app.route("/api/columns/<int:col_id>", methods=["DELETE"])
+@app.delete("/api/boards/<int:board_id>/columns/<int:col_id>")
 @login_required
-def api_delete_column(col_id):
-    user = get_current_user()
-    board_id = session.get("active_board_id")
-    if not board_id or not user_can_edit_board(board_id, user["id"]):
-        return jsonify({"error": "Forbidden"}), 403
-    cols = get_columns(board_id)
-    if len(cols) <= 1:
-        return jsonify({"error": "Cannot delete last column"}), 400
-    ok = delete_column(col_id, board_id)
+def api_delete_column(board_id, col_id):
+    try:
+        ok = max(board_id, col_id) < 2**63 and delete_column(col_id, board_id, g.user["id"])
+    except TaskConflict as error:
+        return jsonify(error=str(error)), 409
     if ok:
         return jsonify({"ok": True})
     return jsonify({"error": "Not found"}), 404
@@ -619,20 +630,72 @@ def api_get_task(task_id):
     task = get_task(task_id, g.user["id"]) if task_id < 2**63 else None
     if task is None:
         return jsonify(error="Not found"), 404
-    return jsonify({key: task[key] for key in (
-        "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "column_id", "col_name", "can_transition",
-    )})
+    return jsonify(task_dto(task))
+
+
+def task_dto(task):
+    return {key: task[key] for key in (
+        "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "column_id", "col_name", "is_done",
+        "board_id", "department_id", "project_id", "origin_board_id", "version", "updated_at", "completed_at", "archived_at",
+        "can_open_board", "can_edit", "can_transition", "can_archive", "sender_name", "self_assigned",
+    )}
+
+
+@app.get("/api/tasks")
+@login_required
+def api_list_tasks():
+    scope = request.args.get("scope", "mine")
+    status = request.args.get("status", "")
+    archive = request.args.get("archived", "0")
+    ids = {key: request.args.get(key, type=int) for key in ("cursor", "department_id", "board_id", "limit")}
+    if (scope not in ("mine", "created", "assigned_by", "board", "all") or status not in ("", "open", "done")
+            or archive not in ("0", "1") or (scope == "board" and ids["board_id"] is None)
+            or any(key in request.args and (value is None or not 0 < value < 2**63) for key, value in ids.items())
+            or (ids["limit"] is not None and ids["limit"] > 100)):
+        return jsonify(error="Invalid filters"), 400
+    if scope == "board" and not get_board(ids["board_id"], g.user["id"]):
+        return jsonify(error="Not found"), 404
+    ids["limit"] = ids["limit"] or 50
+    tasks, cursor = list_tasks(g.user["id"], scope=scope, status={"": None, "open": 0, "done": 1}[status], archived=archive == "1", **ids)
+    return jsonify(tasks=[task_dto(task) for task in tasks], next_cursor=cursor)
+
+
+@app.get("/archive")
+@login_required
+def archive_page():
+    cursor = request.args.get("cursor", type=int)
+    if cursor is not None and not 0 < cursor < 2**63:
+        return "Архив не найден", 404
+    tasks, next_cursor = list_tasks(g.user["id"], scope="all", board_id=None, department_id=None,
+                                    status=None, cursor=cursor, limit=50, archived=True)
+    return render_template("archive.html", tasks=tasks, next_cursor=next_cursor)
+
+
+@app.post("/archive/<int:task_id>/restore")
+@login_required
+def restore_archived_task(task_id):
+    version = request.form.get("version", type=int)
+    if not (0 < task_id < 2**63 and version is not None and 0 < version < 2**63):
+        return "Некорректная версия задачи", 400
+    try:
+        task, _ = update_task(task_id, g.user["id"], {}, version=version, action="restore")
+    except TaskConflict:
+        return render_template("archive.html", tasks=[], next_cursor=None, error="Задача изменилась. Откройте архив заново."), 409
+    if not task:
+        return "Задача не найдена", 404
+    return redirect(url_for("archive_page"), code=303)
 
 def notify_task_assignee(task, actor, previous_assignee=None):
     assignee_id = task["assignee_id"]
     if assignee_id is None or assignee_id in (actor["id"], previous_assignee):
         return
     assignee = get_user_by_id(assignee_id)
-    if assignee and assignee["admission_status"] == "active" and assignee["telegram_id"]:
+    current = get_task(task["id"], assignee_id)
+    if assignee and assignee["telegram_id"] and current and current["assignee_id"] == assignee_id and not current["archived_at"]:
         actor_name = f"@{actor['username']}" if actor["username"] else f"пользователя #{actor['id']}"
         notify_telegram(
             assignee["telegram_id"],
-            f"📋 <b>Вам назначена задача</b>\n{escape(task['title'])}\n\nОт {escape(actor_name)}",
+            f"📋 <b>Вам назначена задача</b>\n{escape(current['title'])}\n\nОт {escape(actor_name)}",
             {"inline_keyboard": [[{
                 "text": "Открыть задачу",
                 "callback_data": f"task:view:{task['id']}",
@@ -679,8 +742,8 @@ def api_add_task():
             board_id=board_id,
             column_id=column_id,
             title=title.strip(),
-            description=(data.get("description") or "").strip(),
-            tag_ids=data.get("tag_ids") or [],
+            description=data.get("description", ""),
+            tag_ids=data.get("tag_ids"),
             deadline=data.get("deadline") or None,
             priority=data.get("priority", "medium"),
             assignee_id=data.get("assignee_id"),
@@ -692,34 +755,45 @@ def api_add_task():
     except ValueError as error:
         return task_validation_error(error)
     notify_task_assignee(task, user)
-    task["can_open_board"] = get_board(task["board_id"], user["id"]) is not None
-    return jsonify(task), 201
+    return jsonify(task_dto(task)), 201
 
 
 @app.route("/api/tasks/<int:task_id>", methods=["PATCH"])
+@app.post("/api/tasks/<int:task_id>/<any(move,archive,restore):action>")
+@app.delete("/api/tasks/<int:task_id>", defaults={"action": "archive"})
 @login_required
-def api_update_task(task_id):
+def api_update_task(task_id, action="edit"):
     user = get_current_user()
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if task_id >= 2**63:
+        return jsonify(error="Not found"), 404
+    if not isinstance(data, dict):
+        return jsonify(error="Invalid task"), 400
+    version = data.pop("version", None)
+    if version is None and re.fullmatch(r'"[0-9]{1,19}"', request.headers.get("If-Match", "")):
+        version = int(request.headers["If-Match"][1:-1])
+    if type(version) is not int or not 0 < version < 2**63:
+        return jsonify(error="Task version required"), 400
+    tag_ids = data.pop("tag_ids", None) if action == "edit" else None
+    before_id = data.pop("before_id", None) if action == "move" else None
+    if ((action == "move" and (data.keys() != {"column_id"} or
+            (before_id is not None and (type(before_id) is not int or not 0 < before_id < 2**63))))
+            or (action in ("archive", "restore") and data)):
+        return jsonify(error="Invalid command"), 400
     try:
-        tag_ids = (data["tag_ids"] or []) if "tag_ids" in data else None
-        task, previous_assignee = update_task(task_id, user["id"], data, tag_ids=tag_ids)
+        task, previous_assignee = update_task(task_id, user["id"], data, tag_ids=tag_ids,
+                                              version=version, action=action, before_id=before_id)
+    except TaskConflict as error:
+        current = get_task(task_id, user["id"])
+        if current is None:
+            return jsonify(error="Not found"), 404
+        return jsonify(error=str(error), current=task_dto(current)), 409
     except ValueError as error:
         return task_validation_error(error)
     if not task:
         return jsonify({"error": "Not found"}), 404
     notify_task_assignee(task, user, previous_assignee)
-    return jsonify(task)
-
-
-@app.route("/api/tasks/<int:task_id>", methods=["DELETE"])
-@login_required
-def api_delete_task(task_id):
-    user = get_current_user()
-    ok = delete_task(task_id, user["id"])
-    if ok:
-        return jsonify({"ok": True})
-    return jsonify({"error": "Not found"}), 404
+    return jsonify(task_dto(task))
 
 
 # ── Tag API ───────────────────────────────────────────────────────────────────

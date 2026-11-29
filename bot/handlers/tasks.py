@@ -16,8 +16,8 @@ from bot.navigation import back_to_menu_kb, respond
 from database.db import (
     get_or_create_user, get_or_create_default_board,
     get_all_tasks_for_user,
-    add_task, get_columns, move_task, delete_task, get_stats, get_task,
-    get_boards, get_tags, set_task_tags,
+    add_task, get_columns, move_task, update_task, TaskConflict, get_stats, get_task,
+    get_boards, get_tags,
 )
 
 router = Router()
@@ -96,16 +96,19 @@ def tags_kb(user_id: int, selected_ids: list[int] = None) -> InlineKeyboardMarku
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def task_actions_kb(task_id: int, next_column: dict | None, can_delete: bool, source: str) -> InlineKeyboardMarkup:
+def task_actions_kb(task: dict, next_column: dict | None, source: str) -> InlineKeyboardMarkup:
     kb = []
     if next_column is not None:
-        suffix = f":{source}" if source else ""
+        move = f"task:m:{task['id']:x}:{next_column['id']:x}:{task['version']:x}"
+        if source and len(move) + len(source) < 64:
+            move += f":{source}"
         kb.append([InlineKeyboardButton(
-            text=next_column["name"], callback_data=f"task:move:{task_id}:{next_column['id']}{suffix}",
+            text=next_column["name"], callback_data=move,
         )])
     footer = []
-    if can_delete:
-        footer.append(InlineKeyboardButton(text="🗑 Удалить", callback_data=f"task:delete:{task_id}"))
+    if task["can_archive"]:
+        action, label = ("r", "Восстановить") if task["archived_at"] else ("a", "В архив")
+        footer.append(InlineKeyboardButton(text=label, callback_data=f"task:{action}:{task['id']:x}:{task['version']:x}"))
     footer.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"menu:{source or 'list'}"))
     kb.append(footer)
     kb.extend(back_to_menu_kb().inline_keyboard)
@@ -259,7 +262,7 @@ async def cb_menu_tasks(call: CallbackQuery, user: dict):
 async def show_task_list(target: Message | CallbackQuery, user_id: int, kind: str, page: int):
     tasks = get_all_tasks_for_user(user_id)
     if kind == "list":
-        tasks = [task for task in tasks if task["assignee_id"] == user_id and task["col_key"] != "done"]
+        tasks = [task for task in tasks if task["assignee_id"] == user_id and not task["is_done"]]
     if not tasks:
         await respond(
             target,
@@ -323,16 +326,16 @@ async def cb_menu_web(call: CallbackQuery, user: dict):
 
 
 # ── Task view / actions ────────────────────────────────────────────────────────
-@router.callback_query(F.data.regexp(r"^task:(?:(?:view|doing|done):[0-9]{1,19}|move:[0-9]{1,19}:[0-9]{1,19})(?::(?:list|all):[0-9]{1,9})?$"))
+@router.callback_query(F.data.regexp(r"^task:(?:(?:view|doing|done|delete):[0-9]{1,19}|move:[0-9]{1,19}:[0-9]{1,19}|m:[0-9a-f]{1,16}:[0-9a-f]{1,16}:[0-9a-f]{1,16})(?::(?:list|all):[0-9]{1,9})?$"))
 async def cb_task_view(call: CallbackQuery, user: dict):
     _, action, *ids = call.data.split(":")
-    id_count = 2 if action == "move" else 1
-    task_id, *target = map(int, ids[:id_count])
+    id_count = {"m": 3, "move": 2}.get(action, 1)
+    task_id, *target = (int(value, 16 if action == "m" else 10) for value in ids[:id_count])
     source = ":".join(ids[id_count:])
     if task_id > 2**63 - 1 or any(column_id > 2**63 - 1 for column_id in target):
         await call.answer("Задача недоступна.", show_alert=True)
         return
-    moved = action == "move" and move_task(task_id, user["id"], target[0])
+    moved = action == "m" and move_task(task_id, user["id"], target[0], version=target[1])
     task = get_task(task_id, user["id"])
     if not task:
         await call.answer("Задача не найдена.", show_alert=True)
@@ -349,27 +352,28 @@ async def cb_task_view(call: CallbackQuery, user: dict):
         call,
         _fmt_full(task),
         parse_mode="HTML",
-        reply_markup=task_actions_kb(task_id, next_column, task["user_id"] == user["id"], source),
+        reply_markup=task_actions_kb(task, next_column, source),
     )
     await call.answer(feedback)
 
 
-@router.callback_query(F.data.regexp(r"^task:delete:[0-9]{1,19}$"))
-async def cb_task_delete(call: CallbackQuery):
-    user    = get_or_create_user(call.from_user.id, call.from_user.username or "")
-    task_id = int(call.data.split(":")[2])
-    ok = task_id <= 2**63 - 1 and delete_task(task_id, user["id"])
-    if ok:
-        await respond(
-            call,
-            f"🗑 Задача <code>#{task_id}</code> удалена.",
-            parse_mode="HTML",
-            reply_markup=back_to_menu_kb(),
-        )
-    else:
+@router.callback_query(F.data.regexp(r"^task:[ar]:[0-9a-f]{1,16}:[0-9a-f]{1,16}$"))
+async def cb_task_archive(call: CallbackQuery, user: dict):
+    _, action, task_id, version = call.data.split(":")
+    task_id, version = int(task_id, 16), int(version, 16)
+    if not (0 < task_id < 2**63 and 0 < version < 2**63):
+        await call.answer("Задача недоступна.", show_alert=True)
+        return
+    try:
+        task, _ = update_task(task_id, user["id"], {}, version=version, action="archive" if action == "a" else "restore")
+    except TaskConflict:
+        await call.answer("Задача изменилась. Откройте её заново.", show_alert=True)
+        return
+    if not task:
         await call.answer("Задача не найдена.", show_alert=True)
         return
-    await call.answer()
+    await respond(call, _fmt_full(task), parse_mode="HTML", reply_markup=task_actions_kb(task, None, ""))
+    await call.answer("Задача в архиве." if action == "a" else "Задача восстановлена.")
 
 
 # ── FSM: add task flow ─────────────────────────────────────────────────────────

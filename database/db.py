@@ -137,13 +137,19 @@ def update_board(board_id: int, user_id: int, **fields) -> bool:
 
 
 def delete_board(board_id: int, user_id: int) -> bool:
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM boards WHERE id = ? AND user_id = ?", (board_id, user_id))
-    changed = cur.rowcount > 0
-    conn.commit()
-    conn.close()
-    return changed
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("""SELECT 1 FROM boards b JOIN users u ON u.id = b.user_id
+            WHERE b.id = ? AND b.user_id = ? AND u.admission_status = 'active'""", (board_id, user_id)).fetchone():
+            return False
+        if conn.execute("""SELECT 1 WHERE EXISTS (SELECT 1 FROM tasks WHERE board_id = ? OR origin_board_id = ?)
+            OR EXISTS (SELECT 1 FROM departments WHERE routing_board_id = ?)
+            OR EXISTS (SELECT 1 FROM users WHERE department_id = ?)
+            OR EXISTS (SELECT 1 FROM boards WHERE id = ? AND department_lead_id IS NOT NULL)
+            OR EXISTS (SELECT 1 FROM board_members WHERE board_id = ? AND department_staff = 1)
+            OR (SELECT COUNT(*) FROM boards WHERE user_id = ?) <= 1""", (board_id,) * 6 + (user_id,)).fetchone():
+            raise TaskConflict("Board contains tasks, routing or is the last board")
+        return conn.execute("DELETE FROM boards WHERE id = ?", (board_id,)).rowcount == 1
 
 
 def get_or_create_default_board(user_id: int) -> dict:
@@ -414,7 +420,8 @@ def _apply_column_names(conn, board_id: int, names: list[str]):
             conn.execute("UPDATE columns SET name = ?, key = ?, position = ? WHERE id = ?", (name, key, position, col["id"]))
         else:
             conn.execute(
-                "INSERT INTO columns (board_id, key, name, position) VALUES (?, ?, ?, ?)", (board_id, key, name, position)
+                "INSERT INTO columns (board_id, key, name, position, is_done) VALUES (?, ?, ?, ?, ?)",
+                (board_id, key, name, position, int(key == "done"))
             )
 
     conn.executemany("UPDATE columns SET position = ? WHERE id = ?",
@@ -474,30 +481,29 @@ def add_column(board_id: int, name: str) -> dict:
     return dict(row)
 
 
-def update_column(col_id: int, board_id: int, **fields) -> bool:
+def update_column(col_id: int, board_id: int, user_id: int, **fields) -> bool:
     allowed = {"name", "position"}
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return False
     set_clause = ", ".join(f"{k} = ?" for k in updates)
     values = list(updates.values()) + [col_id, board_id]
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute(f"UPDATE columns SET {set_clause} WHERE id = ? AND board_id = ?", values)
-    changed = cur.rowcount > 0
-    conn.commit()
-    conn.close()
-    return changed
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _board_has_editor(conn, board_id, user_id) and conn.execute(
+            f"UPDATE columns SET {set_clause} WHERE id = ? AND board_id = ?", values).rowcount == 1
 
 
-def delete_column(col_id: int, board_id: int) -> bool:
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM columns WHERE id = ? AND board_id = ?", (col_id, board_id))
-    changed = cur.rowcount > 0
-    conn.commit()
-    conn.close()
-    return changed
+def delete_column(col_id: int, board_id: int, user_id: int) -> bool:
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not _board_has_editor(conn, board_id, user_id) or not conn.execute(
+                "SELECT 1 FROM columns WHERE id = ? AND board_id = ?", (col_id, board_id)).fetchone():
+            return False
+        if conn.execute("""SELECT 1 WHERE EXISTS (SELECT 1 FROM tasks WHERE column_id = ?)
+            OR (SELECT COUNT(*) FROM columns WHERE board_id = ?) <= 1""", (col_id, board_id)).fetchone():
+            raise TaskConflict("Column contains tasks or is the last column")
+        return conn.execute("DELETE FROM columns WHERE id = ?", (col_id,)).rowcount == 1
 
 
 # ── Tags ──────────────────────────────────────────────────────────────────────
@@ -537,12 +543,6 @@ def delete_tag(tag_id: int, user_id: int) -> bool:
 
 
 # ── Task-Tags (many-to-many) ──────────────────────────────────────────────────
-
-def set_task_tags(task_id: int, tag_ids: list[int]):
-    """Replace all tags on a task with given tag_ids list."""
-    with closing(get_connection()) as conn, conn:
-        _set_task_tags(conn, task_id, tag_ids)
-
 
 def _set_task_tags(conn, task_id, tag_ids):
     cur = conn.cursor()
@@ -614,8 +614,8 @@ def get_tasks_by_column(board_id: int, column_id: int, user_id: int) -> list[dic
     cur.execute(
         TASKS_WITH_SENDER + f"""JOIN boards scoped_board ON scoped_board.id = t.board_id
            JOIN users actor ON actor.id = ? AND actor.admission_status = 'active'
-           WHERE t.board_id = ? AND t.column_id = ? AND {BOARD_READ}
-           ORDER BY t.position ASC, t.created_at DESC""",
+           WHERE t.board_id = ? AND t.column_id = ? AND t.archived_at IS NULL AND {BOARD_READ}
+           ORDER BY t.position ASC, t.created_at DESC, t.id DESC""",
         (user_id, board_id, column_id),
     )
     rows = cur.fetchall()
@@ -630,33 +630,14 @@ def get_all_tasks_for_user(user_id: int) -> list[dict]:
     cur = conn.cursor()
     cur.execute(
         """SELECT t.*,
-                  c.name as col_name, c.key as col_key, b.name as board_name
+                  c.name as col_name, c.key as col_key, c.is_done, b.name as board_name
            FROM tasks t
            LEFT JOIN columns c ON t.column_id = c.id
            LEFT JOIN boards b ON t.board_id = b.id
            JOIN users actor ON actor.id = ? AND actor.admission_status = 'active'
-           WHERE actor.id IN (t.assignee_id, t.user_id)
+            WHERE actor.id IN (t.assignee_id, t.user_id) AND t.archived_at IS NULL
            ORDER BY t.board_id, c.position, c.id, t.position, t.created_at DESC, t.id""",
         (user_id,),
-    )
-    rows = cur.fetchall()
-    conn.close()
-    tasks = [dict(r) for r in rows]
-    return _attach_tags_to_tasks(tasks)
-
-
-def get_tasks_by_status_bot(user_id: int, col_key: str) -> list[dict]:
-    """Bot compat: get tasks where column.key = col_key."""
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute(
-        """SELECT t.*, b.name as board_name, c.name as col_name
-           FROM tasks t
-           LEFT JOIN columns c ON t.column_id = c.id
-           LEFT JOIN boards b ON t.board_id = b.id
-           WHERE COALESCE(t.assignee_id, t.user_id) = ? AND c.key = ?
-           ORDER BY t.position ASC, t.created_at DESC""",
-        (user_id, col_key),
     )
     rows = cur.fetchall()
     conn.close()
@@ -670,6 +651,36 @@ class InvalidAssignee(ValueError):
 
 class InvalidDepartment(ValueError):
     pass
+
+
+class TaskConflict(ValueError):
+    pass
+
+
+def _validate_task_fields(fields, tag_ids):
+    for key, value in fields.items():
+        if key in ("title", "description"):
+            if not isinstance(value, str) or len(value) > (500 if key == "title" else 20000) or (key == "title" and not value.strip()):
+                raise ValueError(f"Invalid {key}")
+        elif key == "priority" and value not in ("low", "medium", "high"):
+            raise ValueError("Invalid priority")
+        elif key == "column_id" and (type(value) is not int or not 0 < value < 2**63):
+            raise ValueError("Invalid column")
+        elif key == "deadline" and value is not None:
+            if not isinstance(value, str) or len(value) not in (10, 16):
+                raise ValueError("Invalid deadline")
+            fmt = "%Y-%m-%d %H:%M" if len(value) == 16 else "%Y-%m-%d"
+            if datetime.strptime(value, fmt).strftime(fmt) != value:
+                raise ValueError("Invalid deadline")
+    if tag_ids is not None and (not isinstance(tag_ids, list) or len(tag_ids) > 100 or
+            any(type(tag_id) is not int or not 0 < tag_id < 2**63 for tag_id in tag_ids)):
+        raise ValueError("Invalid tags")
+
+
+def _check_tags(conn, tag_ids, *owner_ids):
+    if tag_ids and any(not conn.execute("SELECT 1 FROM tags WHERE id = ? AND user_id IN (" +
+            ",".join("?" for _ in owner_ids) + ")", (tag_id, *owner_ids)).fetchone() for tag_id in set(tag_ids)):
+        raise ValueError("Choose tags from this board")
 
 
 def _check_assignee(conn, board_id, assignee_id):
@@ -700,6 +711,7 @@ def add_task(
     department_id: int | None = None,
     target_department_id: int | None = None,
 ) -> dict:
+    _validate_task_fields({"title": title, "description": description, "priority": priority, "deadline": deadline}, tag_ids)
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         if not _board_has_editor(conn, board_id, user_id):
@@ -724,68 +736,102 @@ def add_task(
             column_id = None
         else:
             _check_assignee(conn, board_id, assignee_id)
-        if column_id is None:
-            first = conn.execute("""SELECT id FROM columns WHERE board_id = ?
-                                  ORDER BY (key = 'todo') DESC, (key = 'done'), position, id LIMIT 1""", (board_id,)).fetchone()
-            if first is None:
-                raise ValueError("The board has no columns")
-            column_id = first["id"]
-        elif conn.execute(
-            "SELECT 1 FROM columns WHERE id = ? AND board_id = ?", (column_id, board_id)
-        ).fetchone() is None:
+        column = conn.execute("""SELECT id, is_done FROM columns WHERE board_id = ? AND (? IS NULL OR id = ?)
+            ORDER BY (key = 'todo') DESC, is_done, position, id LIMIT 1""", (board_id, column_id, column_id)).fetchone()
+        if column is None:
             raise ValueError("Choose a column on this board")
+        column_id = column["id"]
+        resolved_tags = tag_ids or ([tag_id] if tag_id else [])
+        _check_tags(conn, resolved_tags, source["user_id"])
         cur = conn.execute(
             """INSERT INTO tasks
                (user_id, board_id, column_id, title, description, tag_id, deadline, priority, assignee_id, assigned_by_id,
-                department_id, origin_board_id, origin_project_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 department_id, origin_board_id, origin_project_id, updated_at, completed_at, position)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'),
+                   CASE WHEN ? THEN datetime('now') END,
+                   (SELECT COALESCE(MIN(position), 1) - 1 FROM tasks WHERE column_id = ? AND archived_at IS NULL))""",
             (
                 user_id, board_id, column_id, title, description, tag_id, deadline, priority,
                 assignee_id, user_id if assignee_id is not None else None,
-                responsible_department_id, origin_board_id, origin_project_id,
+                responsible_department_id, origin_board_id, origin_project_id, column["is_done"], column_id,
             ),
         )
         task_id = cur.lastrowid
-        resolved_tags = tag_ids or ([tag_id] if tag_id else [])
         if resolved_tags:
             _set_task_tags(conn, task_id, resolved_tags)
-        row = conn.execute(TASKS_WITH_SENDER + "WHERE t.id = ?", (task_id,)).fetchone()
+        row = conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, task_id)).fetchone()
     task = dict(row)
     return _attach_tags_to_tasks([task])[0]
 
 
-def get_task(task_id: int, user_id: int) -> dict | None:
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute(
-        f"""SELECT t.*, c.name AS col_name, scoped_board.name AS board_name,
-                  CASE WHEN {TASK_TRANSITION} THEN 1 ELSE 0 END AS can_transition
-           FROM tasks t
+SCOPED_TASKS = f"""SELECT t.*, c.name AS col_name, c.is_done, scoped_board.name AS board_name,
+                  COALESCE(sender.id = t.assignee_id, 0) AS self_assigned,
+                  CASE WHEN sender.username IS NULL OR sender.username = '' THEN '#' || sender.id
+                       ELSE '@' || sender.username END AS sender_name,
+                  scoped_board.project_id, {BOARD_READ} AS can_open_board, {BOARD_EDIT} AS can_edit,
+                  (t.archived_at IS NULL AND {TASK_TRANSITION}) AS can_transition,
+                  (actor.id = t.user_id OR actor.id = scoped_board.user_id) AS can_archive
+            FROM tasks t
+            JOIN users sender ON sender.id = COALESCE(t.assigned_by_id, t.user_id)
            LEFT JOIN columns c ON c.id = t.column_id
            LEFT JOIN boards scoped_board ON t.board_id = scoped_board.id
            JOIN users actor ON actor.id = ? AND actor.admission_status = 'active'
-           WHERE t.id = ? AND {TASK_READ}""",
-        (user_id, task_id),
-    )
-    row = cur.fetchone()
-    conn.close()
+            WHERE {TASK_READ}"""
+
+
+def get_task(task_id: int, user_id: int) -> dict | None:
+    with closing(get_connection()) as conn:
+        row = conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, task_id)).fetchone()
     if not row:
         return None
     task = dict(row)
     return _attach_tags_to_tasks([task])[0]
 
 
-def update_task(task_id: int, user_id: int, fields: dict, *, tag_ids=None):
+def list_tasks(user_id, *, scope, board_id, department_id, status, cursor, limit, archived):
+    filters = {"mine": "t.assignee_id = actor.id", "created": "t.user_id = actor.id",
+               "assigned_by": "t.assigned_by_id = actor.id AND t.assignee_id != actor.id",
+               "board": BOARD_READ, "all": "1"}
+    conditions = [filters[scope], "t.archived_at IS NOT NULL" if archived else "t.archived_at IS NULL"]
+    values = [user_id]
+    for field, value in (("t.board_id", board_id), ("t.department_id", department_id), ("c.is_done", status)):
+        if value is not None:
+            conditions.append(f"{field} = ?")
+            values.append(value)
+    if cursor is not None:
+        conditions.append("t.id < ?")
+        values.append(cursor)
+    with closing(get_connection()) as conn:
+        rows = conn.execute(SCOPED_TASKS + " AND " + " AND ".join(conditions) + " ORDER BY t.id DESC LIMIT ?",
+                            (*values, limit + 1)).fetchall()
+    return _attach_tags_to_tasks([dict(row) for row in rows[:limit]]), rows[limit - 1]["id"] if len(rows) > limit else None
+
+
+def update_task(task_id: int, user_id: int, fields: dict, *, version, tag_ids=None,
+                action="edit", before_id=None):
     allowed = {"title", "description", "column_id", "priority", "deadline", "assignee_id"}
-    updates = {k: v for k, v in fields.items() if k in allowed}
+    if fields.keys() - allowed:
+        raise ValueError("Unknown task fields")
+    _validate_task_fields(fields, tag_ids)
+    updates = dict(fields)
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        original = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        original = conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, task_id)).fetchone()
         if original is None:
             return None, None
-        board_editor = _board_has_editor(conn, original["board_id"], user_id)
+        board_editor = original["can_edit"]
         lead = None
-        if not board_editor:
+        archived = original["archived_at"] is not None
+        if action in ("archive", "restore"):
+            if not original["can_archive"]:
+                return None, None
+        elif action == "advance":
+            if not original["can_transition"]:
+                return None, None
+        elif action == "move":
+            if not board_editor:
+                return None, None
+        elif not board_editor:
             if (updates.keys() != {"assignee_id"} or tag_ids is not None or organization_role(conn, user_id) is None
                     or user_id not in (original["user_id"], original["assignee_id"], original["assigned_by_id"])):
                 return None, None
@@ -793,6 +839,20 @@ def update_task(task_id: int, user_id: int, fields: dict, *, tag_ids=None):
                                 (original["department_id"], user_id)).fetchone()
             if lead is None:
                 return None, None
+        if original["version"] != version:
+            raise TaskConflict("Task changed. Reload the current version.")
+        if archived and action not in ("archive", "restore"):
+            raise TaskConflict("Task is archived")
+        if action in ("archive", "restore") and archived != (action == "archive"):
+            updates.update(archived_at=datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S") if not archived else None,
+                           archived_by_id=user_id if not archived else None)
+        if action == "advance":
+            next_column = conn.execute("""SELECT target.id FROM columns target
+                LEFT JOIN columns source ON source.id = ? AND source.board_id = target.board_id
+                WHERE target.board_id = ? AND (source.id IS NULL OR (target.position, target.id) > (source.position, source.id))
+                ORDER BY target.position, target.id LIMIT 1""", (original["column_id"], original["board_id"])).fetchone()
+            if next_column is None or next_column["id"] != updates.get("column_id"):
+                raise TaskConflict("The next column changed")
         if "assignee_id" in updates:
             assignee_id = updates["assignee_id"]
             if lead is not None:
@@ -808,50 +868,49 @@ def update_task(task_id: int, user_id: int, fields: dict, *, tag_ids=None):
                 updates["assigned_by_id"] = user_id
         if "column_id" in updates:
             column = conn.execute(
-                "SELECT 1 FROM columns WHERE id = ? AND board_id = ?",
+                "SELECT is_done FROM columns WHERE id = ? AND board_id = ?",
                 (updates["column_id"], original["board_id"]),
             ).fetchone()
             if column is None:
                 raise ValueError("Choose a column on this board")
-        if updates:
-            set_clause = ", ".join(f"{key} = ?" for key in updates)
+            if bool(original["is_done"]) != bool(column["is_done"]):
+                updates["completed_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S") if column["is_done"] else None
+        if "column_id" in updates and (action == "move" or updates["column_id"] != original["column_id"]):
+            cards = [row[0] for row in conn.execute("""SELECT id FROM tasks WHERE board_id = ? AND column_id = ?
+                AND archived_at IS NULL AND id != ? ORDER BY position, created_at DESC, id DESC""",
+                (original["board_id"], updates["column_id"], task_id))]
+            if before_id is not None and before_id not in cards:
+                raise TaskConflict("Card order changed")
+            slot = len(cards) if before_id is None else cards.index(before_id)
+            cards.insert(slot, task_id)
+            conn.executemany("UPDATE tasks SET position = ? WHERE id = ? AND position != ?",
+                             ((position, card_id, position) for position, card_id in enumerate(cards) if card_id != task_id))
+            updates["position"] = slot
+        if tag_ids is not None:
+            owners = conn.execute("SELECT user_id FROM boards WHERE id IN (?, ?)",
+                                  (original["board_id"], original["origin_board_id"])).fetchall()
+            _check_tags(conn, tag_ids, *(row[0] for row in owners))
+            if set(tag_ids) == {row[0] for row in conn.execute("SELECT tag_id FROM task_tags WHERE task_id = ?", (task_id,))}:
+                tag_ids = None
+        updates = {key: value for key, value in updates.items() if value != original[key]}
+        if action == "move" and not updates:
+            # Sibling normalization may change relative order without changing this card's numeric position.
+            updates["position"] = slot
+        if updates or tag_ids is not None:
+            set_clause = ", ".join([*(f"{key} = ?" for key in updates), "version = version + 1", "updated_at = datetime('now')"])
             conn.execute(f"UPDATE tasks SET {set_clause} WHERE id = ?", (*updates.values(), task_id))
         if tag_ids is not None:
             _set_task_tags(conn, task_id, tag_ids)
-        row = conn.execute(TASKS_WITH_SENDER + "WHERE t.id = ?", (task_id,)).fetchone()
+        row = conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, task_id)).fetchone()
     return _attach_tags_to_tasks([dict(row)])[0], original["assignee_id"]
 
 
-def move_task(task_id: int, user_id: int, column_id: int) -> bool:
+def move_task(task_id: int, user_id: int, column_id: int, *, version) -> bool:
     """Advance a task only to the next column on its board."""
-    with closing(get_connection()) as conn, conn:
-        cur = conn.execute(
-            f"""UPDATE tasks SET column_id = ?
-               WHERE id = ? AND EXISTS (SELECT 1 FROM users actor
-                    LEFT JOIN boards scoped_board ON scoped_board.id = tasks.board_id
-                    JOIN tasks t ON t.id = tasks.id
-                    WHERE actor.id = ? AND actor.admission_status = 'active' AND {TASK_TRANSITION})
-                 AND ? = (
-                   SELECT target.id FROM columns AS target
-                   LEFT JOIN columns AS source ON source.id = tasks.column_id AND source.board_id = tasks.board_id
-                   WHERE target.board_id = tasks.board_id
-                     AND (source.id IS NULL OR (target.position, target.id) > (source.position, source.id))
-                   ORDER BY target.position, target.id LIMIT 1
-                 )""",
-            (column_id, task_id, user_id, column_id),
-        )
-        return cur.rowcount > 0
-
-
-def delete_task(task_id: int, user_id: int) -> bool:
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("""DELETE FROM tasks WHERE id = ? AND user_id = ? AND EXISTS (
-        SELECT 1 FROM users WHERE id = tasks.user_id AND admission_status = 'active')""", (task_id, user_id))
-    changed = cur.rowcount > 0
-    conn.commit()
-    conn.close()
-    return changed
+    try:
+        return update_task(task_id, user_id, {"column_id": column_id}, version=version, action="advance")[0] is not None
+    except TaskConflict:
+        return False
 
 
 # ── Stats ─────────────────────────────────────────────────────────────────────
@@ -861,11 +920,12 @@ def get_stats(user_id: int) -> dict:
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
-        """SELECT c.key, COUNT(t.id) as cnt
+        """SELECT CASE WHEN c.is_done THEN 'done' WHEN c.key = 'todo' THEN 'todo' ELSE 'in_progress' END AS key, COUNT(t.id) as cnt
            FROM tasks t
            JOIN columns c ON t.column_id = c.id
-           WHERE COALESCE(t.assignee_id, t.user_id) = ?
-           GROUP BY c.key""",
+            JOIN users actor ON actor.id = ? AND actor.admission_status = 'active'
+            WHERE t.assignee_id = actor.id AND t.archived_at IS NULL
+            GROUP BY 1""",
         (user_id,),
     )
     rows = cur.fetchall()
@@ -887,11 +947,11 @@ def get_board_stats(board_id: int) -> dict:
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
-        """SELECT c.key, COUNT(t.id) as cnt
+        """SELECT CASE WHEN c.is_done THEN 'done' WHEN c.key = 'todo' THEN 'todo' ELSE 'in_progress' END AS key, COUNT(t.id) as cnt
            FROM tasks t
            JOIN columns c ON t.column_id = c.id
-           WHERE t.board_id = ?
-           GROUP BY c.key""",
+            WHERE t.board_id = ? AND t.archived_at IS NULL
+            GROUP BY 1""",
         (board_id,),
     )
     rows = cur.fetchall()
@@ -927,8 +987,8 @@ def get_upcoming_deadlines(hours: int = 24) -> list[dict]:
            FROM tasks t
            JOIN users u ON COALESCE(t.assignee_id, t.user_id) = u.id
            LEFT JOIN columns c ON c.id = t.column_id
-            WHERE t.deadline IS NOT NULL AND u.admission_status = 'active'
-             AND (c.key IS NULL OR c.key != 'done')
+             WHERE t.deadline IS NOT NULL AND u.admission_status = 'active' AND t.archived_at IS NULL
+              AND COALESCE(c.is_done, 0) = 0
              AND t.deadline > ?
              AND t.deadline <= ?
            ORDER BY t.deadline ASC""",
@@ -948,7 +1008,7 @@ def get_all_active_tasks_for_digest() -> list[dict]:
            FROM tasks t
            JOIN users u ON COALESCE(t.assignee_id, t.user_id) = u.id
            JOIN columns c ON t.column_id = c.id
-            WHERE c.key != 'done' AND u.admission_status = 'active'
+             WHERE c.is_done = 0 AND u.admission_status = 'active' AND t.archived_at IS NULL
            ORDER BY u.telegram_id, t.priority DESC, t.deadline ASC""",
     )
     rows = cur.fetchall()

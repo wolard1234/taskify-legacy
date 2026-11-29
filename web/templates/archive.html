@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Архив задач</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body class="organization-page">
+  <main>
+    <a class="btn-ghost" href="{{ url_for('board') }}">← К доскам</a>
+    <h1>Архив задач</h1>
+    {% if error %}<p role="alert">{{ error }} <a href="{{ url_for('archive_page') }}">Открыть архив</a></p>{% endif %}
+    {% for task in tasks %}
+    <details>
+      <summary>{{ task.title }} · #{{ task.id }}</summary>
+      <p>{{ task.description }}</p>
+      {% if task.can_archive %}
+      <form action="{{ url_for('restore_archived_task', task_id=task.id) }}" method="post">
+        <input type="hidden" name="csrf" value="{{ session.csrf }}">
+        <input type="hidden" name="version" value="{{ task.version }}">
+        <button class="btn-primary" type="submit">Восстановить</button>
+      </form>
+      {% endif %}
+    </details>
+    {% else %}<p>Архив пуст.</p>{% endfor %}
+    {% if next_cursor %}<a href="{{ url_for('archive_page', cursor=next_cursor) }}">Следующая страница</a>{% endif %}
+  </main>
+</body>
+</html>

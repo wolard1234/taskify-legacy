@@ -228,7 +228,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         db.register_user(user, board, "Иванов Иван")
         set_admission(telegram_id, "active")
         todo = db.get_columns(board)[0]
-        task = db.add_task(user, board, todo["id"], "Задача")
+        task = db.add_task(user, board, todo["id"], "Задача", assignee_id=user)
 
         await self.feed(telegram_id, text="/start")
         menu_id = self.message_id
@@ -255,7 +255,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         result = BytesIO(json.dumps({"result": {"message_id": notification_id}}).encode())
         result.status = 200
         with patch.object(web, "BOT_TOKEN", "test"), patch.object(web, "urlopen", return_value=result) as send:
-            web.notify_task_assignee({**task, "assignee_id": user}, {"id": user + 1, "username": "owner"})
+            web.notify_task_assignee(task, {"id": user + 1, "username": "owner"})
         rows = json.loads(send.call_args.args[0].data)["reply_markup"]["inline_keyboard"]
         self.assertEqual([row[0]["callback_data"] for row in rows], [f"task:view:{task['id']}", "menu:main"])
 
@@ -316,7 +316,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
             card, _ = await self.feed(telegram_id, callback=callback)
             self.assertIn("📂 В работе", card.text)
 
-        db.update_column(review, task_board, name="Согласование")
+        db.update_column(review, task_board, owner, name="Согласование")
         self.assertTrue(db.reorder_columns(task_board, owner, [backlog, working, review, done], [backlog, review, working, done]))
         refreshed, _ = await self.feed(telegram_id, callback="menu:all:1")
         self.assertLess(refreshed.text.index("Согласование"), refreshed.text.index("В работе"))

@@ -1,12 +1,34 @@
 /* ── Helpers ───────────────────────────────────────────────────────────────── */
 const $ = (sel, ctx = document) => ctx.querySelector(sel);
 const $$ = (sel, ctx = document) => [...ctx.querySelectorAll(sel)];
-function apiFetch(path, options) {
+function apiFetch(path, options = {}) {
   const headers = new Headers(options.headers);
   headers.set('X-CSRF-Token', $('meta[name="csrf-token"]').content);
   return fetch(path, { ...options, headers });
 }
 const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+
+let syncing = false;
+async function syncBoard() {
+  if (syncing || document.hidden || movingCard || draggedCard || $('dialog[open]') ||
+      $$('.modal-backdrop').some(modal => modal.style.display === 'flex') || document.activeElement?.matches('input, textarea, select')) return;
+  syncing = true;
+  try {
+    const response = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/sync`);
+    if (response.status === 404) { location.assign('/'); return; }
+    if (!response.ok) return;
+    const state = await response.json();
+    if ((state.signature !== BOARD_SIGNATURE || state.can_edit === READONLY) && !movingCard && !draggedCard && !$('dialog[open]') &&
+        !$$('.modal-backdrop').some(modal => modal.style.display === 'flex') && !document.activeElement?.matches('input, textarea, select')) location.reload();
+  } catch {
+    // A disconnected board stays usable; the next poll retries.
+  } finally {
+    syncing = false;
+  }
+}
+setInterval(syncBoard, 20000);
+window.addEventListener('focus', syncBoard);
+document.addEventListener('visibilitychange', syncBoard);
 
 /* ── Custom confirm dialog ─────────────────────────────────────────────────── */
 const confirmDialog  = document.getElementById('confirm-dialog');
@@ -148,6 +170,7 @@ function openTaskModal(data = {}) {
   taskModal.toggleAttribute('data-editing', editing);
   taskError.textContent = '';
   fId.value        = data.id        || '';
+  taskModal.dataset.version = data.version || '';
   fTitle.value     = data.title     || '';
   fTitle.classList.remove('input-error');
   fDesc.value      = data.description || '';
@@ -193,14 +216,15 @@ $('#task-form')?.addEventListener('submit', async event => {
     priority:    fPriority.value,
     deadline:    fDeadline.value ? fDeadline.value.replace('T', ' ') : null,
     tag_ids:     selectedTagIds,
-    board_id:    ACTIVE_BOARD_ID,
   };
   if (editing) {
+    body.version = Number(taskModal.dataset.version);
     body.column_id = Number(fColumn.value);
     if (fAssignee.value !== fAssignee.dataset.original) {
       body.assignee_id = fAssignee.value ? Number(fAssignee.value) : null;
     }
   } else {
+    body.board_id = ACTIVE_BOARD_ID;
     if (fAssignee.value) body.assignee_id = Number(fAssignee.value);
     if (fDepartment.value) {
       const department = DEPARTMENTS[fDepartment.value];
@@ -251,9 +275,12 @@ document.addEventListener('click', async e => {
   if (!card) return;
 
   if (e.target.closest('.btn-delete')) {
-    showConfirm(T.confirmDelete, async () => {
-      const res = await apiFetch(`/api/tasks/${card.dataset.id}`, { method: 'DELETE' });
-      if (!res.ok) return;
+    showConfirm(LANG === 'ru' ? 'Перенести задачу в архив?' : 'Archive this task?', async () => {
+      const res = await apiFetch(`/api/tasks/${card.dataset.id}/archive`, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({version: Number(card.dataset.version)}),
+      }).catch(() => null);
+      if (!res?.ok) { showToast(T.taskSaveError, 'error'); return; }
       card.style.transition = 'opacity .15s, transform .15s';
       card.style.opacity    = '0';
       card.style.transform  = 'scale(.96)';
@@ -262,45 +289,36 @@ document.addEventListener('click', async e => {
     return;
   }
 
-  const task = extractCardData(card);
+  if (card.dataset.loading) return;
+  card.dataset.loading = '1';
+  let task;
+  try {
+    const response = await apiFetch(`/api/tasks/${card.dataset.id}`);
+    if (!response.ok) throw new Error();
+    task = await response.json();
+  } catch {
+    showToast(T.taskSaveError, 'error');
+    return;
+  } finally {
+    delete card.dataset.loading;
+  }
+  if (!card.isConnected || $('dialog[open]') || task.archived_at) return;
   $('.card-title', card).focus({preventScroll: true});
   if (!READONLY) {
-    openTaskModal(task);
+    openTaskModal({...task, sender: task.self_assigned ? '' : task.sender_name, tag_ids: task.tags.map(tag => tag.id)});
     return;
   }
   $('#task-details-title').textContent = task.title;
   $('#task-details-description').textContent = task.description || T.noDescription;
-  $('#task-details-status').textContent = $('.column-title', card.closest('.column')).textContent;
+  $('#task-details-status').textContent = task.col_name || '—';
   $('#task-details-priority').textContent = T.prio[task.priority];
   $('#task-details-deadline').textContent = task.deadline ? fmtDeadline(task.deadline) : T.noDeadline;
-  const tags = $$('.card-tags-row .tag-badge', card);
+  const tags = task.tags.map(tag => Object.assign(document.createElement('span'), {className: 'tag-badge', textContent: tag.name}));
   $('#task-details-tags-row').hidden = !tags.length;
-  $('#task-details-tags').replaceChildren(...tags.map(tag => tag.cloneNode(true)));
+  $('#task-details-tags').replaceChildren(...tags);
   taskDetails.showModal();
   taskDetails.scrollTop = 0;
 });
-
-function extractCardData(card) {
-  let tagIds = [];
-  try { tagIds = JSON.parse(card.dataset.tagIds || '[]'); } catch(e) {}
-  return {
-    id:          card.dataset.id,
-    title:       card.querySelector('.card-title')?.textContent.trim() || '',
-    description: card.querySelector('.card-desc')?.textContent.trim()  || '',
-    sender:      card.querySelector('.card-sender strong')?.textContent,
-    assignee_id: card.dataset.assigneeId || '',
-    column_id:   parseInt(card.dataset.colId),
-    tag_ids:     tagIds,
-    priority:    (() => {
-      const bar = card.querySelector('.card-prio-bar');
-      if (!bar) return 'medium';
-      if (bar.classList.contains('prio-high'))   return 'high';
-      if (bar.classList.contains('prio-low'))    return 'low';
-      return 'medium';
-    })(),
-    deadline:    card.dataset.deadline || '',  // ISO 'YYYY-MM-DD HH:MM'
-  };
-}
 
 /* ── Build card HTML ───────────────────────────────────────────────────────── */
 function buildCardHTML(task) {
@@ -325,7 +343,7 @@ function buildCardHTML(task) {
     : '';
 
   return `
-    <div class="card" data-id="${task.id}" data-col-id="${task.column_id}" data-tag-ids="${esc(JSON.stringify(tagIds))}" data-deadline="${esc(dl||'')}" data-assignee-id="${task.assignee_id ?? ''}" draggable="true">
+    <div class="card" data-id="${task.id}" data-version="${task.version}" data-col-id="${task.column_id}" data-tag-ids="${esc(JSON.stringify(tagIds))}" data-deadline="${esc(dl||'')}" data-assignee-id="${task.assignee_id ?? ''}" draggable="true">
       <div class="card-prio-bar prio-${esc(prio)}"></div>
       <div class="card-inner">
         ${tagsHTML}
@@ -340,7 +358,7 @@ function buildCardHTML(task) {
       </div>
       <div class="card-actions">
         <button class="card-action-btn btn-edit"><svg width="13" height="13" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4z"/></svg></button>
-        <button class="card-action-btn btn-delete"><svg width="13" height="13" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg></button>
+        ${task.can_archive ? `<button class="card-action-btn btn-delete" aria-label="${LANG === 'ru' ? 'В архив' : 'Archive'}"><svg width="13" height="13" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg></button>` : ''}
       </div>
     </div>`;
 }
@@ -361,7 +379,7 @@ function replaceCard(task) {
   const newCard = temp.firstElementChild;
   if (old.dataset.colId !== String(task.column_id) && targetList) {
     old.remove();
-    targetList.prepend(newCard);
+    targetList.append(newCard);
   } else {
     old.replaceWith(newCard);
   }
@@ -373,6 +391,7 @@ function replaceCard(task) {
 /* ── Drag & Drop ───────────────────────────────────────────────────────────── */
 let draggedCard = null;
 let placeholder = null;
+let movingCard = false;
 
 function initDrag(card) {
   if (!card || card.dataset.dragging === '1') return;
@@ -384,6 +403,7 @@ function initDrag(card) {
 $$('.card[draggable="true"]').forEach(initDrag);
 
 function onDragStart(e) {
+  if (movingCard) { e.preventDefault(); return; }
   draggedCard = this;
   this.classList.add('dragging');
   e.dataTransfer.effectAllowed = 'move';
@@ -412,16 +432,30 @@ function initCardDrop(list) {
     if (!draggedCard) return;
     e.preventDefault();
     list.classList.remove('drag-over');
-    const newColId = parseInt(list.dataset.colId);
-    const taskId   = draggedCard.dataset.id;
-    list.insertBefore(draggedCard, placeholder?.parentElement === list ? placeholder : null);
+    const card = draggedCard;
+    const originalList = card.parentElement;
+    const originalNext = card.nextElementSibling === placeholder ? placeholder.nextElementSibling : card.nextElementSibling;
+    const previousColumn = card.dataset.colId;
+    const newColId = Number(list.dataset.colId);
+    list.insertBefore(card, placeholder?.parentElement === list ? placeholder : null);
     placeholder?.remove();
-    draggedCard.dataset.colId = newColId;
-    await apiFetch(`/api/tasks/${taskId}`, {
-      method: 'PATCH', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ column_id: newColId }),
-    });
-    updateCounts();
+    card.dataset.colId = newColId;
+    movingCard = true;
+    try {
+      const response = await apiFetch(`/api/tasks/${card.dataset.id}/move`, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({column_id: newColId, before_id: Number(card.nextElementSibling?.dataset.id) || null, version: Number(card.dataset.version)}),
+      });
+      if (!response.ok) throw new Error();
+      card.dataset.version = (await response.json()).version;
+      updateCounts();
+    } catch {
+      originalList.insertBefore(card, originalNext?.parentElement === originalList ? originalNext : null);
+      card.dataset.colId = previousColumn;
+      showToast(T.taskSaveError, 'error');
+    } finally {
+      movingCard = false;
+    }
   });
 }
 
@@ -596,7 +630,7 @@ $('#col-modal-save')?.addEventListener('click', async () => {
   const id   = colModalId.value;
   const name = colNameInput.value.trim();
   if (!name) return;
-  const res = await apiFetch(`/api/columns/${id}`, {
+  const res = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/columns/${id}`, {
     method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name }),
   });
   if (!res.ok) return;
@@ -632,7 +666,7 @@ document.addEventListener('click', async e => {
     if (savingColumnOrder || columnDrag) return;
     savingColumnOrder = true;
     try {
-      const res = await apiFetch(`/api/columns/${id}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/columns/${id}`, { method: 'DELETE' });
       if (!res.ok) { showToast((await res.json()).error, 'error'); return; }
       const col = $(`#column-${id}`);
       if (col) col.remove();

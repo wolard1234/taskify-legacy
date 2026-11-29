@@ -50,7 +50,7 @@ class TaskRoutingTests(TestCase):
         with self.assertRaises(db.InvalidAssignee):
             db.add_task(owner, self.target, None, "New assignment", assignee_id=worker)
         self.sign_in("owner")
-        self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"description": "Updated"}).json["assignee_id"], worker)
+        self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"description": "Updated", "version": 1}).json["assignee_id"], worker)
         self.notify.assert_not_called()
 
     def test_department_goes_to_lead_and_lead_can_delegate(self):
@@ -67,7 +67,7 @@ class TaskRoutingTests(TestCase):
         self.assertIn("От @sender", self.notify.call_args.args[1])
 
         self.sign_in("lead")
-        response = self.client.patch(f"/api/tasks/{task['id']}", json={"assignee_id": self.users["worker"]})
+        response = self.client.patch(f"/api/tasks/{task['id']}", json={"assignee_id": self.users["worker"], "version": 1})
         self.assertEqual(response.status_code, 200)
         self.assertIn("От @lead", self.notify.call_args.args[1])
         self.assertEqual([t["id"] for t in db.get_all_tasks_for_user(self.users["worker"])], [task["id"]])
@@ -143,15 +143,15 @@ class TaskRoutingTests(TestCase):
         self.assertEqual(task["assignee_id"], employee)
         self.assertEqual(db.get_task(task["id"], employee)["id"], task["id"])
         next_column = db.get_columns(self.target)[1]["id"]
-        self.assertTrue(db.move_task(task["id"], employee, next_column))
+        self.assertTrue(db.move_task(task["id"], employee, next_column, version=task["version"]))
 
         self.sign_in("newemployee")
         self.assertEqual(self.client.get(f"/api/boards/{self.target}/columns").status_code, 404)
-        self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"title": "No web access"}).status_code, 404)
+        self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"title": "No web access", "version": 1}).status_code, 404)
         self.assertEqual(db.get_departments(owner, employee), {})
 
         self.sign_in("lead")
-        response = self.client.patch(f"/api/tasks/{task['id']}", json={"assignee_id": no_username})
+        response = self.client.patch(f"/api/tasks/{task['id']}", json={"assignee_id": no_username, "version": 2})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["assignee_id"], no_username)
         page = self.client.get(f"/?board_id={self.target}").get_data(as_text=True)

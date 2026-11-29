@@ -111,9 +111,9 @@ class OrganizationTests(TestCase):
         self.assertEqual(len(self.client.get("/api/department-reports").json), 4)
         self.assertEqual(self.client.get(f"/api/tasks/{task['id']}").status_code, 404)
         sign_in(self.client, lead)
-        self.assertEqual(self.client.patch(f"/api/tasks/{other['id']}", json={"assignee_id": analyst}).status_code, 404)
-        self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"assignee_id": operator}).status_code, 400)
-        self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"assignee_id": analyst}).json["assignee_id"], analyst)
+        self.assertEqual(self.client.patch(f"/api/tasks/{other['id']}", json={"assignee_id": analyst, "version": 1}).status_code, 404)
+        self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"assignee_id": operator, "version": 1}).status_code, 400)
+        self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"assignee_id": analyst, "version": 1}).json["assignee_id"], analyst)
 
     def test_cli_readmission_does_not_restore_revoked_admin_privilege(self):
         self.assertEqual(self.save_employee("applicant", "disabled", role="admin").status_code, 200)
@@ -140,7 +140,7 @@ class OrganizationTests(TestCase):
         reader = app.test_client()
         sign_in(reader, analyst)
         self.assertEqual(reader.get(f"/?board_id={public}").status_code, 200)
-        self.assertEqual(reader.patch(f"/api/tasks/{task['id']}", json={"title": "Запрещено"}).status_code, 404)
+        self.assertEqual(reader.patch(f"/api/tasks/{task['id']}", json={"title": "Запрещено", "version": 1}).status_code, 404)
         self.assertEqual(reader.post(f"/api/boards/{public}/columns", json={"name": "Запрещено"}).status_code, 404)
         self.assertEqual(self.client.post(f"/api/boards/{private}/members", json={"user_id": analyst, "role": "editor"}).status_code, 201)
         db.get_or_create_user(9008, "renamed")
