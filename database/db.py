@@ -1,9 +1,10 @@
 import sqlite3
-import os
 import uuid
+import os
 import json
 from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 
 DB_PATH = os.getenv("TASKIFY_DB_PATH") or os.path.join(os.path.dirname(__file__), "taskify.db")
 
@@ -24,169 +25,11 @@ STATUS_KEYS = {
 }
 
 
-def get_connection():
-    conn = sqlite3.connect(DB_PATH)
+def get_connection(*, mode="rw"):
+    conn = sqlite3.connect(f"{Path(DB_PATH).absolute().as_uri()}?mode={mode}", uri=True, timeout=3)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
-
-
-def init_db():
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            telegram_id INTEGER UNIQUE,
-            username    TEXT,
-            full_name   TEXT NOT NULL DEFAULT '',
-            department_id INTEGER REFERENCES boards(id) ON DELETE SET NULL,
-            created_at  TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-
-        CREATE TABLE IF NOT EXISTS boards (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            name        TEXT NOT NULL DEFAULT 'My Board',
-            color       TEXT NOT NULL DEFAULT '#5b6af0',
-            position    INTEGER NOT NULL DEFAULT 0,
-            share_token TEXT DEFAULT NULL,
-            department_lead_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-            created_at  TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-
-        CREATE TABLE IF NOT EXISTS board_members (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            board_id   INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
-            user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            role       TEXT NOT NULL DEFAULT 'editor',
-            department_staff INTEGER NOT NULL DEFAULT 0,
-            added_at   TEXT NOT NULL DEFAULT (datetime('now')),
-            UNIQUE(board_id, user_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS columns (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            board_id   INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
-            key        TEXT NOT NULL,
-            name       TEXT NOT NULL,
-            position   INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-
-        CREATE TABLE IF NOT EXISTS column_templates (
-            id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            name         TEXT NOT NULL COLLATE NOCASE,
-            columns_json TEXT NOT NULL,
-            UNIQUE(user_id, name)
-        );
-
-        CREATE TABLE IF NOT EXISTS tags (
-            id      INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            name    TEXT NOT NULL,
-            color   TEXT NOT NULL DEFAULT '#5b6af0'
-        );
-
-        CREATE TABLE IF NOT EXISTS tasks (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            assignee_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-            assigned_by_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-            board_id    INTEGER REFERENCES boards(id) ON DELETE CASCADE,
-            column_id   INTEGER REFERENCES columns(id) ON DELETE SET NULL,
-            tag_id      INTEGER REFERENCES tags(id) ON DELETE SET NULL,
-            title       TEXT NOT NULL,
-            description TEXT NOT NULL DEFAULT '',
-            priority    TEXT NOT NULL DEFAULT 'medium',
-            deadline    TEXT,
-            position    INTEGER NOT NULL DEFAULT 0,
-            created_at  TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-
-        CREATE TABLE IF NOT EXISTS task_tags (
-            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-            tag_id  INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-            PRIMARY KEY (task_id, tag_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS telegram_chats (
-            chat_id INTEGER PRIMARY KEY,
-            last_message_id INTEGER NOT NULL
-        );
-    """)
-    conn.commit()
-    conn.close()
-    _migrate()
-
-
-def _migrate():
-    """Non-destructive migration: add missing columns/tables if upgrading old DB."""
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("BEGIN IMMEDIATE")
-    # check if boards table exists
-    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='boards'")
-    if not cur.fetchone():
-        conn.close()
-        return  # fresh DB, nothing to migrate
-    user_cols = {row["name"] for row in cur.execute("PRAGMA table_info(users)")}
-    if "full_name" not in user_cols:
-        cur.execute("ALTER TABLE users ADD COLUMN full_name TEXT NOT NULL DEFAULT ''")
-    if "department_id" not in user_cols:
-        cur.execute("ALTER TABLE users ADD COLUMN department_id INTEGER REFERENCES boards(id) ON DELETE SET NULL")
-    # check if tasks has board_id
-    cur.execute("PRAGMA table_info(tasks)")
-    cols = {row["name"] for row in cur.fetchall()}
-    if "board_id" not in cols:
-        cur.execute("ALTER TABLE tasks ADD COLUMN board_id INTEGER REFERENCES boards(id) ON DELETE CASCADE")
-    if "column_id" not in cols:
-        cur.execute("ALTER TABLE tasks ADD COLUMN column_id INTEGER REFERENCES columns(id) ON DELETE SET NULL")
-    if "tag_id" not in cols:
-        cur.execute("ALTER TABLE tasks ADD COLUMN tag_id INTEGER REFERENCES tags(id) ON DELETE SET NULL")
-    if "assignee_id" not in cols:
-        cur.execute("ALTER TABLE tasks ADD COLUMN assignee_id INTEGER REFERENCES users(id) ON DELETE SET NULL")
-    if "assigned_by_id" not in cols:
-        cur.execute("ALTER TABLE tasks ADD COLUMN assigned_by_id INTEGER REFERENCES users(id) ON DELETE SET NULL")
-    # ensure task_tags junction table exists
-    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='task_tags'")
-    if not cur.fetchone():
-        cur.execute("""CREATE TABLE IF NOT EXISTS task_tags (
-            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-            tag_id  INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-            PRIMARY KEY (task_id, tag_id)
-        )""")
-        # migrate old tag_id data into junction table
-        cur.execute("SELECT id, tag_id FROM tasks WHERE tag_id IS NOT NULL")
-        for row in cur.fetchall():
-            cur.execute(
-                "INSERT OR IGNORE INTO task_tags (task_id, tag_id) VALUES (?, ?)",
-                (row["id"], row["tag_id"]),
-            )
-    # boards: add share_token column if missing
-    cur.execute("PRAGMA table_info(boards)")
-    board_cols = {row["name"] for row in cur.fetchall()}
-    if "share_token" not in board_cols:
-        cur.execute("ALTER TABLE boards ADD COLUMN share_token TEXT DEFAULT NULL")
-    if "department_lead_id" not in board_cols:
-        cur.execute("ALTER TABLE boards ADD COLUMN department_lead_id INTEGER REFERENCES users(id) ON DELETE SET NULL")
-    # board_members table
-    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='board_members'")
-    if not cur.fetchone():
-        cur.execute("""CREATE TABLE IF NOT EXISTS board_members (
-            id       INTEGER PRIMARY KEY AUTOINCREMENT,
-            board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
-            user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            role     TEXT NOT NULL DEFAULT 'editor',
-            added_at TEXT NOT NULL DEFAULT (datetime('now')),
-             UNIQUE(board_id, user_id)
-        )""")
-    if not any(row["name"] == "department_staff" for row in cur.execute("PRAGMA table_info(board_members)")):
-        cur.execute("ALTER TABLE board_members ADD COLUMN department_staff INTEGER NOT NULL DEFAULT 0")
-    # remove old status column if present — NOT removing (safe fallback)
-    conn.commit()
-    conn.close()
 
 
 def record_telegram_message(chat_id: int, message_id: int):
@@ -210,20 +53,16 @@ def is_latest_telegram_message(chat_id: int, message_id: int) -> bool:
 # ── Users ─────────────────────────────────────────────────────────────────────
 
 def get_or_create_user(telegram_id: int, username: str = "") -> dict:
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,))
-    row = cur.fetchone()
-    if row is None:
-        cur.execute(
-            "INSERT INTO users (telegram_id, username) VALUES (?, ?)",
-            (telegram_id, username),
-        )
-        conn.commit()
-        cur.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,))
-        row = cur.fetchone()
-    conn.close()
-    return dict(row)
+    with closing(get_connection()) as conn, conn:
+        row = conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
+        if row is None:
+            conn.execute("INSERT INTO users (telegram_id, username) VALUES (?, ?) ON CONFLICT(telegram_id) DO NOTHING",
+                         (telegram_id, username))
+        elif username != row["username"]:
+            conn.execute("UPDATE users SET username = ? WHERE telegram_id = ?", (username, telegram_id))
+        else:
+            return dict(row)
+        return dict(conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone())
 
 
 def get_user_by_id(user_id: int) -> dict | None:
@@ -235,20 +74,11 @@ def get_user_by_id(user_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-def get_all_users() -> list[dict]:
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM users ORDER BY created_at DESC")
-    rows = cur.fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
-
-
 def register_user(user_id: int, department_id: int, full_name: str) -> bool:
     with closing(get_connection()) as conn, conn:
         result = conn.execute(
             """UPDATE users SET department_id = ?, full_name = ?
-               WHERE id = ? AND (full_name = '' OR department_id IS NULL)
+               WHERE id = ? AND admission_status = 'pending' AND (full_name = '' OR department_id IS NULL)
                  AND EXISTS (SELECT 1 FROM boards WHERE id = ? AND department_lead_id IS NOT NULL)""",
             (department_id, full_name, user_id, department_id),
         )
@@ -339,38 +169,6 @@ def get_or_create_default_board(user_id: int) -> dict:
     return add_board(user_id, "Мои задачи")
 
 
-# ── Board Sharing ─────────────────────────────────────────────────────────────
-
-def toggle_share_token(board_id: int, user_id: int, enable: bool) -> str | None:
-    """Enable or disable public share link. Returns share_token or None."""
-    conn = get_connection()
-    cur = conn.cursor()
-    if enable:
-        token = uuid.uuid4().hex[:12]
-        cur.execute(
-            "UPDATE boards SET share_token = ? WHERE id = ? AND user_id = ?",
-            (token, board_id, user_id),
-        )
-    else:
-        token = None
-        cur.execute(
-            "UPDATE boards SET share_token = NULL WHERE id = ? AND user_id = ?",
-            (board_id, user_id),
-        )
-    conn.commit()
-    conn.close()
-    return token
-
-
-def get_board_by_share_token(token: str) -> dict | None:
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM boards WHERE share_token = ?", (token,))
-    row = cur.fetchone()
-    conn.close()
-    return dict(row) if row else None
-
-
 # ── Board Members ─────────────────────────────────────────────────────────────
 
 def get_board_members(board_id: int) -> list[dict]:
@@ -398,12 +196,12 @@ def add_board_member(board_id: int, username: str) -> dict | None:
     if not clean:
         conn.close()
         return None
-    cur.execute("SELECT id FROM users WHERE username = ? COLLATE NOCASE", (clean,))
-    row = cur.fetchone()
-    if not row:
+    cur.execute("SELECT id FROM users WHERE username = ? COLLATE NOCASE AND admission_status = 'active' LIMIT 2", (clean,))
+    rows = cur.fetchall()
+    if len(rows) != 1:
         conn.close()
         return None
-    target_user_id = row["id"]
+    target_user_id = rows[0]["id"]
     # check not already owner
     cur.execute("SELECT user_id FROM boards WHERE id = ?", (board_id,))
     board_row = cur.fetchone()
@@ -490,7 +288,7 @@ def _board_has_editor(conn, board_id, user_id):
 BOARD_RECIPIENTS = """
     SELECT id AS board_id, user_id, 0 AS manual_staff, 0 AS registered_staff FROM boards
     UNION ALL SELECT board_id, user_id, department_staff, 0 FROM board_members
-    UNION ALL SELECT department_id, id, 0, 1 FROM users WHERE department_id IS NOT NULL AND full_name <> ''
+    UNION ALL SELECT department_id, id, 0, 1 FROM users WHERE department_id IS NOT NULL
 """
 
 
@@ -503,7 +301,7 @@ def get_board_assignees(board_id: int) -> dict[int, str]:
         return {row["user_id"]: _assignee_label(row) for row in conn.execute(
             f"""SELECT DISTINCT r.user_id, u.username, u.full_name
                 FROM ({BOARD_RECIPIENTS}) r JOIN users u ON u.id = r.user_id
-                WHERE r.board_id = ?""", (board_id,),
+                WHERE r.board_id = ? AND u.admission_status = 'active'""", (board_id,),
         )}
 
 
@@ -529,7 +327,7 @@ def _departments(conn, owner_id, viewer_id):
                    (r.user_id = b.department_lead_id OR r.manual_staff) AS configured_staff
             FROM boards b JOIN ({BOARD_RECIPIENTS}) r ON r.board_id = b.id
             JOIN users u ON u.id = r.user_id
-            WHERE b.user_id = ? AND b.department_lead_id IS NOT NULL
+            WHERE b.user_id = ? AND b.department_lead_id IS NOT NULL AND u.admission_status = 'active'
               AND (r.user_id = b.department_lead_id OR r.manual_staff OR r.registered_staff)
             ORDER BY b.position, b.id, u.username, u.id""", (owner_id,),
     ):
@@ -877,7 +675,8 @@ def _check_assignee(conn, board_id, assignee_id):
         type(assignee_id) is not int
         or not 0 < assignee_id <= 2**63 - 1
         or conn.execute(
-            f"SELECT 1 FROM ({BOARD_RECIPIENTS}) WHERE board_id = ? AND user_id = ? LIMIT 1",
+            f"""SELECT 1 FROM ({BOARD_RECIPIENTS}) r JOIN users u ON r.user_id = u.id
+                WHERE r.board_id = ? AND r.user_id = ? AND u.admission_status = 'active' LIMIT 1""",
             (board_id, assignee_id),
         ).fetchone() is None
     ):
@@ -905,12 +704,12 @@ def add_task(
         if department_id is not None:
             owner_id = conn.execute("SELECT user_id FROM boards WHERE id = ?", (board_id,)).fetchone()["user_id"]
             department = _departments(conn, owner_id, user_id).get(department_id)
-            if department is None or (assignee_id is not None and (
-                type(assignee_id) is not int or assignee_id not in department["staff"]
-            )):
+            if department is None:
+                raise InvalidDepartment("Department or assignee unavailable")
+            assignee_id = department["lead_id"] if assignee_id is None else assignee_id
+            if type(assignee_id) is not int or assignee_id not in department["staff"]:
                 raise InvalidDepartment("Department or assignee unavailable")
             board_id = department_id
-            assignee_id = department["lead_id"] if assignee_id is None else assignee_id
             column_id = None
         else:
             _check_assignee(conn, board_id, assignee_id)
@@ -1091,7 +890,7 @@ def get_upcoming_deadlines(hours: int = 24) -> list[dict]:
            FROM tasks t
            JOIN users u ON COALESCE(t.assignee_id, t.user_id) = u.id
            LEFT JOIN columns c ON c.id = t.column_id
-           WHERE t.deadline IS NOT NULL
+            WHERE t.deadline IS NOT NULL AND u.admission_status = 'active'
              AND (c.key IS NULL OR c.key != 'done')
              AND t.deadline > ?
              AND t.deadline <= ?
@@ -1112,7 +911,7 @@ def get_all_active_tasks_for_digest() -> list[dict]:
            FROM tasks t
            JOIN users u ON COALESCE(t.assignee_id, t.user_id) = u.id
            JOIN columns c ON t.column_id = c.id
-           WHERE c.key != 'done'
+            WHERE c.key != 'done' AND u.admission_status = 'active'
            ORDER BY u.telegram_id, t.priority DESC, t.deadline ASC""",
     )
     rows = cur.fetchall()

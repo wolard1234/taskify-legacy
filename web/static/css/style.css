@@ -739,8 +739,9 @@ ul, ol { list-style: none; }
 .lang-btn.active { background: rgba(255,255,255,.12); color: #fff; }
 
 /* ── Auth page lang toggle (different context) ────────────────────────────── */
-.auth-lang .lang-btn { color: rgba(255,255,255,.5); }
-.auth-lang .lang-btn.active { background: rgba(255,255,255,.18); color: #fff; }
+.auth-telegram { display: inline-flex; }
+.auth-lang .lang-btn { color: var(--text-2); }
+.auth-lang .lang-btn.active { background: var(--board-bg); color: var(--text); }
 
 /* ════════════════════════════════════════════════════════════════════════════
    RESPONSIVE — MOBILE / TABLET

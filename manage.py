@@ -1,0 +1,66 @@
+import argparse
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from time import time
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from database.access import set_admission
+from database.backup import backup, restore
+from database.db import get_connection
+from database.migrations import migrate, require_schema
+from settings import HEARTBEAT
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Database and access operations")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("migrate").add_argument("--dry-run", action="store_true")
+    admissions = commands.add_parser("admissions")
+    admissions.add_argument("--status", choices=("pending", "active", "disabled"), default="pending")
+    for command in ("approve", "disable", "approve-admin"):
+        admission = commands.add_parser(command)
+        admission.add_argument("telegram_id", type=int)
+        if command == "approve":
+            admission.add_argument("--department-id", type=int, required=True)
+    snapshot = commands.add_parser("backup")
+    snapshot.add_argument("destination", type=Path)
+    snapshot.add_argument("--attachments", type=Path, required=True)
+    snapshot.add_argument("--writers-stopped", action="store_true", required=True)
+    recover = commands.add_parser("restore")
+    recover.add_argument("source", type=Path)
+    recover.add_argument("destination", type=Path)
+    commands.add_parser("bot-health")
+    args = parser.parse_args()
+    try:
+        if args.command == "migrate":
+            print(json.dumps(migrate(dry_run=args.dry_run)))
+        elif args.command == "backup":
+            backup(args.destination, args.attachments)
+        elif args.command == "restore":
+            restore(args.source, args.destination)
+        else:
+            require_schema()
+            if args.command == "bot-health":
+                if not HEARTBEAT.exists() or not 0 <= time() - HEARTBEAT.stat().st_mtime < 90:
+                    raise RuntimeError("No recent successful Telegram poll")
+            elif args.command == "admissions":
+                with closing(get_connection()) as conn:
+                    for row in conn.execute("""SELECT telegram_id, username, full_name, department_id, is_admin
+                        FROM users WHERE admission_status = ? AND telegram_id > 0 ORDER BY id""", (args.status,)):
+                        print(json.dumps(dict(row), ensure_ascii=False))
+            elif not set_admission(args.telegram_id, "disabled" if args.command == "disable" else "active",
+                                   admin=args.command == "approve-admin", department_id=getattr(args, "department_id", None)):
+                raise ValueError("Employee record not found")
+    except (RuntimeError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+    except (OSError, sqlite3.Error) as error:
+        parser.exit(1, f"Operation failed: {type(error).__name__}\n")
+
+
+if __name__ == "__main__":
+    main()

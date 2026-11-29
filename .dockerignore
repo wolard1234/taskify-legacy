@@ -7,4 +7,6 @@ env/
 **/*.py[cod]
 **/*.db*
 **/*.sqlite3*
+**/*.sqlite*
+**/*.poll.lock
 docs/

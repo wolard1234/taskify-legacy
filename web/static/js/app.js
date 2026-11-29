@@ -1,6 +1,11 @@
 /* ── Helpers ───────────────────────────────────────────────────────────────── */
 const $ = (sel, ctx = document) => ctx.querySelector(sel);
 const $$ = (sel, ctx = document) => [...ctx.querySelectorAll(sel)];
+function apiFetch(path, options) {
+  const headers = new Headers(options.headers);
+  headers.set('X-CSRF-Token', $('meta[name="csrf-token"]').content);
+  return fetch(path, { ...options, headers });
+}
 const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 
 /* ── Custom confirm dialog ─────────────────────────────────────────────────── */
@@ -202,7 +207,7 @@ $('#task-form')?.addEventListener('submit', async event => {
 
   saveTaskBtn.disabled = true;
   try {
-    const res = await fetch(editing ? `/api/tasks/${fId.value}` : '/api/tasks', {
+    const res = await apiFetch(editing ? `/api/tasks/${fId.value}` : '/api/tasks', {
       method: editing ? 'PATCH' : 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify(body),
@@ -243,7 +248,7 @@ document.addEventListener('click', async e => {
 
   if (e.target.closest('.btn-delete')) {
     showConfirm(T.confirmDelete, async () => {
-      const res = await fetch(`/api/tasks/${card.dataset.id}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/tasks/${card.dataset.id}`, { method: 'DELETE' });
       if (!res.ok) return;
       card.style.transition = 'opacity .15s, transform .15s';
       card.style.opacity    = '0';
@@ -408,7 +413,7 @@ function initCardDrop(list) {
     list.insertBefore(draggedCard, placeholder?.parentElement === list ? placeholder : null);
     placeholder?.remove();
     draggedCard.dataset.colId = newColId;
-    await fetch(`/api/tasks/${taskId}`, {
+    await apiFetch(`/api/tasks/${taskId}`, {
       method: 'PATCH', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ column_id: newColId }),
     });
@@ -448,7 +453,7 @@ async function saveColumnMove(column, before) {
 
   savingColumnOrder = true;
   try {
-    const response = await fetch(`/api/boards/${ACTIVE_BOARD_ID}/columns/order`, {
+    const response = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/columns/order`, {
       method: 'PUT',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify({
@@ -587,7 +592,7 @@ $('#col-modal-save')?.addEventListener('click', async () => {
   const id   = colModalId.value;
   const name = colNameInput.value.trim();
   if (!name) return;
-  const res = await fetch(`/api/columns/${id}`, {
+  const res = await apiFetch(`/api/columns/${id}`, {
     method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name }),
   });
   if (!res.ok) return;
@@ -623,7 +628,7 @@ document.addEventListener('click', async e => {
     if (savingColumnOrder || columnDrag) return;
     savingColumnOrder = true;
     try {
-      const res = await fetch(`/api/columns/${id}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/columns/${id}`, { method: 'DELETE' });
       if (!res.ok) { showToast((await res.json()).error, 'error'); return; }
       const col = $(`#column-${id}`);
       if (col) col.remove();
@@ -663,7 +668,7 @@ async function createColumn(name) {
   if (savingColumnOrder || columnDrag) return;
   savingColumnOrder = true;
   try {
-    const res = await fetch(`/api/boards/${ACTIVE_BOARD_ID}/columns`, {
+    const res = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/columns`, {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name }),
     });
     if (!res.ok) return;
@@ -752,7 +757,7 @@ if (templateModal) {
     submit.disabled = true;
     select.disabled = true;
     try {
-      const response = await fetch(custom ? '/api/column-templates' : `/api/boards/${ACTIVE_BOARD_ID}/column-template`, {
+      const response = await apiFetch(custom ? '/api/column-templates' : `/api/boards/${ACTIVE_BOARD_ID}/column-template`, {
         method: custom ? 'POST' : 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body),
       });
       if (response.redirected) throw new Error();
@@ -838,14 +843,14 @@ $('#board-modal-save')?.addEventListener('click', async () => {
 
   if (id) {
     // update
-    await fetch(`/api/boards/${id}`, {
+    await apiFetch(`/api/boards/${id}`, {
       method: 'PATCH', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ name, color }),
     });
     // reload to reflect changes
     location.href = `/?board_id=${id}`;
   } else {
-    const res = await fetch('/api/boards', {
+    const res = await apiFetch('/api/boards', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ name, color, template_id: boardTemplate.value }),
     });
@@ -858,7 +863,7 @@ $('#board-modal-save')?.addEventListener('click', async () => {
 $('#board-delete-btn')?.addEventListener('click', async () => {
   showConfirm(T.confirmDelBoard, async () => {
     const id = boardModalId.value;
-    const res = await fetch(`/api/boards/${id}`, { method: 'DELETE' });
+    const res = await apiFetch(`/api/boards/${id}`, { method: 'DELETE' });
     if (!res.ok) { showToast((await res.json()).error, 'error'); return; }
     location.href = '/';
   });
@@ -871,7 +876,7 @@ $('#tag-add-form')?.addEventListener('submit', async e => {
   const colorInput = $('#tag-color-input');
   const name = nameInput.value.trim();
   if (!name) return;
-  const res = await fetch('/api/tags', {
+  const res = await apiFetch('/api/tags', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ name, color: colorInput.value }),
   });
@@ -899,7 +904,7 @@ $('#sidebar-tags-list')?.addEventListener('click', async e => {
   if (btn) {
     e.stopPropagation();
     const id = parseInt(btn.dataset.id);
-    const res = await fetch(`/api/tags/${id}`, { method: 'DELETE' });
+    const res = await apiFetch(`/api/tags/${id}`, { method: 'DELETE' });
     if (!res.ok) return;
     btn.closest('.tag-pill').remove();
     const idx = TAGS.findIndex(t => t.id === id);
@@ -984,9 +989,6 @@ addColNameInput?.addEventListener('keydown', e => {
 /* ── Share Modal ───────────────────────────────────────────────────────────── */
 if (typeof IS_OWNER !== 'undefined' && IS_OWNER && !READONLY) {
   const shareModal     = $('#share-modal');
-  const shareToggle    = $('#share-toggle');
-  const shareLinkRow   = $('#share-link-row');
-  const shareLinkInput = $('#share-link-input');
   const membersList    = $('#members-list');
   const departmentLead = $('#department-lead');
   const departmentStaff = $('#department-staff');
@@ -999,38 +1001,12 @@ if (typeof IS_OWNER !== 'undefined' && IS_OWNER && !READONLY) {
   $('#share-modal-done')?.addEventListener('click', closeShareModal);
   shareModal?.addEventListener('click', e => { if (e.target === shareModal) closeShareModal(); });
 
-  // toggle public link
-  shareToggle?.addEventListener('change', async () => {
-    const enable = shareToggle.checked;
-    const res = await fetch(`/api/boards/${ACTIVE_BOARD_ID}/share`, {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ enable }),
-    });
-    if (!res.ok) return;
-    const data = await res.json();
-    if (data.share_url) {
-      shareLinkInput.value = data.share_url;
-      shareLinkRow.style.display = '';
-    } else {
-      shareLinkInput.value = '';
-      shareLinkRow.style.display = 'none';
-    }
-  });
-
-  // copy link
-  $('#share-copy-btn')?.addEventListener('click', () => {
-    shareLinkInput.select();
-    navigator.clipboard.writeText(shareLinkInput.value).then(() => {
-      showToast(LANG === 'ru' ? 'Ссылка скопирована' : 'Link copied', 'success');
-    });
-  });
-
   // invite member
   $('#invite-btn')?.addEventListener('click', async () => {
     const input = $('#invite-username');
     const username = input.value.trim();
     if (!username) return;
-    const res = await fetch(`/api/boards/${ACTIVE_BOARD_ID}/members`, {
+    const res = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/members`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ username }),
     });
@@ -1059,7 +1035,7 @@ if (typeof IS_OWNER !== 'undefined' && IS_OWNER && !READONLY) {
     const btn = e.target.closest('.member-remove-btn');
     if (!btn) return;
     const userId = btn.dataset.userId;
-    const res = await fetch(`/api/boards/${ACTIVE_BOARD_ID}/members/${userId}`, { method: 'DELETE' });
+    const res = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/members/${userId}`, { method: 'DELETE' });
     if (!res.ok) return;
     location.reload();
   });
@@ -1070,7 +1046,7 @@ if (typeof IS_OWNER !== 'undefined' && IS_OWNER && !READONLY) {
     const button = event.submitter;
     button.disabled = true;
     try {
-      const response = await fetch(`/api/boards/${ACTIVE_BOARD_ID}/department`, {
+      const response = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/department`, {
         method: 'PUT', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({lead_id: departmentLead.value ? Number(departmentLead.value) : null, staff_ids: form.getAll('staff_ids').map(Number)}),
       });

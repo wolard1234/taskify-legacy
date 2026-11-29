@@ -2,30 +2,30 @@ import os
 import sys
 import json
 import logging
+import re
 from datetime import datetime
+from functools import wraps
+from hmac import compare_digest, digest
 from html import escape
+from secrets import token_urlsafe
+from sqlite3 import Error as DatabaseError
 from urllib.request import urlopen, Request
-from urllib.error import URLError
-from urllib.parse import urlencode
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from flask import (
     Flask, render_template, request, redirect,
-    url_for, session, jsonify,
+    url_for, session, jsonify, g,
 )
-from functools import wraps
-from dotenv import load_dotenv
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from bot.navigation import back_to_menu_kb
 from database.db import (
-    init_db, get_connection, record_telegram_message,
-    get_or_create_user, get_user_by_id, get_all_users,
+    record_telegram_message, get_user_by_id,
     # boards
     get_boards, get_board, add_board, update_board, delete_board,
     get_or_create_default_board,
     # sharing
-    toggle_share_token, get_board_by_share_token,
     get_board_members, add_board_member, remove_board_member,
     get_boards_shared_with_user, user_can_edit_board,
     get_board_assignees, get_departments, update_department, InvalidDepartment,
@@ -39,12 +39,25 @@ from database.db import (
     # stats
     get_board_stats,
 )
-
-load_dotenv()
+from database.access import redeem_challenge, resolve_session, revoke_session
+from database.migrations import require_schema
+from settings import web_origin
 
 app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET", "changeme")
-ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "admin")
+WEB_URL = web_origin()
+secure_cookie = WEB_URL.startswith("https://")
+app.config.update(
+    DEBUG=False,
+    SECRET_KEY=os.environ.get("FLASK_SECRET"),
+    SESSION_COOKIE_NAME="__Host-panel" if secure_cookie else "panel",
+    SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=secure_cookie,
+    SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_PATH="/",
+    MAX_CONTENT_LENGTH=1024 * 1024,
+)
+if proxy_hops := int(os.getenv("TRUSTED_PROXY_HOPS", "0")):
+    if proxy_hops < 0:
+        raise RuntimeError("TRUSTED_PROXY_HOPS must be nonnegative")
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=proxy_hops)
 
 
 def fmt_deadline(value):
@@ -75,14 +88,12 @@ BOARD_COLORS = [
 ]
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-BOT_USERNAME = (os.getenv("BOT_USERNAME") or "taskifyjobs_bot").lstrip("@")
-WEB_URL = os.getenv("WEB_URL", "http://localhost:5000").rstrip("/")
+BOT_USERNAME = os.getenv("BOT_USERNAME", "").lstrip("@")
 
 
 def notify_telegram(chat_id: int, text: str, reply_markup: dict = None):
     """Send a Telegram notification and remember its message ID for navigation."""
     if not BOT_TOKEN or not chat_id or chat_id == 0:
-        logging.warning("notify_telegram skipped: no BOT_TOKEN or chat_id=%s", chat_id)
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     menu_rows = back_to_menu_kb().model_dump(exclude_none=True)["inline_keyboard"]
@@ -96,15 +107,9 @@ def notify_telegram(chat_id: int, text: str, reply_markup: dict = None):
         with urlopen(req, timeout=5) as resp:
             message = json.load(resp)["result"]
             record_telegram_message(chat_id, message["message_id"])
-            logging.info("notify_telegram OK: chat_id=%s status=%s", chat_id, resp.status)
+            logging.info("telegram_delivery status=sent")
     except Exception as e:
-        body = ""
-        if hasattr(e, "read"):
-            try:
-                body = e.read().decode()
-            except Exception:
-                pass
-        logging.error("notify_telegram FAILED: chat_id=%s error=%s body=%s", chat_id, e, body)
+        logging.warning("telegram_delivery status=failed error_type=%s", type(e).__name__)
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
@@ -112,55 +117,94 @@ def notify_telegram(chat_id: int, text: str, reply_markup: dict = None):
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if "user_id" not in session:
-            return redirect(url_for("login"))
-        # guard against stale session after DB wipe
-        if get_user_by_id(session["user_id"]) is None:
-            session.clear()
-            return redirect(url_for("login"))
+        token = session.get("auth", "")
+        g.user = resolve_session(token) if token else None
+        if g.user is None:
+            if token:
+                lang = session.get("lang", "ru")
+                session.clear()
+                session["lang"] = lang
+            if request.path.startswith("/api/"):
+                return jsonify(error="Authentication required"), 401
+            path = _next_path(request.full_path)
+            return redirect(url_for("login", next=path) if path != "/" else url_for("login"))
+        if request.method not in ("GET", "HEAD", "OPTIONS") and not _valid_csrf():
+            return jsonify(error="Invalid CSRF token"), 403
         return f(*args, **kwargs)
     return decorated
 
 
 def get_current_user():
-    return get_user_by_id(session["user_id"])
+    return g.user
+
+
+def _valid_csrf():
+    expected = session.get("csrf")
+    supplied = request.headers.get("X-CSRF-Token") or request.form.get("csrf", "")
+    return bool(expected and supplied.isascii() and compare_digest(expected, supplied))
+
+
+def _next_path(value):
+    return value if re.fullmatch(r"/\?board_id=[1-9][0-9]{0,17}", value) else "/"
+
+
+@app.after_request
+def protect_private_responses(response):
+    if request.endpoint != "static":
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@app.get("/health/ready")
+def readiness():
+    try:
+        require_schema()
+    except (DatabaseError, RuntimeError):
+        app.logger.warning("web_readiness status=failed component=database")
+        return jsonify(status="unavailable"), 503
+    return jsonify(status="ready")
 
 
 @app.route("/login")
 def login():
     lang = session.get("lang", "ru")
-    token = request.args.get("token", "")
-    next_url = request.args.get("next", "")
-    error = None
-    if token:
-        if token.isdigit():
-            conn = get_connection()
-            cur = conn.cursor()
-            cur.execute("SELECT * FROM users WHERE telegram_id = ?", (int(token),))
-            row = cur.fetchone()
-            conn.close()
-            if row:
-                session["user_id"] = dict(row)["id"]
-                return redirect(next_url or url_for("board"))
-        error = "Неверный токен. / Invalid token."
-    return render_template("login.html", error=error, lang=lang, bot_username=BOT_USERNAME)
+    next_path = _next_path(request.args.get("next", ""))
+    board_id = next_path.removeprefix("/?board_id=") if next_path != "/" else ""
+    bot_link = f"https://t.me/{BOT_USERNAME}" if re.fullmatch(r"[A-Za-z0-9_]+", BOT_USERNAME) else ""
+    if bot_link and board_id:
+        bot_link += f"?start=web_board_{board_id}"
+    csrf = session.setdefault("csrf", token_urlsafe(32))
+    return render_template("login.html", lang=lang, bot_link=bot_link, csrf=csrf,
+                           next_path=next_path, invalid=bool(request.args.get("token") or request.args.get("invalid")))
 
 
-@app.route("/logout")
-def logout():
+@app.post("/auth/redeem")
+def auth_redeem():
+    if not _valid_csrf():
+        return jsonify(error="Invalid CSRF token"), 403
+    peer = digest(app.secret_key.encode(), (request.remote_addr or "unknown").encode(), "sha256").hex()
+    try:
+        result = redeem_challenge(request.form.get("challenge", ""), peer)
+    except OverflowError:
+        return jsonify(error="Too many sign-in attempts / Слишком много попыток входа"), 429, {"Retry-After": "300"}
+    if result is None:
+        return redirect(url_for("login", invalid=1), code=303)
+    auth, next_path = result
+    if previous := session.get("auth"):
+        revoke_session(previous)
+    lang = session.get("lang", "ru")
     session.clear()
-    return redirect(url_for("login"))
+    session.update(auth=auth, csrf=token_urlsafe(32), lang=lang)
+    return redirect(_next_path(next_path), code=303)
 
 
-@app.route("/dev-login")
-def dev_login():
-    dev_login_enabled = os.getenv("TASKIFY_DEV_LOGIN", os.getenv("FLASK_DEBUG", "false"))
-    if dev_login_enabled.lower() != "true":
-        return "Not available", 403
-    init_db()
-    user = get_or_create_user(telegram_id=0, username="dev_user")
-    session["user_id"] = user["id"]
-    return redirect(url_for("board"))
+@app.post("/logout")
+@login_required
+def logout():
+    revoke_session(session["auth"])
+    session.clear()
+    return redirect(url_for("login"), code=303)
 
 
 # ── Board (Kanban) ────────────────────────────────────────────────────────────
@@ -172,10 +216,14 @@ def board():
     lang = session.get("lang", "ru")
 
     # resolve active board
-    board_id = request.args.get("board_id", type=int) or session.get("active_board_id")
+    requested_board = request.args.get("board_id", type=int)
+    board_id = requested_board or session.get("active_board_id")
     boards = get_boards(user["id"])
     shared_boards = get_boards_shared_with_user(user["id"])
     all_boards = boards + shared_boards
+
+    if requested_board is not None and not any(b["id"] == requested_board for b in all_boards):
+        return "Board not found", 404
 
     if not all_boards:
         active_board = get_or_create_default_board(user["id"])
@@ -228,8 +276,11 @@ def board():
 def set_lang(lang):
     if lang in ("ru", "en"):
         session["lang"] = lang
-    next_url = request.args.get("next") or request.referrer or url_for("board")
-    return redirect(next_url)
+    next_url = request.args.get("next", "")
+    if next_url == "/login":
+        path = _next_path(request.args.get("return_to", ""))
+        return redirect(url_for("login", next=path) if path != "/" else url_for("login"))
+    return redirect(_next_path(next_url))
 
 
 # ── Board API ─────────────────────────────────────────────────────────────────
@@ -314,7 +365,7 @@ def api_save_column_template():
         return jsonify({"error": "invalid_template"}), 400
     if name.casefold() == "agile":
         return jsonify({"error": "template_name_taken"}), 409
-    template_id = save_column_template(session["user_id"], name, columns)
+    template_id = save_column_template(g.user["id"], name, columns)
     if template_id is None:
         return jsonify({"error": "template_name_taken"}), 409
     return jsonify({"id": str(template_id), "name": name, "columns": columns}), 201
@@ -326,7 +377,7 @@ def api_apply_column_template(board_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not isinstance(data.get("template_id"), str):
         return jsonify({"error": "invalid_template"}), 400
-    user_id = session["user_id"]
+    user_id = g.user["id"]
     template = get_column_templates(user_id, session.get("lang", "ru")).get(data["template_id"])
     if template is None:
         return jsonify({"error": "template_not_found"}), 404
@@ -377,7 +428,7 @@ def api_reorder_columns(board_id):
         return jsonify({"error": "Invalid column order"}), 400
 
     try:
-        saved = reorder_columns(board_id, session["user_id"], previous_ids, column_ids)
+        saved = reorder_columns(board_id, g.user["id"], previous_ids, column_ids)
     except PermissionError:
         return jsonify({"error": "Forbidden"}), 403
     if not saved:
@@ -423,7 +474,7 @@ def notify_task_assignee(task, actor, previous_assignee=None):
     if assignee_id is None or assignee_id in (actor["id"], previous_assignee):
         return
     assignee = get_user_by_id(assignee_id)
-    if assignee and assignee["telegram_id"]:
+    if assignee and assignee["admission_status"] == "active" and assignee["telegram_id"]:
         actor_name = f"@{actor['username']}" if actor["username"] else f"пользователя #{actor['id']}"
         notify_telegram(
             assignee["telegram_id"],
@@ -561,64 +612,12 @@ def api_update_department(board_id):
     ):
         return jsonify({"error": "Invalid department"}), 400
     try:
-        saved = update_department(board_id, session["user_id"], lead_id, set(staff_ids))
+        saved = update_department(board_id, g.user["id"], lead_id, set(staff_ids))
     except InvalidDepartment as error:
         return jsonify({"error": "Выберите участников этой доски" if session.get("lang", "ru") == "ru" else str(error)}), 400
     if not saved:
         return jsonify({"error": "Forbidden"}), 403
     return jsonify({"ok": True})
-
-
-@app.route("/api/boards/<int:board_id>/share", methods=["POST"])
-@login_required
-def api_toggle_share(board_id):
-    """Toggle public share link on/off. Body: { enable: true/false }"""
-    user = get_current_user()
-    b = get_board(board_id, user["id"])
-    if not b or b["user_id"] != user["id"]:
-        return jsonify({"error": "Forbidden"}), 403
-    data = request.get_json(silent=True) or {}
-    enable = bool(data.get("enable", True))
-    token = toggle_share_token(board_id, user["id"], enable)
-    share_url = f"{request.host_url}shared/{token}" if token else None
-    return jsonify({"share_token": token, "share_url": share_url})
-
-
-@app.route("/shared/<token>")
-def shared_board(token):
-    """Public read-only board view."""
-    board_data = get_board_by_share_token(token)
-    if not board_data:
-        return "Board not found or sharing disabled.", 404
-    lang = session.get("lang", "ru")
-    columns = get_columns(board_data["id"])
-    columns_data = []
-    for col in columns:
-        tasks = get_tasks_by_column(board_data["id"], col["id"])
-        for task in tasks:
-            task.pop("assignee_id", None)
-            task.pop("assigned_by_id", None)
-            task.pop("sender_name", None)
-        columns_data.append({**col, "tasks": tasks})
-    tags = get_tags(board_data["user_id"])
-    stats = get_board_stats(board_data["id"])
-    return render_template(
-        "board.html",
-        user=None,
-        boards=[],
-        shared_boards=[],
-        active_board=board_data,
-        is_owner=False,
-        columns=columns_data,
-        tags=tags,
-        stats=stats,
-        members=[],
-        lang=lang,
-        priority_labels=PRIORITY_LABELS,
-        board_colors=BOARD_COLORS,
-        now=datetime.now().strftime("%Y-%m-%d %H:%M"),
-        readonly=True,
-    )
 
 
 @app.route("/api/boards/<int:board_id>/members", methods=["GET"])
@@ -648,31 +647,27 @@ def api_add_member(board_id):
         err_msg = "Пользователь не найден или уже участник" if "ru" in session.get("lang", "ru") else "User not found or already a member"
         return jsonify({"error": err_msg}), 400
 
-    # Send Telegram notification to the invited user
-    next_page = f"/?board_id={board_id}"
-    board_url = f"{WEB_URL}/login?" + urlencode({"token": member["telegram_id"], "next": next_page})
-    inviter = user.get("username") or "User"
-    board_name = b.get("name", "Board")
+    board_url = f"{WEB_URL}/?board_id={board_id}"
+    inviter = escape(user.get("username") or "User")
+    board_name = escape(b["name"])
     msg = (
         f"📋 <b>Вас добавили в доску «{board_name}»</b>\n\n"
         f"Пригласил: @{inviter}\n"
         f"Теперь вы можете редактировать задачи на этой доске.\n\n"
-        f"🔗 <a href=\"{board_url}\">Открыть доску</a>"
+        f"🔗 <a href=\"{escape(board_url, quote=True)}\">Открыть доску</a>"
     )
     # Telegram rejects localhost URLs in inline keyboards,
     # so use inline button only for real HTTPS domains
     markup = None
-    if "localhost" not in WEB_URL and "127.0.0.1" not in WEB_URL:
+    if WEB_URL.startswith("https://"):
         markup = {
             "inline_keyboard": [[
                 {"text": "🔗 Открыть доску", "url": board_url}
             ]]
         }
-    notify_telegram(
-        chat_id=member["telegram_id"],
-        text=msg,
-        reply_markup=markup,
-    )
+    recipient = get_user_by_id(member["user_id"])
+    if recipient and recipient["admission_status"] == "active":
+        notify_telegram(member["telegram_id"], msg, markup)
 
     return jsonify(member), 201
 
@@ -688,21 +683,3 @@ def api_remove_member(board_id, member_user_id):
     if ok:
         return jsonify({"ok": True})
     return jsonify({"error": "Not found"}), 404
-
-
-# ── Admin ─────────────────────────────────────────────────────────────────────
-
-@app.route("/admin")
-def admin():
-    if request.args.get("token") != ADMIN_TOKEN:
-        return "Forbidden", 403
-    return render_template("admin.html", users=get_all_users(), admin_token=ADMIN_TOKEN)
-
-
-if __name__ == "__main__":
-    init_db()
-    app.run(
-        host="0.0.0.0",
-        port=int(os.getenv("PORT", 5000)),
-        debug=os.getenv("FLASK_DEBUG", "false").lower() == "true",
-    )

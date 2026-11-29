@@ -16,11 +16,16 @@ env/
 
 # Environment variables — NEVER commit this
 .env
+.env.*
+!.env.example
 
 # Database
 database/taskify.db
 *.db
 *.sqlite3
+*.sqlite
+*.db-*
+*.db.poll.lock
 
 # IDE
 .idea/

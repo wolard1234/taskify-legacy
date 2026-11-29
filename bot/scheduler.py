@@ -57,9 +57,9 @@ async def send_deadline_reminders(bot: Bot):
                 await bot.send_message(tg_id, "\n".join(lines), parse_mode="HTML", reply_markup=back_to_menu_kb())
                 _notified_deadlines.update((t["id"], tg_id, t["deadline"]) for t in user_tasks)
             except Exception as e:
-                logger.warning(f"Failed to send deadline reminder to {tg_id}: {e}")
+                logger.warning("telegram_delivery kind=deadline status=failed error_type=%s", type(e).__name__)
     except Exception as e:
-        logger.error(f"Deadline reminder error: {e}")
+        logger.error("scheduler kind=deadline status=failed error_type=%s", type(e).__name__)
 
 
 async def send_daily_digest(bot: Bot):
@@ -74,7 +74,6 @@ async def send_daily_digest(bot: Bot):
             if t["telegram_id"]:
                 by_user[t["telegram_id"]].append(t)
 
-        bot_username = (os.getenv("BOT_USERNAME") or "taskifyjobs_bot").lstrip("@")
         for tg_id, user_tasks in by_user.items():
             total = len(user_tasks)
             high  = sum(1 for t in user_tasks if t.get("priority") == "high")
@@ -105,14 +104,12 @@ async def send_daily_digest(bot: Bot):
                     dl = f" 📅 {_fmt_dl(t['deadline'])}" if t.get("deadline") else ""
                     lines.append(f"{prio} {escape(t['title'])}{dl}")
 
-            lines.append(f"\nОткрой @{bot_username}, чтобы управлять задачами.")
-
             try:
                 await bot.send_message(tg_id, "\n".join(lines), parse_mode="HTML", reply_markup=back_to_menu_kb())
             except Exception as e:
-                logger.warning(f"Failed to send digest to {tg_id}: {e}")
+                logger.warning("telegram_delivery kind=digest status=failed error_type=%s", type(e).__name__)
     except Exception as e:
-        logger.error(f"Daily digest error: {e}")
+        logger.error("scheduler kind=digest status=failed error_type=%s", type(e).__name__)
 
 
 def setup_scheduler(bot: Bot) -> AsyncIOScheduler:

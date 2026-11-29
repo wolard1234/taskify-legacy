@@ -1,19 +1,19 @@
-"""
-Entry point for the Taskify web panel.
-Run with: python run_web.py
-"""
-import sys
 import os
 
-sys.path.insert(0, os.path.dirname(__file__))
+from dotenv import load_dotenv
 
-from database.db import init_db
-from web.app import app
+load_dotenv()
 
 if __name__ == "__main__":
-    init_db()
-    app.run(
-        host="0.0.0.0",
-        port=int(os.getenv("PORT", 5000)),
-        debug=os.getenv("FLASK_DEBUG", "false").lower() == "true",
-    )
+    bind = os.getenv("WEB_BIND", "127.0.0.1")
+    port = int(os.getenv("PORT", "5000"))
+    os.execvp("gunicorn", ["gunicorn", "--preload", "--bind", f"{bind}:{port}", "--threads", "4",
+                          "--access-logfile", "-", "--access-logformat", "method=%(m)s status=%(s)s duration=%(L)s",
+                          "run_web:app"])
+
+from database.migrations import require_schema
+from web.app import app
+
+if not app.secret_key or len(app.secret_key) < 32:
+    raise RuntimeError("Set FLASK_SECRET to a random value of at least 32 characters")
+require_schema()

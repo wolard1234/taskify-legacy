@@ -1,0 +1,23 @@
+name: Stage 0 checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Scan tracked files for secrets
+        run: |
+          mkdir "$RUNNER_TEMP/tracked"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/tracked"
+          docker run --rm -v "$RUNNER_TEMP/tracked:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.24.3 dir --redact --no-banner /repo
+      - name: Build image
+        run: docker build -t stage0-check .
+      - name: Run offline synthetic regressions
+        run: docker run --network none --rm -v "$PWD/tests:/app/tests:ro" stage0-check python -m unittest discover -v

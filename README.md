@@ -59,7 +59,7 @@ All features are free. No premium tiers, no paywalls.
 
 In a private chat, send `/start`, choose a department, and enter your full name. Commands and menu buttons are available after registration. Existing users complete the profile once without losing tasks or board access. The list includes boards with a configured department lead. Registered users automatically appear as assignees for their department and can manage assigned tasks in the bot. Registration does not grant board access.
 
-Employees use their task menu. Department leads also see their departments’ task counts; bot administrators see counts for all departments. Lead roles come from board settings, not registration. Set `ADMIN_TELEGRAM_IDS` to grant the bot administrator role.
+Employees use their task menu after an operator approves their access. Department leads also see their departments’ task counts; the bootstrapped administrator sees counts for all departments. See [INSTALL.md](INSTALL.md) for admission.
 
 Task cards offer only the next column on the task’s board, in Kanban order. The last column has no move button. Task cards and notifications link back to the main menu. Buttons on the latest known chat message update it in place; buttons on older messages open a new message without changing the old one.
 
@@ -84,7 +84,7 @@ A modern kanban board with a dark sidebar and light content area.
 
 - **Sidebar** -- boards list, shared boards, tags (click to filter), language switch, user info
 - **Topbar** -- board name, task counts per board, active tag filter chip, Share / +Task / +Column buttons
-- **Board** -- draggable cards across custom columns. Open a card to view and edit its details. Public boards remain read-only.
+- **Board** -- draggable cards across custom columns. Open a card to view and edit its details. Invite approved users; public links are disabled.
 - **Column templates** -- choose Agile or a saved personal template for a new board, or apply one from an owned board's column dialog. Applying preserves tasks and keeps unmatched columns that contain tasks.
 - **Department routing** -- owners configure a department lead and can add staff under Share. For new tasks, choose a department and an assignee, or leave the lead selected for delegation. Choose Me to self-assign. Tasks start in To Do automatically. Routing within the same owner’s team does not grant access to the target board.
 - **Multi-tag** -- assign multiple tags per task, shown as colored badges on cards
@@ -117,7 +117,7 @@ Login flow: start `@taskifyjobs_bot` in Telegram -> press the "Web panel" button
 ```
 taskify/
 ├── run_bot.py              # Bot entry point (polling + scheduler)
-├── run_web.py              # Web panel entry point (Flask dev server)
+├── run_web.py              # Web panel entry point (Gunicorn)
 ├── requirements.txt
 ├── .env.example            # Environment variables template
 ├── .gitignore
@@ -159,14 +159,13 @@ cd taskify
 cp .env.example .env
 ```
 
-Set `FLASK_SECRET` and `ADMIN_TOKEN` to unique random values in `.env`.
-For local sign-in without Telegram, set `TASKIFY_DEV_LOGIN=true`.
+Set `FLASK_SECRET` to a random value of at least 32 characters in `.env`.
 
 ```bash
 docker compose up --build --wait
 ```
 
-Open [the local board](http://localhost:5000/dev-login). If port 5000 is busy,
+Open [the local sign-in page](http://localhost:5000/login). If port 5000 is busy,
 set `PORT=5050` and `WEB_URL=http://localhost:5050` in `.env` and use port 5050.
 
 To run the Telegram bot, set `BOT_TOKEN` and `BOT_USERNAME` in `.env` and
@@ -176,22 +175,20 @@ start the `telegram` profile.
 docker compose --profile telegram up --build -d
 ```
 
-Run `docker compose --profile telegram down` to stop Taskify. The named SQLite
-volume keeps boards and tasks between runs.
+Bootstrap an administrator, then approve employees before they can sign in. See [INSTALL.md](INSTALL.md). The named SQLite and attachment volumes persist between runs; they are not backups.
 
 ### Python
 
 ```bash
-git clone https://github.com/Madeline-exe/taskify.git
+git clone https://github.com/wolard1234/taskify.git
 cd taskify
 python -m venv .venv
-.venv\Scripts\activate        # Windows
-# source .venv/bin/activate   # Linux / macOS
+source .venv/bin/activate     # Linux / macOS
 pip install -r requirements.txt
 cp .env.example .env          # then edit .env with your BOT_TOKEN
 ```
 
-Run in two separate terminals:
+Run `python manage.py migrate` first, then start in two separate terminals:
 
 ```bash
 python run_bot.py             # Terminal 1: Telegram bot
@@ -209,13 +206,10 @@ All settings are in the `.env` file:
 | Variable | Description | Default |
 |---|---|---|
 | `BOT_TOKEN` | Telegram bot token from [@BotFather](https://t.me/BotFather) | *required* |
-| `BOT_USERNAME` | Bot username shown on the login page and in daily digests | `taskifyjobs_bot` |
-| `FLASK_SECRET` | Secret key for Flask sessions | `changeme` |
-| `ADMIN_TOKEN` | Password for `/admin?token=...` panel | `admin` |
-| `ADMIN_TELEGRAM_IDS` | Comma-separated Telegram user IDs with the bot administrator role | empty |
+| `BOT_USERNAME` | Bot username used for Telegram sign-in | set to your bot |
+| `FLASK_SECRET` | Random secret for Flask cookies, at least 32 characters | *required* |
 | `WEB_URL` | Public URL of the web panel | `http://localhost:5000` |
-| `FLASK_DEBUG` | Enable dev login at `/dev-login` | `false` |
-| `TASKIFY_DEV_LOGIN` | Enable `/dev-login` independently of Flask debug mode | `false` in Docker Compose |
+| `TRUSTED_PROXY_HOPS` | Number of trusted proxies for client IP; see [INSTALL.md](INSTALL.md) | `0` |
 | `PORT` | Web server port | `5000` |
 | `DIGEST_HOUR` | Hour (0-23) for daily digest, Moscow time | `9` |
 

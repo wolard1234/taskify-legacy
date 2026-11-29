@@ -4,6 +4,9 @@ from unittest import TestCase, main
 from unittest.mock import patch
 
 from database import db
+from database.access import set_admission
+from database.migrations import migrate
+from tests.support import sign_in
 from web.app import app
 
 
@@ -11,12 +14,14 @@ class ColumnTemplateTests(TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.object(db, "DB_PATH", Path(directory) / "test.sqlite"))
-        db.init_db()
+        migrate()
+        self.enterContext(patch.dict(app.config, SECRET_KEY="synthetic-tests-only-" * 2))
         self.owner = db.get_or_create_user(101, "owner")["id"]
         self.editor = db.get_or_create_user(102, "editor")["id"]
         self.client = app.test_client()
-        with self.client.session_transaction() as session:
-            session["user_id"] = self.owner
+        set_admission(101, "active")
+        set_admission(102, "active")
+        sign_in(self.client, self.owner)
 
     def test_agile_preserves_tasks_and_reuses_status_columns(self):
         board = db.add_board(self.owner, "Board")["id"]
@@ -54,8 +59,7 @@ class ColumnTemplateTests(TestCase):
         self.assertEqual([col["name"] for col in columns], ["Входящие", "Согласование", "Готово"])
         self.assertEqual(columns[-1]["key"], "done")
 
-        with self.client.session_transaction() as session:
-            session["user_id"] = self.editor
+        sign_in(self.client, self.editor)
         response = self.client.post("/api/boards", json={"name": "Other", "template_id": template["id"]})
         self.assertEqual(response.status_code, 404)
 
@@ -63,8 +67,7 @@ class ColumnTemplateTests(TestCase):
         board = db.add_board(self.owner, "Shared")["id"]
         before = db.get_columns(board)
         db.add_board_member(board, "editor")
-        with self.client.session_transaction() as session:
-            session["user_id"] = self.editor
+        sign_in(self.client, self.editor)
         response = self.client.put(f"/api/boards/{board}/column-template", json={"template_id": "agile"})
         self.assertEqual(response.status_code, 403)
         self.assertEqual(db.get_columns(board), before)

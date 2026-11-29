@@ -1,9 +1,13 @@
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 from unittest.mock import patch
 
 from database import db
+from database.access import set_admission
+from database.migrations import migrate
+from tests.support import sign_in
 from web.app import app
 
 
@@ -11,10 +15,13 @@ class TaskRoutingTests(TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.object(db, "DB_PATH", Path(directory) / "routing.sqlite"))
-        db.init_db()
+        migrate()
+        self.enterContext(patch.dict(app.config, SECRET_KEY="synthetic-tests-only-" * 2))
         self.users = {name: db.get_or_create_user(tg, name)["id"] for tg, name in enumerate(
             ("owner", "sender", "guest", "lead", "worker", "observer", "outsider"), start=100
         )}
+        for tg in range(100, 107):
+            set_admission(tg, "active")
         self.source = db.add_board(self.users["owner"], "Analytics")["id"]
         self.target = db.add_board(self.users["owner"], "CX")["id"]
         for board, members in ((self.source, ("sender", "guest")), (self.target, ("lead", "worker", "observer"))):
@@ -27,8 +34,24 @@ class TaskRoutingTests(TestCase):
         self.notify = self.enterContext(patch("web.app.notify_telegram"))
 
     def sign_in(self, name):
-        with self.client.session_transaction() as session:
-            session["user_id"] = self.users[name]
+        sign_in(self.client, self.users[name])
+
+    def test_disabled_member_keeps_existing_assignment_without_new_assignments_or_deliveries(self):
+        owner, worker = self.users["owner"], self.users["worker"]
+        deadline = (datetime.now() + timedelta(hours=3)).strftime("%Y-%m-%d %H:%M")
+        task = db.add_task(owner, self.target, None, "Existing assignment", assignee_id=worker, deadline=deadline)
+        self.assertEqual([t["id"] for t in db.get_upcoming_deadlines()], [task["id"]])
+        self.assertEqual([t["id"] for t in db.get_all_active_tasks_for_digest()], [task["id"]])
+        self.assertTrue(set_admission(104, "disabled"))
+        self.assertNotIn(worker, db.get_board_assignees(self.target))
+        self.assertNotIn(worker, db.get_departments(owner, owner)[self.target]["staff"])
+        self.assertEqual(db.get_upcoming_deadlines(), [])
+        self.assertEqual(db.get_all_active_tasks_for_digest(), [])
+        with self.assertRaises(db.InvalidAssignee):
+            db.add_task(owner, self.target, None, "New assignment", assignee_id=worker)
+        self.sign_in("owner")
+        self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"description": "Updated"}).json["assignee_id"], worker)
+        self.notify.assert_not_called()
 
     def test_department_goes_to_lead_and_lead_can_delegate(self):
         response = self.client.post("/api/tasks", json={
@@ -95,16 +118,19 @@ class TaskRoutingTests(TestCase):
         self.notify.assert_not_called()
 
     def test_registered_employees_are_assignable_without_board_access(self):
-        employee = self.users["guest"]
+        employee = self.users["newemployee"] = db.get_or_create_user(204, "newemployee")["id"]
         no_username = db.get_or_create_user(205)["id"]
         owner = self.users["owner"]
         sender = self.users["sender"]
         self.assertNotIn(employee, db.get_departments(owner, sender)[self.target]["staff"])
         self.assertTrue(db.register_user(employee, self.target, "Иванов Иван"))
         self.assertTrue(db.register_user(no_username, self.target, "Петров Пётр"))
+        self.assertNotIn(employee, db.get_departments(owner, sender)[self.target]["staff"])
+        set_admission(204, "active")
+        set_admission(205, "active")
 
         departments = db.get_departments(owner, sender)
-        self.assertEqual(departments[self.target]["staff"][employee], "@guest")
+        self.assertEqual(departments[self.target]["staff"][employee], "@newemployee")
         self.assertEqual(departments[self.target]["staff"][no_username], "Петров Пётр")
         self.assertNotIn(employee, departments[self.source]["staff"])
 
@@ -119,7 +145,7 @@ class TaskRoutingTests(TestCase):
         next_column = db.get_columns(self.target)[1]["id"]
         self.assertTrue(db.move_task(task["id"], employee, next_column))
 
-        self.sign_in("guest")
+        self.sign_in("newemployee")
         self.assertEqual(self.client.get(f"/api/boards/{self.target}/columns").status_code, 404)
         self.assertEqual(self.client.patch(f"/api/tasks/{task['id']}", json={"title": "No web access"}).status_code, 404)
         self.assertEqual(db.get_departments(owner, employee), {})

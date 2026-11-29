@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content"/>
+  <meta name="csrf-token" content="{{ session.csrf }}"/>
   <title>ЦККО — {{ active_board.name }}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}"/>
 </head>
@@ -92,12 +93,15 @@
       {{ user.username or 'User' }}
     </span>
     <div class="lang-toggle">
-      <a href="{{ url_for('set_lang', lang='ru') }}" class="lang-btn {% if lang == 'ru' %}active{% endif %}">RU</a>
-      <a href="{{ url_for('set_lang', lang='en') }}" class="lang-btn {% if lang == 'en' %}active{% endif %}">EN</a>
+      <a href="{{ url_for('set_lang', lang='ru', next=url_for('board', board_id=active_board.id)) }}" class="lang-btn {% if lang == 'ru' %}active{% endif %}">RU</a>
+      <a href="{{ url_for('set_lang', lang='en', next=url_for('board', board_id=active_board.id)) }}" class="lang-btn {% if lang == 'en' %}active{% endif %}">EN</a>
     </div>
-    <a href="{{ url_for('logout') }}" class="btn-icon-muted" title="{{ 'Выйти' if lang == 'ru' else 'Log out' }}">
+    <form method="post" action="{{ url_for('logout') }}">
+    <input type="hidden" name="csrf" value="{{ session.csrf }}"/>
+    <button type="submit" class="btn-icon-muted" aria-label="{{ 'Выйти' if lang == 'ru' else 'Log out' }}" title="{{ 'Выйти' if lang == 'ru' else 'Log out' }}">
       <svg width="16" height="16" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a2 2 0 01-2 2H5a2 2 0 01-2-2V7a2 2 0 012-2h6a2 2 0 012 2v1"/></svg>
-    </a>
+    </button>
+    </form>
   </div>
   {% endif %}{# end not readonly #}
 </aside>
@@ -540,29 +544,10 @@
       </button>
     </div>
     <div class="modal-bd">
-      <!-- Public link section -->
-      <div class="share-section">
-        <div class="share-section-header">
-          <div>
-            <p class="share-section-title">{{ 'Публичная ссылка' if lang == 'ru' else 'Public link' }}</p>
-            <p class="share-section-desc">{{ 'Любой с этой ссылкой сможет просматривать доску (только чтение)' if lang == 'ru' else 'Anyone with this link can view the board (read-only)' }}</p>
-          </div>
-          <label class="toggle-switch">
-            <input type="checkbox" id="share-toggle" {% if active_board.share_token %}checked{% endif %}/>
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-        <div class="share-link-row" id="share-link-row" style="{% if not active_board.share_token %}display:none{% endif %}">
-          <input type="text" class="form-input share-link-input" id="share-link-input" readonly
-                 value="{% if active_board.share_token %}{{ request.host_url }}shared/{{ active_board.share_token }}{% endif %}"/>
-          <button class="btn-primary btn-sm" id="share-copy-btn">{{ 'Копировать' if lang == 'ru' else 'Copy' }}</button>
-        </div>
-      </div>
-
       <!-- Members section -->
       <div class="share-section">
         <p class="share-section-title">{{ 'Участники (редактирование)' if lang == 'ru' else 'Members (edit access)' }}</p>
-        <p class="share-section-desc">{{ 'Пригласите пользователя по @username. Они должны сначала зайти в бота.' if lang == 'ru' else 'Invite user by @username. They must use the bot first.' }}</p>
+        <p class="share-section-desc">{{ 'Пригласите утверждённого сотрудника по @username.' if lang == 'ru' else 'Invite an approved employee by @username.' }}</p>
 
         <div class="share-invite-row">
           <input type="text" class="form-input" id="invite-username" placeholder="@username" style="flex:1"/>
@@ -583,7 +568,7 @@
       </div>
       <form class="share-section" id="department-form">
         <p class="share-section-title">{{ 'Отдел и маршрутизация' if lang == 'ru' else 'Department routing' }}</p>
-        <p class="share-section-desc">{{ 'Назначь лида, чтобы доска появилась в списке отделов. Пользователи, выбравшие отдел при регистрации в Telegram, появляются в исполнителях автоматически. Здесь можно указать дополнительных сотрудников из участников доски.' if lang == 'ru' else 'Choose a lead to make this board a department. Users who select it during Telegram registration appear as assignees automatically. You can add other staff from board members here.' }}</p>
+        <p class="share-section-desc">{{ 'Назначь лида, чтобы доска появилась в списке отделов. Только подтверждённые сотрудники доступны для назначения.' if lang == 'ru' else 'Choose a lead to make this board a department. Only approved employees can be assigned tasks.' }}</p>
         <div class="form-group">
           <label class="form-label" for="department-lead">{{ 'Лид отдела' if lang == 'ru' else 'Department lead' }}</label>
           <select class="form-input form-select" id="department-lead" name="lead_id">

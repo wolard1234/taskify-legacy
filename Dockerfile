@@ -9,12 +9,13 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && groupadd --gid 10001 taskify \
     && useradd --uid 10001 --gid taskify --no-create-home taskify \
-    && install -d -o taskify -g taskify /data
+    && install -d -o taskify -g taskify /data \
+    && install -d -m 0700 -o taskify -g taskify /data/attachments
 
 COPY bot/ bot/
 COPY database/ database/
 COPY web/ web/
-COPY run_bot.py run_web.py ./
+COPY manage.py run_bot.py run_web.py settings.py ./
 
 USER taskify
 EXPOSE 5000

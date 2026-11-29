@@ -11,6 +11,7 @@ from aiogram.types import (
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from bot.login import send_login
 from bot.navigation import back_to_menu_kb, respond
 from database.db import (
     get_or_create_user, get_or_create_default_board,
@@ -317,20 +318,8 @@ async def cb_menu_stats(call: CallbackQuery):
 
 
 @router.callback_query(F.data == "menu:web")
-async def cb_menu_web(call: CallbackQuery):
-    web_url = os.getenv("WEB_URL", "http://localhost:5000")
-    token   = str(call.from_user.id)
-    login_url = f"{web_url}/login?token={token}"
-    await respond(
-        call,
-        f"🌐 <b>Веб-панель ЦККО</b>\n\n"
-        f'<a href="{login_url}">{login_url}</a>\n\n'
-        "<i>Ссылка привязана к твоему аккаунту. Не передавай её другим.</i>",
-        parse_mode="HTML",
-        disable_web_page_preview=True,
-        reply_markup=back_to_menu_kb(),
-    )
-    await call.answer()
+async def cb_menu_web(call: CallbackQuery, user: dict):
+    await send_login(call, user["id"])
 
 
 # ── Task view / actions ────────────────────────────────────────────────────────
@@ -544,7 +533,7 @@ async def _finish_add(target: Message | CallbackQuery, state: FSMContext, deadli
     board_name = data.get("board_name", "")
     await state.clear()
 
-    user = get_or_create_user(state.key.chat_id)
+    user = get_or_create_user(state.key.chat_id, target.from_user.username or "")
 
     # use selected board or fallback to default
     if not board_id:
@@ -596,16 +585,5 @@ async def cmd_stats(message: Message):
 
 
 @router.message(Command("web"))
-async def cmd_web(message: Message):
-    get_or_create_user(message.from_user.id, message.from_user.username or "")
-    web_url = os.getenv("WEB_URL", "http://localhost:5000")
-    token   = str(message.from_user.id)
-    login_url = f"{web_url}/login?token={token}"
-    await message.answer(
-        f"🌐 <b>Веб-панель ЦККО</b>\n"
-        f"{login_url}\n\n"
-        "<i>Не передавай ссылку другим.</i>",
-        parse_mode="HTML",
-        disable_web_page_preview=True,
-        reply_markup=back_to_menu_kb(),
-    )
+async def cmd_web(message: Message, user: dict):
+    await send_login(message, user["id"])

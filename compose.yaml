@@ -1,44 +1,64 @@
 x-taskify: &taskify
   build: .
-  image: taskify:local
+  image: ${APP_IMAGE:-taskify:local}
   volumes:
     - taskify-data:/data
 
 services:
+  migrate:
+    <<: *taskify
+    command: ["python", "manage.py", "migrate"]
+    environment:
+      TASKIFY_DB_PATH: /data/taskify.db
+
   web:
     <<: *taskify
+    volumes:
+      - taskify-data:/data
+      - taskify-attachments:/data/attachments
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
     environment:
       TASKIFY_DB_PATH: /data/taskify.db
       BOT_TOKEN: ${BOT_TOKEN:-}
       BOT_USERNAME: ${BOT_USERNAME:-}
       FLASK_SECRET: ${FLASK_SECRET:?Set FLASK_SECRET in .env}
-      ADMIN_TOKEN: ${ADMIN_TOKEN:?Set ADMIN_TOKEN in .env}
       WEB_URL: ${WEB_URL:-http://localhost:${PORT:-5000}}
-      TASKIFY_DEV_LOGIN: ${TASKIFY_DEV_LOGIN:-false}
+      WEB_BIND: 0.0.0.0
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
       TZ: ${TZ:-Europe/Moscow}
     ports:
       - "127.0.0.1:${PORT:-5000}:5000"
     healthcheck:
-      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:5000/login', timeout=2).close()"]
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:5000/health/ready', timeout=2).close()"]
       interval: 5s
       timeout: 3s
       retries: 5
 
   bot:
     <<: *taskify
+    restart: unless-stopped
     profiles: [telegram]
     command: ["python", "run_bot.py"]
     environment:
       TASKIFY_DB_PATH: /data/taskify.db
       BOT_TOKEN: ${BOT_TOKEN:-}
       BOT_USERNAME: ${BOT_USERNAME:-}
-      ADMIN_TELEGRAM_IDS: ${ADMIN_TELEGRAM_IDS:-}
       WEB_URL: ${WEB_URL:-http://localhost:${PORT:-5000}}
       DIGEST_HOUR: ${DIGEST_HOUR:-9}
       TZ: ${TZ:-Europe/Moscow}
     depends_on:
       web:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "manage.py", "bot-health"]
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 45s
 
 volumes:
   taskify-data:
+  taskify-attachments:

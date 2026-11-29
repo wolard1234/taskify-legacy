@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase, main
 from unittest.mock import AsyncMock, patch
@@ -13,6 +14,8 @@ from aiogram.types import Chat, Message, Update
 
 from bot.navigation import track_sent_messages
 from database import db
+from database.access import redeem_challenge, set_admission
+from database.migrations import migrate
 from run_bot import create_dispatcher
 from web import app as web
 
@@ -21,7 +24,7 @@ class RegistrationMigrationTests(TestCase):
     def test_legacy_user_keeps_tasks_and_completes_profile(self):
         directory = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.object(db, "DB_PATH", Path(directory) / "legacy.sqlite"))
-        with closing(db.get_connection()) as conn, conn:
+        with closing(db.get_connection(mode="rwc")) as conn, conn:
             conn.executescript("""
                 CREATE TABLE users (
                     id INTEGER PRIMARY KEY, telegram_id INTEGER UNIQUE, username TEXT,
@@ -29,7 +32,7 @@ class RegistrationMigrationTests(TestCase):
                 );
                 INSERT INTO users (id, telegram_id, username) VALUES (9, 109, 'legacy');
             """)
-        db.init_db()
+        migrate()
         user = db.get_or_create_user(109, "legacy")
         self.assertEqual((user["id"], user["full_name"], user["department_id"]), (9, "", None))
         personal = db.add_board(user["id"], "Personal")["id"]
@@ -53,7 +56,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         directory = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.object(db, "DB_PATH", Path(directory) / "bot.sqlite"))
-        db.init_db()
+        migrate()
         self.bot = Bot(token="12345:test")
         self.bot.session.middleware(track_sent_messages)
         self.addAsyncCleanup(self.bot.session.close)
@@ -89,8 +92,27 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         self.update_id += 1
         return [call.args[1] for call in self.request.await_args_list[before:]]
 
+    async def test_web_login_and_deep_link_require_private_active_user(self):
+        owner = db.get_or_create_user(501, "tester501")["id"]
+        outsider = db.get_or_create_user(502, "tester502")["id"]
+        board = db.add_board(owner, "Private fixture")["id"]
+        set_admission(501, "active")
+        set_admission(502, "active")
+        self.assertEqual(await self.feed(501, text="/web", chat_type="group"), [])
+        self.assertTrue((await self.feed(501, callback="menu:web", chat_type="group"))[0].show_alert)
+        self.assertIn("Доска недоступна", (await self.feed(502, text=f"/start web_board_{board}"))[0].text)
+        for update, next_path in (({"text": "/web"}, "/"), ({"callback": "menu:web"}, "/"),
+                                  ({"text": f"/start web_board_{board}"}, f"/?board_id={board}")):
+            response = (await self.feed(501, **update))[0]
+            challenge = re.search(r'/login#challenge=([\w-]{43})"', response.text)[1]
+            self.assertTrue(response.disable_web_page_preview)
+            self.assertEqual(redeem_challenge(challenge, "synthetic-bot-peer")[1], next_path)
+        set_admission(501, "disabled")
+        self.assertIn("Доступ отключён", (await self.feed(501, text="/web"))[0].text)
+        self.assertTrue((await self.feed(501, callback="menu:list"))[0].show_alert)
+        self.assertEqual(db.get_user_by_id(outsider)["admission_status"], "active")
+
     async def test_registration_gates_commands_callbacks_and_role_scopes(self):
-        self.enterContext(patch.dict("os.environ", {"ADMIN_TELEGRAM_IDS": " 103 "}))
         owner = db.get_or_create_user(100, "owner")["id"]
         employee = db.get_or_create_user(101, "tester101")["id"]
         lead = db.get_or_create_user(102, "tester102")["id"]
@@ -98,11 +120,13 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         cx = db.add_board(owner, "CX")["id"]
         method = db.add_board(owner, "Методология")["id"]
         hidden = db.add_board(owner, "Не отдел")["id"]
+        set_admission(100, "active")
+        set_admission(102, "active")
         db.add_board_member(cx, "tester102")
         db.update_department(cx, owner, lead, set())
         db.update_department(method, owner, owner, set())
-        db.register_user(lead, cx, "Петров Пётр")
-        db.register_user(admin, cx, "Сидоров Сидор")
+        self.assertTrue(db.register_user(admin, method, "Сидоров Сидор"))
+        set_admission(103, "active", admin=True)
 
         self.assertEqual(await self.feed(101, text="/start", chat_type="group"), [])
         for text in ("/start", "/add Нельзя создать задачу"):
@@ -121,6 +145,11 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         self.assertIn("фамилию и имя", response.text)
         self.assertIsNone(db.get_user_by_id(employee)["department_id"])
         response, = await self.feed(101, text="  Иванов  Иван Иванович ")
+        self.assertIn("Дождись подтверждения", response.text)
+        response, = await self.feed(101, callback="menu:web")
+        self.assertTrue(response.show_alert)
+        set_admission(101, "active")
+        response, = await self.feed(101, text="/start")
         self.assertIn("Иванов Иван Иванович", response.text)
         keys = [button.callback_data for row in response.reply_markup.inline_keyboard for button in row]
         self.assertIn("menu:profile", keys)
@@ -166,6 +195,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         board = db.add_board(user, "CX")["id"]
         db.update_department(board, user, user, set())
         db.register_user(user, board, "Иванов Иван")
+        set_admission(telegram_id, "active")
         todo = db.get_columns(board)[0]
         task = db.add_task(user, board, todo["id"], "Задача")
 
@@ -223,6 +253,8 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         task_board = db.add_board(owner, "Аналитики", columns=["Бэклог", "В работе", "На проверке", "Готово"])["id"]
         db.update_department(profile_board, owner, owner, set())
         db.register_user(employee, profile_board, "Иванов Иван")
+        set_admission(300, "active")
+        set_admission(telegram_id, "active")
         db.add_board_member(task_board, "tester301")
         backlog, working, review, done = [column["id"] for column in db.get_columns(task_board)]
         task_id = db.add_task(owner, task_board, working, "Анализ", assignee_id=employee)["id"]

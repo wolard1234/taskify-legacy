@@ -1,17 +1,17 @@
-import os
 import re
 from html import escape
 
 from aiogram import F, Router
 from aiogram.enums import ChatType
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from bot.login import send_login
 from bot.navigation import back_to_menu_kb, respond
 from database.db import (
-    get_board_stats, get_or_create_user, get_registration_departments,
+    get_board, get_board_stats, get_or_create_user, get_registration_departments,
     record_telegram_message, register_user,
 )
 
@@ -24,8 +24,7 @@ class Registration(StatesGroup):
 
 
 def role_for(user: dict, departments: list[dict]) -> str:
-    admins = os.getenv("ADMIN_TELEGRAM_IDS", "").split(",")
-    if str(user["telegram_id"]) in {value.strip() for value in admins}:
+    if user["is_admin"]:
         return "admin"
     if any(department["department_lead_id"] == user["id"] for department in departments):
         return "lead"
@@ -58,7 +57,7 @@ def main_menu_kb(user: dict) -> InlineKeyboardMarkup:
 
 async def send_main_menu(message: Message, user: dict):
     await message.answer(
-        f"Привет, <b>{escape(user['full_name'])}</b>! 👋\n\n"
+        f"Привет, <b>{escape(user['full_name'] or 'коллега')}</b>! 👋\n\n"
         "<b>ЦККО</b> — твой менеджер задач.\n"
         "Выбери действие:",
         parse_mode="HTML",
@@ -78,11 +77,21 @@ async def registration_gate(handler, event: Message | CallbackQuery, data: dict)
 
     actor = event.from_user
     user = get_or_create_user(actor.id, actor.username or "")
-    if user["full_name"] and user["department_id"] is not None:
+    if user["admission_status"] == "active":
         data["user"] = user
         return await handler(event, data)
 
     state: FSMContext = data["state"]
+    if user["admission_status"] == "disabled" or (user["full_name"] and user["department_id"] is not None):
+        await state.clear()
+        notice = ("Доступ отключён. Обратись к администратору." if user["admission_status"] == "disabled"
+                  else "Заявка отправлена. Дождись подтверждения администратора.")
+        if isinstance(event, CallbackQuery):
+            await event.answer(notice, show_alert=True)
+        else:
+            await message.answer(notice)
+        return
+
     if isinstance(event, Message) and await state.get_state() == Registration.full_name.state:
         parts = (event.text or "").split()
         if not (parts and parts[0].partition("@")[0] == "/start"):
@@ -95,7 +104,7 @@ async def registration_gate(handler, event: Message | CallbackQuery, data: dict)
             department_id = (await state.get_data())["department_id"]
             if register_user(user["id"], department_id, full_name):
                 await state.clear()
-                await send_main_menu(message, {**user, "department_id": department_id, "full_name": full_name})
+                await message.answer("Заявка отправлена. Дождись подтверждения администратора.")
                 return
             await message.answer("Выбранный отдел больше недоступен. Выбери отдел заново.")
 
@@ -129,8 +138,15 @@ async def registration_gate(handler, event: Message | CallbackQuery, data: dict)
 
 
 @router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext, user: dict):
+async def cmd_start(message: Message, state: FSMContext, user: dict, command: CommandObject):
     await state.clear()
+    if target := re.fullmatch(r"web_board_([1-9][0-9]{0,17})", command.args or ""):
+        board_id = int(target[1])
+        if get_board(board_id, user["id"]):
+            await send_login(message, user["id"], f"/?board_id={board_id}")
+        else:
+            await message.answer("Доска недоступна.", reply_markup=back_to_menu_kb())
+        return
     await send_main_menu(message, user)
 
 
