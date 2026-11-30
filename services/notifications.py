@@ -11,6 +11,8 @@ from services.deadlines import WORK_TZ
 CATEGORIES = {
     "mention": "Упоминания", "assignment": "Назначения", "comment": "Комментарии и ответы",
     "attachment": "Вложения", "status": "Статусы и архив", "deadline": "Сроки", "digest": "Дайджест",
+    "overrun": "Превышение плана", "overload": "Перегрузка сотрудников",
+    "team_digest": "Ежедневная сводка руководителю", "weekly_digest": "Еженедельная сводка руководителю",
 }
 REASONS = {
     "mention": ("mention", "Вас упомянули"),
@@ -33,7 +35,10 @@ REASONS = {
     "restored": ("status", "Задача восстановлена"),
     "checklist": ("status", "Изменился чек-лист"),
     "digest": ("digest", "Ваши задачи"),
-    "team_digest": ("digest", "Сводка по отделам"),
+    "team_digest": ("team_digest", "Сводка по отделам"),
+    "weekly_digest": ("weekly_digest", "Еженедельная сводка по отделам"),
+    "overrun": ("overrun", "Превышен план времени"),
+    "overload": ("overload", "Перегрузка недели"),
 }
 TASK_SCOPE = f"""FROM tasks t LEFT JOIN boards scoped_board ON scoped_board.id = t.board_id
     LEFT JOIN columns c ON c.id = t.column_id
@@ -43,10 +48,14 @@ TASK_SCOPE = f"""FROM tasks t LEFT JOIN boards scoped_board ON scoped_board.id =
 def preferences(conn, user_id, patch=None):
     row = conn.execute("SELECT * FROM notification_preferences WHERE user_id = ?", (user_id,)).fetchone()
     current = {"enabled": dict.fromkeys(CATEGORIES, True), "timezone": WORK_TZ,
-               "quiet_start": "22:00", "quiet_end": "08:00"}
+                "quiet_start": "22:00", "quiet_end": "08:00"}
+    current["enabled"]["weekly_digest"] = False
     if row:
         current.update(timezone=row["timezone"], quiet_start=row["quiet_start"], quiet_end=row["quiet_end"])
-        current["enabled"].update(json.loads(row["enabled"]))
+        enabled = json.loads(row["enabled"])
+        if "team_digest" not in enabled and "digest" in enabled:
+            current["enabled"]["team_digest"] = enabled["digest"]
+        current["enabled"].update(enabled)
     if patch is None:
         return current
     if not isinstance(patch, dict) or not patch or patch.keys() - current.keys():
@@ -97,7 +106,16 @@ def enqueue(conn, kind, context, recipients, *, outbox_id=None, key=None):
         ((job, user, json.dumps([reason for reason in REASONS if reason in reasons])) for user, reasons in recipients.items()))
 
 
+def overrun_managers(conn, task_id):
+    return {row[0] for row in conn.execute("""SELECT u.id FROM tasks t JOIN departments d ON d.id=t.department_id
+        JOIN organization_members m ON m.org_id=d.org_id JOIN users u ON u.id=m.user_id
+        WHERE t.id=? AND (u.id=d.lead_id OR m.role='director') AND u.admission_status='active' AND u.telegram_id>0""", (task_id,))}
+
+
 def task_recipients(conn, task_id, actor_id, kind, changes, context):
+    if kind == "time.changed" and context.get("overruns"):
+        return {user: {"overrun"} for user in overrun_managers(conn, task_id) | {context["worker_id"]}
+                if conn.execute("SELECT 1 FROM users WHERE id=? AND admission_status='active' AND telegram_id>0", (user,)).fetchone()}
     roles = {r["user_id"]: r["role"] for r in conn.execute("SELECT user_id, role FROM task_assignees WHERE task_id = ?", (task_id,))}
     task = conn.execute("SELECT user_id, assigned_by_id, setter_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
     setters = {task["setter_id"]} if task["setter_id"] is not None else {task["user_id"], task["assigned_by_id"]} - {None}

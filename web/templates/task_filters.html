@@ -12,6 +12,7 @@
   <div class="task-filter-row">
     <label>{{ tr('Поиск на доске', 'Search board') if is_board else tr('Поиск', 'Search') }} <input class="form-input" name="q" value="{{ request.args.get('q', '') }}" maxlength="200" placeholder="{{ tr('Номер, текст, комментарий', 'Number, text, comment') }}"></label>
     {{ pick('due', tr('Срок', 'Deadline'), ([] if archived else [('overdue', tr('Просроченные', 'Overdue')), ('today', tr('Сегодня', 'Today')), ('week', tr('Эта неделя', 'This week'))]) + [('none', due_labels.none)]) }}
+    {{ pick('estimate_state', tr('Оценка', 'Estimate'), [('missing', tr('Без оценки', 'Not estimated')), ('partial', tr('Частичная оценка', 'Partially estimated')), ('complete', tr('Полная оценка', 'Fully estimated'))]) }}
     <button class="btn-primary" type="submit">{{ tr('Применить', 'Apply') }}</button>
     <a class="btn-ghost" href="{{ filter_reset }}">{{ tr('Сбросить', 'Reset') }}</a>
   </div>

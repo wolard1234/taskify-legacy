@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="{{ tr('ru', 'en') }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ 'Аналитика' if is_analytics else 'Загрузка' }} — ЦККО</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body class="organization-page">
+<main class="task-list-page report-page">
+  {% include 'task_navigation.html' %}
+  {% set s = data.summary %}
+  {% set range = {'from': data.from, 'to': data.to, 'scope': data.scope} %}
+  {% macro load(row) %}
+    {% if row.load_pct is not none %}{{ row.load_pct }}%{% elif row.planned_minutes %}Нет доступного ресурса{% else %}Нет рабочих часов{% endif %}
+    {% if row.overload_minutes %}<small>Перегрузка: {{ row.overload_minutes|minutes }}</small>{% endif %}
+  {% endmacro %}
+  <header class="report-header">
+    <p>{{ 'Моя область' if data.scope == 'mine' else 'Руководительская область' }} · {{ work_zone }}</p>
+    <h1>{{ 'Аналитика план–факт' if is_analytics else 'Загрузка сотрудников' }}</h1>
+    <p>План периода — по датам распределения; факт — по датам записей. Дедлайн не определяет нагрузку.</p>
+  </header>
+  <form method="get" action="{{ request.path }}" class="task-filters">
+    <div class="task-filter-row">
+      <label>С <input class="form-input" type="date" name="from" required value="{{ data.from }}"></label>
+      <label>По <input class="form-input" type="date" name="to" required value="{{ data.to }}"></label>
+      {% if data.can_manage %}<label>Область <select class="form-input" name="scope"><option value="team"{% if data.scope == 'team' %} selected{% endif %}>Команда</option><option value="mine"{% if data.scope == 'mine' %} selected{% endif %}>Моя</option></select></label>{% endif %}
+      {% for key, label, options in [('department_id', 'Отдел', data.options.departments), ('project_id', 'Проект', data.options.projects), ('user_id', 'Сотрудник', data.options.employees)] if options %}
+        {% if data.scope == 'team' or key == 'project_id' %}<label>{{ label }} <select class="form-input" name="{{ key }}"><option value="">Все</option>{% for id, name in options.items() %}<option value="{{ id }}"{% if filters.get(key) == id %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>{% endif %}
+      {% endfor %}
+      <button type="submit" class="btn-primary">Применить</button><a class="btn-ghost" href="{{ request.path }}">Сбросить</a>
+    </div>
+  </form>
+  <div class="task-navigation">
+    <a class="btn-ghost" href="{{ request.path }}?scope=mine">Моя загрузка</a>
+    {% if data.can_manage %}<a class="btn-ghost" href="{{ request.path }}?scope=team">Командная загрузка</a>{% endif %}
+    <a class="btn-ghost" href="{{ url_for('work_calendar_page', user_id=g.user.id, **{'from': data.from, 'to': data.to}) }}">Мой календарь</a>
+  </div>
+  {% if filters.get('project_id') %}<p>Ёмкость — весь рабочий календарь выбранных людей, не квота проекта. План и факт отфильтрованы по проекту.</p>{% endif %}
+  <dl class="report-kpis" aria-label="Показатели">
+    {% for label, value in [('Активные сейчас', s.active), ('Просроченные сейчас', s.overdue), ('Завершённые за период', s.completed), ('Ёмкость', s.capacity_minutes|minutes), ('План периода', s.planned_minutes|minutes), ('Факт периода', s.fact_minutes|minutes), ('Отклонение', s.deviation_minutes|minutes), ('Свободно по плану', s.free_minutes|minutes), ('Нераспределённый план', s.unallocated_minutes|minutes), ('С перегрузкой по неделям', s.overloaded_people)] %}
+      <div><dt>{{ label }}</dt><dd>{{ value }}</dd></div>
+    {% endfor %}
+    <div><dt>Загрузка команды</dt><dd class="{{ 'report-overload' if s.overload_minutes else '' }}">{{ load(s) }}</dd></div>
+  </dl>
+  <section class="report-quality">
+    <h2>Качество данных</h2>
+    <p>Доступных активных задач: <strong>{{ s.estimate_total }}</strong>.
+      {% for state, label in [('complete', 'Полностью оценены'), ('partial', 'Частичная оценка'), ('missing', 'Без оценки')] %}
+      {{ label }}: <strong>{{ s[state] }}</strong> ({{ (s.estimate_shares_pct[state]|string ~ '%') if s.estimate_total else 'нет данных' }}).{% endfor %}</p>
+    <p>Распределено {{ s.allocated_total_minutes|minutes }} из {{ s.assignable_plan_minutes|minutes }} ({{ (s.allocated_pct|string ~ '%') if s.allocated_pct is not none else 'нет данных' }}). Доля считается по всему плану активных задач, независимо от дат периода.</p>
+    <p>Без исполнителя: {{ s.unassigned }} · без дедлайна: {{ s.no_deadline }} · на проверке: {{ s.review }}.</p>
+    {% if s.other_fact_minutes %}<p>Факт вне текущего списка сотрудников: {{ s.other_fact_minutes|minutes }}. Он входит в общий итог.</p>{% endif %}
+    <p>Неполные оценки не означают наличие свободного времени. План и факт собираются с {{ s.since }}; нули до начала учёта не означают отсутствия работы.</p>
+  </section>
+  {% if data.weeks %}
+  <section aria-labelledby="period-bars">
+    <h2 id="period-bars">План, факт и ёмкость по неделям</h2>
+    {% set maximum = [data.weeks|map(attribute='capacity_minutes')|max, data.weeks|map(attribute='planned_minutes')|max, data.weeks|map(attribute='fact_minutes')|max, 1]|max %}
+    <div class="report-bars">
+      {% for w in data.weeks %}<div><h3>Неделя с {{ w.start }}</h3>
+        {% for key, label in [('capacity_minutes', 'Ёмкость'), ('planned_minutes', 'План'), ('fact_minutes', 'Факт')] %}
+        <div class="report-bar"><span>{{ label }}</span>{% if key == 'capacity_minutes' or w.has_effort_data %}<meter class="{{ key }}" min="0" max="{{ maximum }}" value="{{ w[key] }}" aria-label="{{ label }}: {{ w[key]|minutes }}"></meter><strong>{{ w[key]|minutes }}</strong>{% else %}<strong>Нет данных</strong>{% endif %}</div>
+        {% endfor %}
+      </div>{% endfor %}
+    </div>
+  </section>{% endif %}
+  {% if is_analytics %}
+    {% for key, label, field in [('department', 'Отделы', 'department_id'), ('project', 'Проекты', 'project_id')] %}
+    {% if data.groups[key] %}<section><h2>{{ label }}</h2>
+      <table class="task-table"><thead><tr><th>Область</th><th>Активные</th><th>Завершено</th><th>Просрочено</th><th>План / факт</th><th>Оценены</th></tr></thead><tbody>
+      {% for row in data.groups[key] %}<tr>
+        {% set link_filters = dict(filters, **{field: row.id, 'cursor': '', 'user_id': ''}) %}
+        <td data-label="Область">{% if row.id %}<a href="{{ request.path }}?{{ dict(range, **link_filters)|urlencode }}">{{ row.name }}</a>{% else %}{{ row.name }}{% endif %}</td>
+        <td data-label="Активные">{{ row.active }}</td><td data-label="Завершено">{{ row.completed }}</td><td data-label="Просрочено">{{ row.overdue }}</td>
+        <td data-label="План / факт">{{ row.planned_minutes|minutes }} / {{ row.fact_minutes|minutes }}</td><td data-label="Оценены">{{ row.complete }} / {{ row.estimate_total }}</td>
+      </tr>{% endfor %}
+      </tbody></table>
+    </section>{% endif %}{% endfor %}
+  {% endif %}
+  <section><h2>Сотрудники и недели</h2>
+    {% if not data.employees %}<p>В этой области нет активных сотрудников.</p>{% endif %}
+    {% for e in data.employees %}<details class="task-section"{% if data.employees|length == 1 %} open{% endif %}>
+      <summary>{{ e.name }} · {{ e.planned_minutes|minutes }} план / {{ e.capacity_minutes|minutes }} ёмкость {% if e.overload_minutes %}<strong class="report-overload">· Перегрузка</strong>{% endif %}</summary>
+      {% if data.scope == 'team' %}<a class="btn-ghost" href="{{ request.path }}?{{ dict(range, **dict(filters, user_id=e.id, cursor=''))|urlencode }}#report-tasks">Задачи сотрудника</a>{% endif %}
+      <a class="btn-ghost" href="{{ url_for('work_calendar_page', user_id=e.id, **{'from': data.from, 'to': data.to}) }}">Рабочий календарь</a>
+      <table class="task-table"><thead><tr><th>Неделя с</th><th>Ёмкость</th><th>План</th><th>Факт</th><th>Свободно</th><th>Загрузка</th></tr></thead><tbody>
+      {% for w in e.weeks %}<tr><td data-label="Неделя с">{{ w.start }}</td><td data-label="Ёмкость">{{ w.capacity_minutes|minutes }}</td><td data-label="План">{{ w.planned_minutes|minutes }}</td><td data-label="Факт">{{ w.fact_minutes|minutes }}</td><td data-label="Свободно">{{ w.free_minutes|minutes }}</td><td data-label="Загрузка"{% if w.overload_minutes %} class="report-overload"{% endif %}><div>{{ load(w) }}</div></td></tr>{% endfor %}
+      </tbody></table>
+    </details>{% endfor %}
+  </section>
+  <section id="report-tasks"><h2>Доступные задачи</h2>
+    <p>Активные либо с планом, фактом или завершением в периоде. Закрытое содержимое не отображается. Строки показывают прямые записи, без roll-up.</p>
+    {% if data.tasks %}<table class="task-table"><thead><tr><th>Задача</th><th>Оценка</th><th>План периода</th><th>Факт периода</th><th>Отклонение</th></tr></thead><tbody>
+    {% for t in data.tasks %}<tr><td data-label="Задача"><div><a href="{{ url_for('task_page', task_id=t.id) }}#effort">CKKO-{{ t.id }} · {{ t.title }}</a><small>{{ 'Подзадача · ' if t.is_subtask else '' }}{{ work_kinds[t.work_kind] }}</small></div></td><td data-label="Оценка"><div>{{ t.estimate_minutes|minutes }}<small>{{ estimate_labels[t.estimate_state] }}</small></div></td><td data-label="План периода">{{ t.planned_minutes|minutes }}</td><td data-label="Факт периода">{{ t.fact_minutes|minutes }}</td><td data-label="Отклонение">{{ t.deviation_minutes|minutes }}</td></tr>{% endfor %}
+    </tbody></table>{% else %}<p>Нет доступных задач.</p>{% endif %}
+    {% if data.next_cursor %}<p><a href="{{ request.path }}?{{ dict(range, **dict(filters, cursor=data.next_cursor))|urlencode }}#report-tasks">Следующие задачи →</a></p>{% endif %}
+  </section>
+</main>
+</body>
+</html>

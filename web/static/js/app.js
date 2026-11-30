@@ -135,6 +135,8 @@ const fColumn      = $('#f-column');
 const fPriority    = $('#f-priority');
 const fDeadline    = $('#task-form [data-deadline-fields]');
 const fPlanned     = $('#f-planned-start');
+const fWorkKind    = $('#f-work-kind');
+const fNewPlan     = $('#f-new-plan');
 const fTagSelect   = $('#f-tag-select');
 const tagPickerSel = $('#tag-picker-selected');
 const modalTitleEl = $('#modal-title-text');
@@ -215,6 +217,19 @@ function updateCoAssignees() {
     if (input.checked) count++;
   }
   $('summary span', fCoAssignees).textContent = count ? `(${count})` : '';
+  if (!fId.value) {
+    const target = $('[data-estimate-people]', fNewPlan);
+    const previous = new Map([...target.children].map(field => [field.dataset.user, field]));
+    const primaryName = fAssignee.value ? fAssignee.selectedOptions[0].text : DEPARTMENTS[fDepartment.value]?.staff[selected];
+    const people = selected ? [[selected, primaryName], ...[...fCoAssignees.querySelectorAll('input:checked')].map(field => [field.value, field.parentElement.textContent.trim()])] :
+      [['', taskText('Общий план', 'General estimate')]];
+    target.replaceChildren(...people.map(([id, name]) => {
+      const field = previous.get(String(id)) || $('template', fNewPlan).content.firstElementChild.cloneNode(true);
+      field.dataset.user = id;
+      field.querySelector('legend').textContent = name;
+      return field;
+    }));
+  }
 }
 
 fDepartment?.addEventListener('change', () => renderAssignees());
@@ -236,6 +251,10 @@ function taskDraft() {
     co_assignee_ids: [...fCoAssignees.querySelectorAll('input:checked')].map(input => Number(input.value)).sort((a, b) => a - b),
     column_id: fColumn.value ? Number(fColumn.value) : null,
     department: fDepartment.value,
+    work_kind: fWorkKind.value,
+    ...(!fId.value && {estimates: {people: [...fNewPlan.querySelector('[data-estimate-people]').children].filter(field => field.dataset.user)
+      .map(field => ({user_id: Number(field.dataset.user), planned_minutes: durationValue(field)})),
+    general_minutes: fNewPlan.querySelector('[data-user=""]') ? durationValue(fNewPlan.querySelector('[data-user=""]')) : null}}),
   };
 }
 
@@ -268,6 +287,12 @@ function openTaskModal(data = {}) {
   $('#f-sender-row').hidden = !data.sender;
   $('#f-sender').textContent = data.sender ?? '';
   fDepartment.value = '';
+  fNewPlan.hidden = editing;
+  $('[data-estimate-people]', fNewPlan).replaceChildren();
+  const effortLink = $('#f-edit-plan');
+  effortLink.hidden = !editing;
+  if (editing) effortLink.href = `/tasks/${data.id}#effort`;
+  fWorkKind.value = data.work_kind || 'task';
   fCoAssignees.open = false;
   renderAssignees(data.assignees);
   fColumn.value    = data.column_id || '';
@@ -356,8 +381,8 @@ $('#task-form')?.addEventListener('submit', async event => {
         pendingConflict = error.current;
         const values = $('#task-conflict-fields');
         const labels = LANG === 'ru' ? {title: 'Название', description: 'Описание', priority: 'Приоритет', deadline: 'Срок',
-          tag_ids: 'Метки', assignee_id: 'Исполнитель', co_assignee_ids: 'Соисполнители', column_id: 'Статус', planned_start: 'Плановое начало'} : {title: 'Title', description: 'Description',
-          priority: 'Priority', deadline: 'Due date', tag_ids: 'Tags', assignee_id: 'Assignee', co_assignee_ids: 'Co-assignees', column_id: 'Status', planned_start: 'Planned start'};
+          tag_ids: 'Метки', assignee_id: 'Исполнитель', co_assignee_ids: 'Соисполнители', column_id: 'Статус', planned_start: 'Плановое начало', work_kind: 'Вид работы'} : {title: 'Title', description: 'Description',
+          priority: 'Priority', deadline: 'Due date', tag_ids: 'Tags', assignee_id: 'Assignee', co_assignee_ids: 'Co-assignees', column_id: 'Status', planned_start: 'Planned start', work_kind: 'Work type'};
         const [currentLabel, draftLabel] = LANG === 'ru' ? ['Сейчас', 'Черновик'] : ['Current', 'Draft'];
         const currentValue = key => key === 'tag_ids' ? error.current.tags.map(tag => tag.name).join(', ') :
           key === 'assignee_id' ? ASSIGNEES[error.current.assignee_id] || error.current.assignee_id :
@@ -508,6 +533,7 @@ function buildCardHTML(task) {
         ${task.description ? `<p class="card-desc">${esc(task.description)}</p>` : ''}
         ${task.sender_name ? `<p class="card-sender"${task.self_assigned ? ' hidden' : ''}>${esc(T.taskFrom)} <strong>${esc(task.sender_name)}</strong></p>` : ''}
         <div class="card-meta-row">
+          <a class="card-effort" href="/tasks/${task.id}#effort">${taskText('План', 'Plan')} ${minutesText(task.rollup_planned_minutes)} · ${taskText('факт', 'actual')} ${minutesText(task.rollup_fact_minutes)}${task.estimate_state === 'partial' ? ` · ${taskText('частично', 'partial')}` : ''}</a>
           ${assignee ? `<div class="card-assignee" title="${esc(T.taskAssignee)}: ${esc(assignee)}"><svg width="13" height="13" role="img" aria-label="${esc(T.taskAssignee)}"><use href="#person-icon"/></svg><span>${esc(assignee)}</span>${coworkers.length ? `<details class="assignee-summary"><summary>+${coworkers.length} · ${taskText('соисполнители', 'co-assignees')}</summary><ul>${coworkers.map(person => `<li>${esc(person.name)}</li>`).join('')}</ul></details>` : ''}</div>` : ''}
           ${dl ? `<span class="card-deadline ${dueClass}">${esc(dlDisplay)} · ${esc(DUE_LABELS[task.deadline_status])}</span>` : ''}
           <span class="prio-badge prio-badge-${esc(prio)}">${esc(prioLabel)}</span>

@@ -1,4 +1,5 @@
 {% from 'deadline_fields.html' import deadline_fields %}
+{% from 'duration_fields.html' import duration_fields %}
 <dialog class="modal task-dialog" id="task-operation" aria-labelledby="task-operation-title" data-zone="{{ work_zone }}">
   <form data-mutation>
     <header class="modal-hd"><h2 id="task-operation-title"></h2></header>
@@ -10,6 +11,7 @@
       <label data-command="assignee" hidden>{{ tr('Основной исполнитель', 'Primary assignee') }} <select class="form-input" name="assignee" disabled></select></label>
       <p data-assignment-warning hidden>{{ tr('Если снять основного исполнителя, соисполнители тоже будут сняты.', 'Clearing the primary assignee also removes all co-assignees.') }}</p>
       <div data-command="deadline" hidden>{{ deadline_fields(tr('Дедлайн', 'Deadline')) }}</div>
+      <fieldset data-command="estimate" hidden><legend>{{ tr('План трудозатрат', 'Effort estimate') }}</legend>{{ duration_fields() }}</fieldset>
       <div data-command="destination" hidden>
         <div class="form-row-2">
           <label>{{ tr('Целевая доска', 'Destination board') }} <select class="form-input" name="board" required disabled><option value="">{{ tr('Выберите доску', 'Select a board') }}</option>
@@ -22,6 +24,7 @@
           <label><input type="checkbox" name="assignees"> {{ tr('Исполнителей', 'Assignees') }}</label>
           <label><input type="checkbox" name="dates"> {{ tr('Срок и плановое начало', 'Deadline and planned start') }}</label>
           <label><input type="checkbox" name="subtasks"> {{ tr('Неархивные подзадачи', 'Non-archived subtasks') }}</label>
+          <label><input type="checkbox" name="plan"> {{ tr('Оценки без дат распределения и без факта', 'Estimates without allocations or actuals') }}</label>
         </fieldset>
       </div>
       <pre class="operation-preview" data-operation-preview hidden></pre>

@@ -4,7 +4,7 @@ import json
 import logging
 import re
 from contextlib import closing
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from hashlib import sha256
 from hmac import compare_digest, digest
@@ -44,7 +44,10 @@ from database.migrations import require_schema
 from services.attachments import MAX_BYTES, MAX_ITEMS, access_attachment, add_attachments, list_attachments, upload_slot
 from services.checklists import list_checklists, write_checklist
 from services.comments import list_comments, mark_comments_read, mention_candidates, write_comment
-from services.deadlines import DUE_LABELS, WORK_TZ, deadline_end
+from services.deadlines import DUE_LABELS, WORK_TZ, deadline_end, work_now
+from services.capacity import EXCEPTIONS, calendar
+from services.effort import EFFORT_FIELDS, WORK_KINDS, change_plan, minutes_label, task_effort, work_date, write_time
+from services.reports import week_bounds, workload
 from web.description import render_description
 from services.notifications import CATEGORIES, TASK_SCOPE, preferences
 from services.permissions import TASK_COLLAB
@@ -108,8 +111,9 @@ def task_language():
     return {"due_labels": tr(DUE_LABELS, {"overdue": "Overdue", "soon": "Due soon", "later": "Later", "none": "No deadline", "done": "Completed"})}
 
 
-app.jinja_env.filters.update(fmt_deadline=fmt_deadline, work_timestamp=work_timestamp, description_html=render_description)
-app.jinja_env.globals.update(tr=tr, work_zone=WORK_TZ)
+app.jinja_env.filters.update(fmt_deadline=fmt_deadline, work_timestamp=work_timestamp, description_html=render_description, minutes=minutes_label)
+app.jinja_env.globals.update(tr=tr, work_zone=WORK_TZ, work_kinds=WORK_KINDS,
+                            estimate_labels={"missing": "Без оценки", "partial": "Частичная оценка", "complete": "Полная оценка"})
 
 PRIORITY_LABELS = {
     "low":    {"ru": "Низкий",   "en": "Low"},
@@ -505,7 +509,7 @@ def filtered_columns(user_id, filters):
 
 def board_signature(columns):
     return sha256(json.dumps([(col["id"], col["name"], col["is_done"], [(task["id"], task["version"], task["position"], task["unread_comments"],
-                               task["assignees"], task["deadline_status"], *(task[key] for key in TASK_PROGRESS_FIELDS))
+                                task["assignees"], task["deadline_status"], *(task[key] for key in TASK_PROGRESS_FIELDS + EFFORT_FIELDS))
                               for task in col["tasks"]]) for col in columns], ensure_ascii=False).encode()).hexdigest()
 
 
@@ -740,7 +744,7 @@ def task_page(task_id):
     destinations = [candidate for candidate in get_boards(user_id) + get_boards_shared_with_user(user_id)
                     if candidate.get("role", "editor") == "editor"] if task["can_edit"] else []
     columns = get_columns(task["board_id"]) if task["archived_at"] and task["can_archive"] else []
-    return render_template("task.html", task=task, destinations=destinations, restore_columns=columns,
+    return render_template("task.html", task=task, destinations=destinations, restore_columns=columns, today=work_now().date().isoformat(),
                            priority_labels=PRIORITY_LABELS)
 
 
@@ -760,17 +764,17 @@ def task_dto(task):
             "description_html": render_description(task["description"]), **{key: task[key] for key in (
         "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "assignees", "column_id", "col_name", "is_done",
         "board_id", "department_id", "project_id", "origin_board_id", "version", "created_at", "updated_at", "planned_start", "completed_at", "archived_at", "deadline_status",
-        "can_open_board", "can_edit", "can_transition", "can_archive", "sender_name", "self_assigned", "unread_comments", "is_subtask",
-    ) + TASK_PROGRESS_FIELDS}}
+        "can_open_board", "can_edit", "can_transition", "can_archive", "sender_name", "self_assigned", "unread_comments", "is_subtask", "work_kind",
+    ) + TASK_PROGRESS_FIELDS + EFFORT_FIELDS}}
 
 
 def task_filters(*, scope=None, sort="id", board_id=None, limit=50, archived=False):
     args = request.args
     scope = scope if scope is not None else args.get("scope", "mine")
     flags = ("assigned_to_me", "created_by_me", "unassigned")
-    defaults = {"status": "", "priority": "", "due": "", "sort": sort, "subtasks": "1", **dict.fromkeys(flags, "0")}
+    defaults = {"status": "", "priority": "", "due": "", "estimate_state": "", "sort": sort, "subtasks": "1", **dict.fromkeys(flags, "0")}
     allowed = {"status": ("", "open", "done"), "priority": ("", "low", "medium", "high"),
-               "due": ("", "none", "overdue", "today", "week"), "sort": TASK_SORTS,
+               "due": ("", "none", "overdue", "today", "week"), "sort": TASK_SORTS, "estimate_state": ("", "missing", "partial", "complete"),
                **dict.fromkeys((*flags, "subtasks"), ("0", "1"))}
     values = {key: args.get(key, default) or default for key, default in defaults.items()}
     if scope not in ("mine", "created", "assigned_by", "board", "all") or any(value not in allowed[key] for key, value in values.items()):
@@ -804,7 +808,8 @@ def task_filters(*, scope=None, sort="id", board_id=None, limit=50, archived=Fal
         raise ValueError("Invalid filters")
     values.update(scope=scope, archived=archived, query=query, limit=values.get("limit", limit),
                   status={"": None, "open": 0, "done": 1}[values["status"]], priority=values["priority"] or None,
-                  due=values["due"] or None, **{key: values[key] == "1" for key in (*flags, "subtasks")})
+                  due=values["due"] or None, estimate_state=values["estimate_state"] or None,
+                  **{key: values[key] == "1" for key in (*flags, "subtasks")})
     return values
 
 
@@ -863,7 +868,7 @@ def api_subtasks(task_id):
         return jsonify(result) if result is not None else (jsonify(error="Not found"), 404)
     data = request.get_json(silent=True)
     key = request.headers.get("Idempotency-Key", "")
-    if not isinstance(data, dict) or data.keys() - {"title", "description", "column_id", "version", "deadline", "priority", "assignee_id", "co_assignee_ids"}:
+    if not isinstance(data, dict) or data.keys() - {"title", "description", "column_id", "version", "deadline", "priority", "assignee_id", "co_assignee_ids", "estimates", "work_kind"}:
         return jsonify(error="Invalid subtask"), 400
     version, column = data.get("version"), data.get("column_id")
     if (type(version) is not int or not 0 < version < 2**63 or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", key)
@@ -876,7 +881,7 @@ def api_subtasks(task_id):
         child = add_task(user_id, task["board_id"], column, data.get("title"), description=data.get("description", ""),
                          priority=data.get("priority", "medium"), deadline=data.get("deadline"), assignee_id=data.get("assignee_id"),
                          co_assignee_ids=data.get("co_assignee_ids"), parent_task_id=task_id, parent_version=version,
-                         request_key=key, source_kind="web")
+                         estimates=data.get("estimates"), work_kind=data.get("work_kind", "task"), request_key=key, source_kind="web")
     except PermissionError:
         return jsonify(error="Not found"), 404
     except TaskConflict as exc:
@@ -973,7 +978,7 @@ def api_add_task():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Invalid task"}), 400
-    if data.keys() - {"title", "description", "board_id", "column_id", "tag_ids", "deadline", "planned_start", "priority", "assignee_id", "co_assignee_ids", "department_id", "target_department_id"}:
+    if data.keys() - {"title", "description", "board_id", "column_id", "tag_ids", "deadline", "planned_start", "priority", "assignee_id", "co_assignee_ids", "department_id", "target_department_id", "estimates", "work_kind"}:
         return jsonify(error="Unknown task fields"), 400
     request_key = request.headers.get("Idempotency-Key")
     if request_key is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_key):
@@ -1005,6 +1010,8 @@ def api_add_task():
             tag_ids=data.get("tag_ids"),
             deadline=data.get("deadline"),
             planned_start=data.get("planned_start"),
+            estimates=data.get("estimates"),
+            work_kind=data.get("work_kind", "task"),
             priority=data.get("priority", "medium"),
             assignee_id=data.get("assignee_id"),
             co_assignee_ids=data.get("co_assignee_ids"),
@@ -1047,7 +1054,7 @@ def api_task_board_operation(task_id, action):
             type(data.get(key)) is not int or not 0 < data[key] < 2**63 for key in fields):
         return jsonify(error="Выберите доску и столбец; версия задачи обязательна."), 400
     options = data.get("options", {})
-    names = {"assignees", "dates", "subtasks"} if action == "duplicate" else set()
+    names = {"assignees", "dates", "subtasks", "plan"} if action == "duplicate" else set()
     if (not isinstance(options, dict) or options.keys() - names or any(type(value) is not bool for value in options.values())):
         return jsonify(error="Некорректные параметры копии"), 400
     key = request.headers.get("Idempotency-Key", "")
@@ -1260,6 +1267,107 @@ def api_update_task(task_id, action="edit"):
     if not task:
         return jsonify({"error": "Not found"}), 404
     return jsonify(assignees=task["assignees"], version=task["version"]) if action == "assign" else jsonify(task_dto(task))
+
+
+@app.get("/api/tasks/<int:task_id>/effort")
+@app.get("/api/tasks/<int:task_id>/time-entries")
+@app.post("/api/tasks/<int:task_id>/time-entries", defaults={"operation": "time"})
+@app.put("/api/tasks/<int:task_id>/<any(estimates,allocations):operation>")
+@app.route("/api/time-entries/<int:entry_id>", methods=["PATCH", "DELETE"], defaults={"operation": "time"})
+@login_required
+def api_effort(task_id=None, entry_id=None, operation=None):
+    if not 0 < (task_id if entry_id is None else entry_id) < 2**63:
+        return jsonify(error="Not found"), 404
+    actor = g.user["id"]
+    try:
+        if request.method == "GET":
+            raw = request.args.get("cursor")
+            if raw is not None and (not re.fullmatch(r"[1-9][0-9]{0,18}", raw) or int(raw) >= 2**63):
+                raise ValueError("Некорректная страница.")
+            return jsonify(task_effort(task_id, actor, cursor=int(raw) if raw else None))
+        data = request.get_json(silent=True)
+        version = data.pop("version", None) if isinstance(data, dict) else None
+        if type(version) is not int or not 0 < version < 2**63:
+            raise ValueError("Нужна версия записи или задачи.")
+        if operation == "time":
+            if request.method == "DELETE" and data:
+                raise ValueError("Нужна только версия записи.")
+            result = write_time(actor, task_id=task_id, entry_id=entry_id, version=version, data=data,
+                                request_key=request.headers.get("Idempotency-Key"), delete=request.method == "DELETE")
+            return jsonify(result), 201 if entry_id is None else 200
+        return jsonify(change_plan(task_id, actor, operation, data, version))
+    except PermissionError:
+        return jsonify(error="Запись или задача недоступна."), 404
+    except TaskConflict as exc:
+        return jsonify(error=str(exc)), 409
+    except ValueError as exc:
+        return task_validation_error(exc)
+
+
+def report_period():
+    from_arg, to_arg = request.args.get("from"), request.args.get("to")
+    if from_arg is None and to_arg is None:
+        return week_bounds(work_now().date())
+    start, end = work_date(from_arg), work_date(to_arg)
+    if not 1900 <= start.year <= end.year <= 9998 or not 0 <= (end - start).days < 93:
+        raise ValueError("Выберите период до 93 дней.")
+    return start, end
+
+
+@app.get("/analytics")
+@app.get("/workload")
+@app.get("/api/reports/<any(summary,departments,workload,'plan-fact'):report>")
+@app.get("/api/capacity", defaults={"report": "capacity"})
+@login_required
+def analytics(report=None):
+    try:
+        start, end = report_period()
+        scope = request.args.get("scope") or None
+        if scope not in (None, "mine", "team"):
+            raise ValueError("Неизвестная область отчёта.")
+        filters = {}
+        for key in ("department_id", "project_id", "user_id", "cursor"):
+            if raw := request.args.get(key):
+                if not re.fullmatch(r"[1-9][0-9]{0,18}", raw) or int(raw) >= 2**63:
+                    raise ValueError("Некорректный фильтр отчёта.")
+                filters[key] = int(raw)
+        data = workload(g.user["id"], start=start, end=end, scope=scope, details=report != "capacity", **filters)
+    except PermissionError:
+        return (jsonify(error="Отчёт недоступен."), 404) if report else ("Отчёт недоступен. <a href='/workload'>Моя загрузка</a>", 404)
+    except ValueError as exc:
+        return task_validation_error(exc) if report else ("Некорректный период или фильтр. <a href='/workload'>Сбросить</a>", 400)
+    if report == "capacity":
+        return jsonify({"from": data["from"], "to": data["to"], "capacity_minutes": data["summary"]["capacity_minutes"],
+                        "employees": [{"id": e["id"], "name": e["name"], "capacity_minutes": e["capacity_minutes"],
+                                       "weeks": [{"start": w["start"], "capacity_minutes": w["capacity_minutes"]} for w in e["weeks"]]} for e in data["employees"]]})
+    if report:
+        return jsonify(data)
+    return render_template("reports.html", data=data, filters=filters, is_analytics=request.path == "/analytics")
+
+
+@app.get("/work-calendars/<int:user_id>", defaults={"html": True}, endpoint="work_calendar_page")
+@app.route("/api/work-calendars/<int:user_id>", methods=["GET", "PUT"])
+@login_required
+def work_calendar(user_id, html=False):
+    if not 0 < user_id < 2**63:
+        return ("Календарь недоступен", 404) if html else (jsonify(error="Not found"), 404)
+    try:
+        start, end = report_period()
+        change = None
+        if request.method == "PUT":
+            change = request.get_json(silent=True)
+            if not isinstance(change, dict):
+                raise ValueError("Некорректная операция календаря.")
+        result = calendar(g.user["id"], user_id, start=start, end=end, change=change)
+    except PermissionError:
+        return ("Календарь недоступен", 404) if html else (jsonify(error="Not found"), 404)
+    except TaskConflict as exc:
+        return jsonify(error=str(exc)), 409
+    except ValueError as exc:
+        return ("Некорректный период", 400) if html else task_validation_error(exc)
+    if html:
+        return render_template("calendar.html", calendar=result, start=start.isoformat(), end=end.isoformat(), exceptions=EXCEPTIONS)
+    return jsonify(result)
 
 
 # ── Tag API ───────────────────────────────────────────────────────────────────

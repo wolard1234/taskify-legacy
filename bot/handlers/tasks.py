@@ -25,6 +25,7 @@ from database.db import (
 )
 from services.attachments import list_attachments
 from services.deadlines import DUE_LABELS, deadline_end, work_now
+from services.effort import minutes_label
 
 router = Router()
 
@@ -123,6 +124,8 @@ def task_actions_kb(task: dict, next_column: dict | None, source: str) -> Inline
         )])
     unread = f" ({task['unread_comments']} новых)" if task["unread_comments"] else ""
     kb.append([InlineKeyboardButton(text=f"Комментарии{unread}", callback_data=f"comments:l:{task['id']:x}")])
+    if task["can_log"]:
+        kb.append([InlineKeyboardButton(text="Внести время", callback_data=f"effort:new:{task['id']:x}:{task['version']:x}")])
     if task["has_checklists"]:
         kb.append([InlineKeyboardButton(text="Чек-листы", callback_data=f"cl:v:{task['id']:x}")])
     footer = []
@@ -177,7 +180,12 @@ def _fmt_full(t: dict) -> str:
     desc = "\n\n" + escape(t["description"][:560]) + ("…" if len(t["description"]) > 560 else "") if t["description"] else ""
     archived = " · В архиве" if t["archived_at"] else ""
     discussion = f"\nКомментарии: {t['comment_count']} · новых: {t['unread_comments']}" if t["comment_count"] else ""
-    return f"<code>CKKO-{t['id']}</code>{archived} <b>{escape(title)}</b>\n{prio}{tag_str}{dl}{board}{col}{people}{progress}{discussion}{desc}"
+    effort = f"\nПлан: {minutes_label(t['planned_minutes'])} · факт: {minutes_label(t['fact_minutes'])}"
+    if t["estimate_state"] == "partial":
+        effort += " · оценка частичная"
+    if t["subtask_total"]:
+        effort += f"\nС подзадачами: {minutes_label(t['rollup_planned_minutes'])} / {minutes_label(t['rollup_fact_minutes'])}"
+    return f"<code>CKKO-{t['id']}</code>{archived} <b>{escape(title)}</b>\n{prio}{tag_str}{dl}{board}{col}{people}{progress}{discussion}{effort}{desc}"
 
 
 def _parse_add(text: str):
@@ -301,7 +309,7 @@ async def cb_menu_add(call: CallbackQuery, state: FSMContext):
 
 
 TASK_LIST_MENU = r"(?:list|all|set|arc)"
-TASK_LIST_PAGE = r"[0-9]{1,9}(?::[aod][almh])?"
+TASK_LIST_PAGE = r"[0-9]{1,9}(?::[aod][almh][mpc]?)?"
 
 
 @router.callback_query(F.data.regexp(rf"^menu:{TASK_LIST_MENU}(?::{TASK_LIST_PAGE})?$"))
@@ -313,10 +321,12 @@ async def cb_menu_tasks(call: CallbackQuery, user: dict):
 
 async def show_task_list(target: Message | CallbackQuery, user_id: int, kind: str, page: int, selection=None):
     default = "oa" if kind == "list" else "aa"
-    status, priority = selection or default
+    status, priority, *estimate = selection or default
+    estimate = estimate[0] if estimate else ""
     page_size = 8
     visible, total, offset, _ = list_tasks(user_id, scope={"list": "mine", "set": "assigned_by", "all": "all", "arc": "all"}[kind],
         archived=kind == "arc", status={"a": None, "o": 0, "d": 1}[status], priority={"a": None, "l": "low", "m": "medium", "h": "high"}[priority],
+        estimate_state={"": None, "m": "missing", "p": "partial", "c": "complete"}[estimate],
         sort="position", limit=page_size, offset=page * page_size, counted=True)
     last_page = (total - 1) // page_size
     page = offset // page_size
@@ -336,10 +346,12 @@ async def show_task_list(target: Message | CallbackQuery, user_id: int, kind: st
         callback_data=f"task:view:{task['id']}:{kind}:{page}{suffix}",
     )] for task in visible]
     rows.extend([
-        [InlineKeyboardButton(text=("✓ " if status == value else "") + label, callback_data=f"menu:{kind}:0:{value}{priority}")
+        [InlineKeyboardButton(text=("✓ " if status == value else "") + label, callback_data=f"menu:{kind}:0:{value}{priority}{estimate}")
          for value, label in (("a", "Все"), ("o", "Активные"), ("d", "Готовые"))],
-        [InlineKeyboardButton(text=("✓ " if priority == value else "") + label, callback_data=f"menu:{kind}:0:{status}{value}")
+        [InlineKeyboardButton(text=("✓ " if priority == value else "") + label, callback_data=f"menu:{kind}:0:{status}{value}{estimate}")
          for value, label in (("a", "Любой"), ("h", "Высокий"), ("m", "Средний"), ("l", "Низкий"))],
+        [InlineKeyboardButton(text=("✓ " if estimate == value else "") + label, callback_data=f"menu:{kind}:0:{status}{priority}{value}")
+         for value, label in (("", "Все оценки"), ("m", "Без оценки"), ("p", "Частичные"))],
     ])
     if last_page > 0:
         lines.append(f"Страница {page + 1} из {last_page + 1}")

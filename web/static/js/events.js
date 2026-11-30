@@ -4,9 +4,12 @@ const eventLabels = {
   'comment.created': 'Новый комментарий', 'comment.updated': 'Правка комментария', 'comment.deleted': 'Удаление комментария',
   'attachment.added': 'Добавление вложений', 'attachment.removed': 'Удаление вложения',
   'subtask.created': 'Новая подзадача', 'checklist.changed': 'Изменение чек-листа',
+  'task.estimates': 'Изменение оценок', 'task.allocations': 'Распределение плана', 'time.changed': 'Изменение факта времени',
   'employee.access': 'Изменение допуска', 'department.saved': 'Изменение отдела', 'project.saved': 'Изменение проекта',
   'project.membership': 'Участие в проекте', 'board.scope': 'Область доступа доски', 'board.membership': 'Участие в доске',
   'board.legacy_routing': 'Настройка прежнего маршрута', 'board.deleted': 'Удаление пустой доски', 'tag.deleted': 'Удаление метки',
+  'calendar.pattern': 'Рабочий график', 'calendar.delete_pattern': 'Удаление графика',
+  'calendar.exception': 'Исключение календаря', 'calendar.delete_exception': 'Удаление исключения',
 };
 const fieldLabels = {
   title: 'Название', description: 'Описание', board_id: 'Доска', department_id: 'Отдел', column: 'Столбец',
@@ -14,6 +17,7 @@ const fieldLabels = {
   completed_at: 'Завершено', archived_at: 'Архивировано', archived_by_id: 'Архивировал', position: 'Порядок',
   origin_board_id: 'Исходная доска', origin_project_id: 'Исходный проект', comment: 'Комментарий', mentions: 'Упоминания', attachments: 'Вложения',
   subtasks: 'Подзадачи', checklist: 'Чек-лист', checklist_item: 'Пункт чек-листа',
+  estimates: 'Оценки', allocations: 'Распределение по датам', time: 'Запись времени', work_kind: 'Вид работы',
 };
 
 document.addEventListener('toggle', event => {
@@ -43,8 +47,18 @@ document.addEventListener('toggle', event => {
         item.append(heading);
         if (entry.resource_type) item.append(document.createTextNode(` · ${entry.resource_type} #${entry.resource_id}`));
         const differences = entry.changes ?? {change: {old: entry.old, new: entry.new}};
-        const display = value => value === null ? '—' : (Array.isArray(value) ? value.map(entry => entry.name ?? (entry.id ? `#${entry.id}` : entry)).join(', ') || '—' :
-          (typeof value === 'object' ? value.name || JSON.stringify(value) : String(value)));
+        const display = value => {
+          if (value === null) return '—';
+          if (Array.isArray(value)) return value.map(display).join(', ') || '—';
+          if (typeof value !== 'object') return String(value);
+          if (value.work_date) return `#${value.user_id} · ${value.work_date} · ${minutesText(value.duration_minutes ?? value.planned_minutes)}${value.note ? ` · ${value.note}` : ''}`;
+          if (Object.hasOwn(value, 'general_minutes')) return [
+            `общая: ${minutesText(value.general_minutes)}`, ...value.people.map(display),
+            `пул: ${minutesText(value.pending_minutes)}`, `учтено: ${minutesText(value.retained_minutes)}`,
+          ].join('; ');
+          if (Object.hasOwn(value, 'planned_minutes')) return `#${value.user_id}: ${minutesText(value.planned_minutes)}`;
+          return value.name || (value.id ? `#${value.id}` : JSON.stringify(value));
+        };
         for (const [key, change] of Object.entries(differences)) {
           const line = document.createElement('p');
           line.textContent = `${fieldLabels[key] || (key === 'change' ? 'До → после' : key)}: ${display(change.old)} → ${display(change.new)}`;

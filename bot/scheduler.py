@@ -12,10 +12,12 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot.navigation import back_to_menu_kb
+from bot.handlers.effort import report_line
 from database.db import get_connection
-from services.notifications import REASONS, TASK_SCOPE, WORK_TZ, enqueue, preferences, quiet_until
+from services.notifications import REASONS, TASK_SCOPE, WORK_TZ, enqueue, overrun_managers, preferences, quiet_until
 from services.permissions import TASK_ASSIGNED
 from services.deadlines import deadline_end, deadline_status, work_now
+from services.reports import week_bounds, workload
 from settings import web_origin
 
 
@@ -43,16 +45,35 @@ def schedule_notifications(now):
                     suffix = f":{revision}" if revision else ""
                     enqueue(conn, reason, {"task_id": task["id"], "deadline": task["deadline"], "deadline_revision": revision},
                             {user: {reason}}, key=f"{reason}:{task['id']}:{task['deadline']}:{user}{suffix}")
-        for person in conn.execute("""SELECT u.id, COALESCE(p.timezone, ?) AS zone FROM users u
+        for person in conn.execute("""SELECT u.id, COALESCE(p.timezone, ?) AS zone,
+            (EXISTS (SELECT 1 FROM departments d WHERE d.lead_id=u.id) OR
+             EXISTS (SELECT 1 FROM organization_members m WHERE m.user_id=u.id AND m.role IN ('director','admin'))) AS manages FROM users u
             LEFT JOIN notification_preferences p ON u.id = p.user_id WHERE u.admission_status = 'active' AND u.telegram_id > 0
             AND (EXISTS (SELECT 1 FROM task_assignees a WHERE a.user_id=u.id) OR
                 EXISTS (SELECT 1 FROM departments d WHERE d.lead_id=u.id) OR
                 EXISTS (SELECT 1 FROM organization_members m WHERE m.user_id=u.id AND m.role IN ('director','admin')))""", (WORK_TZ,)):
             at = datetime.fromtimestamp(now, ZoneInfo(person["zone"]))
-            if at.hour < digest_hour:
-                continue
-            for reason in ("digest", "team_digest"):
-                enqueue(conn, reason, {}, {person["id"]: {reason}}, key=f"{reason}:{person['id']}:{at.date().isoformat()}")
+            user_id = person["id"]
+            enabled = preferences(conn, user_id)["enabled"]
+            if at.hour >= digest_hour:
+                for reason in (("digest", "team_digest") if person["manages"] else ("digest",)):
+                    if enabled[reason]:
+                        enqueue(conn, reason, {}, {user_id: {reason}}, key=f"{reason}:{user_id}:{at.date().isoformat()}")
+                if person["manages"] and at.weekday() == 0 and enabled["weekly_digest"]:
+                    end = at.date() - timedelta(days=1)
+                    enqueue(conn, "weekly_digest", {"end": end.isoformat()}, {user_id: {"weekly_digest"}}, key=f"weekly_digest:{user_id}:{end}")
+            if person["manages"] and enabled["overload"]:
+                start, end = week_bounds(local.date())
+                key = f"overload:{user_id}:{start}"
+                if conn.execute("SELECT 1 FROM notification_jobs WHERE dedupe_key=?", (key,)).fetchone() or not conn.execute(
+                        "SELECT 1 FROM capacity_allocations WHERE work_date BETWEEN ? AND ? LIMIT 1", (start.isoformat(), end.isoformat())).fetchone():
+                    continue
+                try:
+                    report = workload(user_id, start=start, end=end, scope="team", now=local, connection=conn, details=False)
+                except PermissionError:
+                    continue
+                if report["summary"]["overloaded_people"] or report["summary"]["overload_minutes"]:
+                    enqueue(conn, "overload", {"week": start.isoformat()}, {user_id: {"overload"}}, key=key)
 
 
 def notification_message(conn, row, reasons):
@@ -69,18 +90,28 @@ def notification_message(conn, row, reasons):
         if len(tasks) > 10:
             text += "\nОстальные — в списке «Мои задачи»."
         return text, [[InlineKeyboardButton(text="Мои задачи", callback_data="menu:list")]]
-    if row["kind"] == "team_digest":
-        departments = conn.execute("""SELECT d.id, d.name FROM departments d WHERE d.lead_id = ? OR EXISTS (
-            SELECT 1 FROM organization_members m WHERE m.user_id = ? AND m.org_id = d.org_id AND m.role IN ('director','admin'))
-            ORDER BY d.name LIMIT 12""", (user_id, user_id)).fetchall()
-        if not departments:
+    if row["kind"] in ("team_digest", "weekly_digest", "overload"):
+        today = work_now().date()
+        if row["kind"] == "weekly_digest":
+            end = datetime.fromisoformat(context["end"]).date()
+            if not 0 < (today - end).days <= 7:
+                return None
+            start = end - timedelta(days=6)
+        else:
+            start, end = week_bounds(today)
+        if row["kind"] == "overload" and context["week"] != start.isoformat():
             return None
-        lines = []
-        for d in departments:
-            count = conn.execute("""SELECT COUNT(*) FROM tasks t JOIN columns c ON c.id=t.column_id
-                WHERE t.department_id=? AND t.archived_at IS NULL AND NOT c.is_done""", (d["id"],)).fetchone()[0]
-            lines.append(f"{escape(d['name'][:90])}: {count} активных")
-        return "<b>Сводка по отделам</b>\n" + "\n".join(lines), []
+        try:
+            data = workload(user_id, start=start, end=end, scope="team", connection=conn, details=False)
+        except PermissionError:
+            return None
+        summary = data["summary"]
+        if not data["options"]["departments"] or row["kind"] == "overload" and not (summary["overloaded_people"] or summary["overload_minutes"]):
+            return None
+        origin = web_origin()
+        buttons = [[InlineKeyboardButton(text="Открыть аналитику", url=f"{origin}/analytics?scope=team&from={start}&to={end}")]] if origin.startswith("https://") else []
+        lines = [f"{escape(d['name'][:50])}: {report_line(d)}" for d in data["groups"]["department"][:8]] if row["kind"] != "overload" else []
+        return "\n".join([f"<b>{REASONS[row['kind']][1]}</b> · {start:%d.%m}–{end:%d.%m}", report_line(summary), *lines]), buttons
     if row["kind"] == "admitted":
         return "<b>Доступ подтверждён</b>\nОткройте меню бота.", []
     if row["kind"] == "invited":
@@ -91,6 +122,27 @@ def notification_message(conn, row, reasons):
         rows = [[InlineKeyboardButton(text="Открыть доску", url=f"{origin}/?board_id={context['board_id']}")]] if origin.startswith("https://") else []
         return "<b>Вас добавили в доску</b>", rows
     task = conn.execute("SELECT t.*, c.is_done " + TASK_SCOPE + " AND t.id = ?", (user_id, context["task_id"])).fetchone()
+    if "overrun" in reasons:
+        worker = context["worker_id"]
+        assigned = conn.execute("SELECT 1 FROM task_assignees WHERE task_id=? AND user_id=?", (context["task_id"], worker)).fetchone()
+        manager = user_id in overrun_managers(conn, context["task_id"])
+        if not manager and (user_id != worker or task is None or not assigned):
+            return None
+        reportable = conn.execute("SELECT 1 FROM tasks WHERE id=? AND archived_at IS NULL", (context["task_id"],)).fetchone()
+        if not reportable:
+            return None
+        for item in context["overruns"]:
+            target = item["user_id"]
+            plan = conn.execute("SELECT planned_minutes FROM task_estimates WHERE task_id=? AND user_id=?", (context["task_id"], target)).fetchone() if target else conn.execute(
+                "SELECT planned_minutes FROM task_effort WHERE task_id=? AND estimate_state='complete'", (context["task_id"],)).fetchone()
+            fact = conn.execute("SELECT COALESCE(SUM(duration_minutes),0) FROM time_entries WHERE task_id=? AND deleted_at IS NULL AND (?=0 OR user_id=?)",
+                                (context["task_id"], target, target)).fetchone()[0]
+            if plan and plan[0] == item["plan"] and fact > plan[0]:
+                if task is None:
+                    return "<b>Превышен план времени</b>\nВ задаче вашей области факт превысил оценку. Закрытые данные не показываются.", []
+                break
+        else:
+            return None
     if task is None:
         return None
     setters = (task["setter_id"],) if task["setter_id"] is not None else (task["user_id"], task["assigned_by_id"])

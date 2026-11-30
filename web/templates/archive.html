@@ -15,7 +15,7 @@
     <p>{{ tr('Найдено', 'Found') }}: {{ total }}</p>
     {% if tasks %}
     <table class="task-table">
-      {% set headings = [tr('Задача', 'Task'), tr('Доска / проект / отдел', 'Board / Project / Department'), tr('Исполнители', 'Assignees'), tr('Статус / приоритет', 'Status / Priority'), tr('Срок', 'Deadline'), tr('Метки', 'Tags')] + ([tr('Архив', 'Archive')] if archived else []) %}
+      {% set headings = [tr('Задача', 'Task'), tr('Доска / проект / отдел', 'Board / Project / Department'), tr('Исполнители', 'Assignees'), tr('Статус / приоритет', 'Status / Priority'), tr('Срок', 'Deadline'), tr('Метки', 'Tags'), tr('План / факт', 'Plan / actual')] + ([tr('Архив', 'Archive')] if archived else []) %}
       <thead><tr>{% for heading in headings %}<th scope="col">{{ heading }}</th>{% endfor %}</tr></thead>
       <tbody>
       {% for task in tasks %}
@@ -26,7 +26,8 @@
         <td data-label="{{ headings[3] }}"><div>{{ task.col_name or '—' }}<small>{{ priority_labels[task.priority][tr('ru', 'en')] }}</small></div></td>
         <td data-label="{{ headings[4] }}"><span class="due-{{ task.deadline_status }}">{{ task.deadline|fmt_deadline or '—' }}<small>{{ due_labels[task.deadline_status] }}</small></span></td>
         <td data-label="{{ headings[5] }}">{{ task.tags|map(attribute='name')|join(', ') or '—' }}</td>
-        {% if archived %}<td data-label="{{ headings[6] }}"><div>{{ task.archived_at|work_timestamp or '—' }}
+        <td data-label="{{ headings[6] }}"><div>{{ task.planned_minutes|minutes }} / {{ task.fact_minutes|minutes }}<small>{{ estimate_labels[task.estimate_state] }}</small></div></td>
+        {% if archived %}<td data-label="{{ headings[7] }}"><div>{{ task.archived_at|work_timestamp or '—' }}
           {% if task.can_archive and task.column_id %}
           <form action="{{ url_for('restore_archived_task', task_id=task.id) }}" method="post" data-native-save>
             <input type="hidden" name="csrf" value="{{ session.csrf }}">

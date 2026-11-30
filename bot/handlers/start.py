@@ -41,6 +41,7 @@ def main_menu_kb(user: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="Поставленные мной", callback_data="menu:set"),
          InlineKeyboardButton(text="Архив", callback_data="menu:arc")],
         [InlineKeyboardButton(text="Уведомления", callback_data="menu:notifications")],
+        [InlineKeyboardButton(text="Мой учёт времени", callback_data="menu:time")],
     ]
     scope = employee_scope(user["id"])
     if scope["role"] in ("admin", "director") or scope["leads"]:
@@ -48,6 +49,7 @@ def main_menu_kb(user: dict) -> InlineKeyboardMarkup:
             text="Все отделы" if scope["role"] in ("admin", "director") else "Мои отделы",
             callback_data="menu:departments",
         )])
+        rows.append([InlineKeyboardButton(text="Статистика отдела", callback_data="menu:department-time")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

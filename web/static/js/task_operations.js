@@ -42,7 +42,7 @@ if (operationDialog) {
   const rebase = form.querySelector('[data-rebase]');
   const copyOptions = form.querySelector('[data-copy-options]');
   const warning = form.querySelector('[data-assignment-warning]');
-  const {title, priority, assignee, board, column, assignees, dates, subtasks} = form.elements;
+  const {title, priority, assignee, board, column, assignees, dates, subtasks, plan} = form.elements;
   const labels = {create: taskText('Новая задача', 'New task'), archive: taskText('Архивировать задачу', 'Archive task'),
     priority: taskText('Изменить приоритет', 'Change priority'), assignee: taskText('Изменить исполнителя', 'Change assignee'),
     deadline: taskText('Изменить срок', 'Change deadline'), duplicate: taskText('Дублировать задачу', 'Duplicate task'),
@@ -83,7 +83,7 @@ if (operationDialog) {
     formBaselines.delete(form);
     preview.hidden = rebase.hidden = warning.hidden = true;
     copyOptions.hidden = command !== 'duplicate';
-    const chosen = transfer() ? ['destination'] : command === 'create' ? ['title', 'assignee', 'deadline'] : [command];
+    const chosen = transfer() ? ['destination'] : command === 'create' ? ['title', 'assignee', 'deadline', 'estimate'] : [command];
     for (const group of groups) {
       group.hidden = !chosen.includes(group.dataset.command);
       group.querySelectorAll('input, select').forEach(field => field.disabled = group.hidden);
@@ -180,7 +180,7 @@ if (operationDialog) {
       path += `/${command}`;
       method = 'POST';
       body = {board_id: Number(board.value), column_id: Number(column.value), expected_version: current.version,
-        ...(command === 'duplicate' && {options: {assignees: assignees.checked, dates: dates.checked, subtasks: subtasks.checked}}),
+        ...(command === 'duplicate' && {options: {assignees: assignees.checked, dates: dates.checked, subtasks: subtasks.checked, plan: plan.checked}}),
         ...(confirmation && {confirmation})};
     } else if (command === 'archive') {
       path += '/archive';
@@ -189,6 +189,8 @@ if (operationDialog) {
     } else if (command === 'create') {
       method = 'POST';
       body = {board_id: activeBoard, column_id: targetColumn, title: title.value.trim(), deadline, assignee_id: Number(assignee.value) || null};
+      const estimate = durationValue(form.querySelector('[data-command=estimate]'));
+      if (estimate !== null) body.estimates = body.assignee_id ? {people: [{user_id: body.assignee_id, planned_minutes: estimate}]} : {general_minutes: estimate};
     } else {
       method = 'PATCH';
       body = {version: current.version};
@@ -217,7 +219,9 @@ if (operationDialog) {
             taskText('Копия получит новый номер. Будут скопированы разрешённые метки и структура чек-листов без отметок, но не история, комментарии или файлы.', 'The copy gets a new number. Eligible tags and unchecked checklist items are copied, but history, comments and files are not.'),
           ...result.entries.map(item => [item.title, item.deadline ? `${taskText('срок', 'due')} ${item.deadline}` : taskText('без срока', 'no deadline'),
             item.planned_start ? `${taskText('начало', 'start')} ${item.planned_start}` : '',
-            item.assignees.map(a => a.name).join(', ') || taskText('без исполнителя', 'unassigned'),
+             item.assignees.map(a => a.name).join(', ') || taskText('без исполнителя', 'unassigned'),
+             item.estimates ? `${taskText('План', 'Plan')}: ${item.estimates.people?.map(p => `${item.assignees.find(a => a.user_id === p.user_id)?.name}: ${minutesText(p.planned_minutes)}`).join(', ') || minutesText(item.estimates.general_minutes ?? null)}` : '',
+             item.pending_plan_minutes != null ? `${taskText('Пул переноса', 'Plan pool')}: ${minutesText(item.pending_plan_minutes)}` : '',
             item.tags.join(', '), item.skipped_tags.length ? taskText('Не копируются: ', 'Not copied: ') + item.skipped_tags.join(', ') : ''].filter(Boolean).join(' · ')),
           result.description, ...result.problems,
         ].filter(Boolean).join('\n\n');

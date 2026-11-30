@@ -1,0 +1,6 @@
+{% macro duration_fields(max_hours=8760, required=false) %}
+<div class="duration-fields" data-duration>
+  <label>{{ tr('Часы', 'Hours') }} <input class="form-input" data-hours type="number" min="0" max="{{ max_hours }}" step="1" inputmode="numeric"{% if required %} required{% endif %}></label>
+  <label>{{ tr('Минуты', 'Minutes') }} <input class="form-input" data-minutes type="number" min="0" max="59" step="1" inputmode="numeric"></label>
+</div>
+{% endmacro %}

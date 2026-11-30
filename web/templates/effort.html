@@ -1,0 +1,41 @@
+{% from 'duration_fields.html' import duration_fields %}
+<details class="task-section" id="effort" data-today="{{ today }}">
+  <summary>Трудозатраты <span data-effort-summary>· план {{ task.rollup_planned_minutes|minutes }} · факт {{ task.rollup_fact_minutes|minutes }}</span></summary>
+  <p role="status" data-effort-status></p>
+  <button class="btn-ghost" type="button" data-refresh>Сверить с сервером</button>
+  <dl class="task-dates" data-effort-values></dl>
+  <p>Оценка не задаёт даты. Фактическое время не ограничено планом.</p>
+  <ul class="work-list" data-effort-people hidden></ul>
+  <form data-estimates hidden>
+    <fieldset><legend>Оценки исполнителей</legend><p>Пусто — не оценено; 0 — явная нулевая оценка.</p>
+      <div data-people></div>
+      <template><fieldset data-person><legend></legend><small data-current></small>{{ duration_fields() }}</fieldset></template>
+      <fieldset data-transfer hidden><legend>Перенести минуты из пула в увеличенные оценки</legend>{{ duration_fields(884760) }}</fieldset>
+    </fieldset>
+    <button type="submit" class="btn-primary">Сохранить оценки</button>
+  </form>
+  <section>
+    <h3>Распределение по рабочим датам</h3>
+    <ul class="work-list" data-allocations></ul>
+    <form data-allocation hidden>
+      <div class="form-row-2"><label>Исполнитель <select class="form-input" name="user_id" required></select></label>
+      <label>Рабочая дата <input class="form-input" type="date" name="work_date" required value="{{ today }}"></label></div>
+      {{ duration_fields(24) }}
+      <small>0 удаляет распределение на выбранную дату.</small>
+      <button type="submit" class="btn-primary">Сохранить распределение</button>
+    </form>
+  </section>
+  <section>
+    <h3>Фактические записи</h3>
+    <form data-log hidden>
+      <p data-log-label>Новая запись времени</p>
+      <label>Дата работы <input class="form-input" type="date" name="work_date" required value="{{ today }}" max="{{ today }}"></label>
+      {{ duration_fields(24) }}
+      <label>Примечание <input class="form-input" name="note" maxlength="500"></label>
+      <button type="submit" class="btn-primary">Записать время</button>
+      <button type="button" class="btn-ghost" data-cancel-edit hidden>Отменить правку</button>
+    </form>
+    <ul class="work-list" data-entries></ul>
+    <button class="btn-ghost" type="button" data-more hidden>Ещё записи</button>
+  </section>
+</details>

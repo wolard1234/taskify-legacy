@@ -1,15 +1,6 @@
 const taskCsrf = document.querySelector('meta[name="csrf-token"]');
 const taskActor = Number(document.querySelector('meta[name="actor-id"]').content);
 
-async function taskRequest(url, method = 'GET', body, key) {
-  const response = await fetch(url, {method, headers: {
-    'X-CSRF-Token': taskCsrf.content, ...(body && {'Content-Type': 'application/json'}), ...(key && {'Idempotency-Key': key}),
-  }, body: body ? JSON.stringify(body) : undefined});
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw Object.assign(new Error(data.error || 'Запрос не выполнен.'), {status: response.status});
-  return data;
-}
-
 const commentsPanel = document.querySelector('#comments');
 const commentPath = `/api/tasks/${commentsPanel.dataset.task}`;
 const commentItems = commentsPanel.querySelector('ol');

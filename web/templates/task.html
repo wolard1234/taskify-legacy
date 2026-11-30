@@ -1,4 +1,5 @@
 {% from 'attachment_picker.html' import attachment_picker %}
+{% from 'duration_fields.html' import duration_fields %}
 <!doctype html>
 <html lang="{{ tr('ru', 'en') }}">
 <head>
@@ -13,6 +14,7 @@
   <script defer src="{{ url_for('static', filename='js/task_operations.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/task.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/work_items.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='js/effort.js') }}"></script>
 </head>
 <body class="organization-page">
   <main>
@@ -30,6 +32,7 @@
         <div><dt>{{ tr('Изменена', 'Updated') }}</dt><dd>{{ task.updated_at|work_timestamp or tr('Неизвестно', 'Unknown') }}</dd></div>
         <div><dt>{{ tr('Плановое начало', 'Planned start') }}</dt><dd>{{ task.planned_start or tr('Не задано', 'Not set') }}</dd></div>
         <div><dt>{{ tr('Завершена', 'Completed') }}</dt><dd>{{ task.completed_at|work_timestamp or '—' }}</dd></div>
+        <div><dt>{{ tr('Вид работы', 'Work type') }}</dt><dd>{{ work_kinds[task.work_kind] }}</dd></div>
       </dl>
       {% if task.tags %}<p>{{ tr('Метки', 'Tags') }}: {{ task.tags|map(attribute='name')|join(', ') }}</p>{% endif %}
       {% if task.can_open_board and not task.archived_at %}<a class="btn-ghost" href="{{ url_for('board', board_id=task.board_id, task_id=task.id) }}">{{ tr('Открыть на доске', 'Open on board') }}</a>{% endif %}
@@ -57,6 +60,7 @@
         <button type="submit" class="btn-ghost">{{ tr('Восстановить', 'Restore') }}</button>
       </form>
       {% endif %}
+      {% include 'effort.html' %}
       {% if not task.is_subtask %}
       <details class="task-section" id="subtasks">
         <summary>Подзадачи <span data-progress>{{ task.subtask_done }}/{{ task.subtask_total }}</span></summary>
@@ -71,8 +75,9 @@
               <label>Исполнитель <select class="form-input" name="assignee_id"></select></label>
               <label>Статус <select class="form-input" name="column_id"></select></label>
               <label>Дедлайн <input class="form-input" type="datetime-local" name="deadline"></label>
-              <label>Приоритет <select class="form-input" name="priority"><option value="medium">Средний</option><option value="low">Низкий</option><option value="high">Высокий</option></select></label>
+             <label>Приоритет <select class="form-input" name="priority"><option value="medium">Средний</option><option value="low">Низкий</option><option value="high">Высокий</option></select></label>
             </div>
+            <fieldset><legend>Оценка трудозатрат</legend>{{ duration_fields() }}</fieldset>
             <button type="submit" class="btn-primary">Создать подзадачу</button>
           </form>
         </details>

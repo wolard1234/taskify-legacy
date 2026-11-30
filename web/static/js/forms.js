@@ -4,6 +4,34 @@ const busyFields = new WeakMap();
 const discardMessage = document.documentElement.lang === 'en'
   ? 'Discard unsaved changes?' : 'Отбросить несохранённые изменения?';
 
+function durationValue(container, ...values) {
+  const hours = container.querySelector('[data-hours]');
+  const minutes = container.querySelector('[data-minutes]');
+  if (values.length) {
+    const [value] = values;
+    hours.value = value === null ? '' : Math.floor(value / 60);
+    minutes.value = value === null ? '' : value % 60;
+  }
+  return hours.value === '' && minutes.value === '' ? null : Number(hours.value) * 60 + Number(minutes.value);
+}
+
+function minutesText(value) {
+  const en = document.documentElement.lang === 'en';
+  if (value === null) return en ? 'Not set' : 'Не задано';
+  const hours = Math.floor(Math.abs(value) / 60), minutes = Math.abs(value) % 60;
+  return `${value < 0 ? '−' : ''}${[hours && `${hours} ${en ? 'h' : 'ч'}`, (minutes || !hours) && `${minutes} ${en ? 'min' : 'мин'}`].filter(Boolean).join(' ')}`;
+}
+
+async function taskRequest(url, method = 'GET', body, key) {
+  const response = await fetch(url, {method, headers: {
+    'X-CSRF-Token': document.querySelector('meta[name=csrf-token]').content,
+    ...(body && {'Content-Type': 'application/json'}), ...(key && {'Idempotency-Key': key}),
+  }, body: body ? JSON.stringify(body) : undefined});
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw Object.assign(new Error(data.error || 'Запрос не выполнен.'), {status: response.status});
+  return data;
+}
+
 function watchForm(container, snapshot = () => JSON.stringify([...container.querySelectorAll('input, select, textarea')].map(field =>
   field.type === 'checkbox' || field.type === 'radio' ? field.checked : field.value))) {
   formBaselines.set(container, {snapshot, initial: snapshot()});

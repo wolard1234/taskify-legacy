@@ -2,4 +2,6 @@
   {% for endpoint, ru, en in [('board', 'Канбан', 'Board'), ('my_tasks_page', 'Мои задачи', 'My tasks'), ('assigned_tasks_page', 'Поставленные мной', 'Assigned by me'), ('tasks_page', 'Все задачи / поиск', 'All tasks / Search'), ('archive_page', 'Архив', 'Archive')] %}
   <a class="btn-ghost" href="{{ url_for(endpoint) }}"{% if request.endpoint == endpoint %} aria-current="page"{% endif %}>{{ tr(ru, en) }}</a>
   {% endfor %}
+  <a class="btn-ghost" href="/workload"{% if request.path == '/workload' %} aria-current="page"{% endif %}>{{ tr('Загрузка', 'Workload') }}</a>
+  <a class="btn-ghost" href="/analytics"{% if request.path == '/analytics' %} aria-current="page"{% endif %}>{{ tr('Аналитика', 'Analytics') }}</a>
 </nav>

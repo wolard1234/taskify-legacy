@@ -11,6 +11,7 @@ from pathlib import Path
 
 from services.events import record_audit, record_task_event
 from services.deadlines import deadline_status, work_now
+from services.effort import EFFORT_FIELDS, WORK_KINDS, estimate_plan, reassign_plan, save_estimates
 from services.permissions import BOARD_EDIT, BOARD_READ, TASK_ASSIGNED, TASK_COLLAB, TASK_READ, TASK_TRANSITION, UNREAD_COMMENTS, organization_role
 from services.notifications import TASK_SCOPE, enqueue
 
@@ -718,6 +719,9 @@ def add_task(
     parent_task_id=None,
     parent_version=None,
     planned_start=None,
+    estimates=None,
+    pending_plan_minutes=None,
+    work_kind="task",
     connection=None,
 ) -> dict:
     _validate_task_fields({"title": title, "description": description, "priority": priority, "deadline": deadline,
@@ -726,6 +730,8 @@ def add_task(
         co_assignee_ids = []
     if not isinstance(co_assignee_ids, list):
         raise InvalidAssignee("Invalid co-assignees")
+    if not isinstance(work_kind, str) or work_kind not in WORK_KINDS:
+        raise ValueError("Неизвестный вид работы.")
     with (closing(get_connection()) if connection is None else nullcontext(connection)) as conn, (conn if connection is None else nullcontext()):
         if connection is None:
             conn.execute("BEGIN IMMEDIATE")
@@ -739,6 +745,10 @@ def add_task(
                 payload += (parent_task_id,)
             if planned_start is not None:
                 payload += ({"planned_start": planned_start},)
+            if estimates is not None or work_kind != "task":
+                payload += ({"estimates": estimates, "work_kind": work_kind},)
+            if pending_plan_minutes is not None:
+                payload += ({"pending_plan_minutes": pending_plan_minutes},)
             payload_hash = sha256(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
             previous = conn.execute("""SELECT payload_hash, resource_id, response_json FROM operation_requests
                 WHERE actor_id = ? AND operation = ? AND request_key = ?""", identity).fetchone()
@@ -750,7 +760,7 @@ def add_task(
                     raise TaskConflict("Idempotency key already used with different data")
                 return {**json.loads(previous["response_json"]), "_replayed": True,
                          "deadline_status": deadline_status(task["deadline"], task["is_done"]),
-                         **{key: task[key] for key in TASK_PROGRESS_FIELDS + ("planned_start", "created_at")},
+                         **{key: task[key] for key in TASK_PROGRESS_FIELDS + EFFORT_FIELDS + ("work_kind", "planned_start", "created_at")},
                         "assignees": json.loads(task["assignees_json"]), "assignee_id": task["assignee_id"],
                          **{key: task[key] for key in ("can_open_board", "can_edit", "can_transition", "can_archive",
                             "unread_comments", "visible_parent_id", "is_subtask")}}
@@ -797,27 +807,32 @@ def add_task(
         cur = conn.execute(
             """INSERT INTO tasks
                (user_id, board_id, column_id, title, description, tag_id, deadline, priority, assigned_by_id,
-                   department_id, origin_board_id, origin_project_id, parent_task_id, setter_id, planned_start, updated_at, completed_at, position)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'),
+                    department_id, origin_board_id, origin_project_id, parent_task_id, setter_id, planned_start, work_kind, updated_at, completed_at, position)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'),
                    CASE WHEN ? THEN datetime('now') END,
                    (SELECT COALESCE(MIN(position), 1) - 1 FROM tasks WHERE column_id = ? AND archived_at IS NULL))""",
             (
                 user_id, board_id, column_id, title, description, tag_id, deadline, priority,
                  user_id if roles else None,
                   responsible_department_id, origin_board_id, origin_project_id, parent_task_id,
-                  user_id if any(user != user_id for user in roles) else None, planned_start, column["is_done"], column_id,
+                   user_id if any(user != user_id for user in roles) else None, planned_start, work_kind, column["is_done"], column_id,
             ),
         )
         task_id = cur.lastrowid
         if roles:
             _save_assignments(conn, task_id, user_id, {}, roles, routed_staff if routed_staff is not None else _board_assignees(conn, board_id))
+        plan = None if estimates is None else save_estimates(conn, task_id, user_id, estimates)
+        if pending_plan_minutes is not None:
+            conn.execute("UPDATE tasks SET pending_plan_minutes=? WHERE id=?", (pending_plan_minutes, task_id))
+            plan["new"]["pending_minutes"] = pending_plan_minutes
         if resolved_tags:
             _set_task_tags(conn, task_id, resolved_tags)
         row = dict(conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, task_id)).fetchone())
         row["assignees"] = json.loads(row.pop("assignees_json"))
         record_task_event(conn, task_id, user_id, source_kind, "task.created", row["version"], {
             **{key: {"old": None, "new": row[key]} for key in ("title", "description", "board_id", "department_id",
-                 "priority", "deadline", "planned_start", "assignee_id", "assigned_by_id", "setter_id", "completed_at", "origin_board_id", "origin_project_id")},
+                 "priority", "deadline", "planned_start", "work_kind", "assignee_id", "assigned_by_id", "setter_id", "completed_at", "origin_board_id", "origin_project_id")},
+            **({"estimates": plan} if plan and plan["old"] != plan["new"] else {}),
             "assignees": {"old": [], "new": row["assignees"]},
             "column": {"old": None, "new": {"id": row["column_id"], "name": row["col_name"]}},
             "tags": {"old": [], "new": _task_tag_labels(conn, task_id)},
@@ -837,8 +852,19 @@ def add_task(
 PARENT_READ = TASK_READ.replace("t.", "p.").replace("scoped_board.", "parent_board.")
 TASK_PROGRESS_FIELDS = ("comment_count", "checklist_total", "checklist_done", "subtask_total", "subtask_done")
 CHILD_READ = TASK_READ.replace("t.", "child.")
+CHILD_EFFORT = f"child.parent_task_id=t.id AND child.archived_at IS NULL AND {CHILD_READ}"
 SCOPED_TASKS = f"""SELECT t.*, {UNREAD_COMMENTS} AS unread_comments, {TASK_COLLAB} AS can_comment, c.name AS col_name, c.is_done, scoped_board.name AS board_name,
                    c.key AS col_key, project.name AS project_name, department.name AS department_name,
+                    effort.planned_minutes, effort.estimate_state,
+                    (SELECT COALESCE(SUM(e.duration_minutes),0) FROM time_entries e WHERE e.task_id=t.id AND e.deleted_at IS NULL) AS fact_minutes,
+                    (SELECT SUM(minutes) FROM (SELECT effort.planned_minutes AS minutes UNION ALL SELECT ce.planned_minutes
+                        FROM tasks child JOIN task_effort ce ON ce.task_id=child.id WHERE {CHILD_EFFORT})) AS rollup_planned_minutes,
+                    (SELECT COALESCE(SUM(e.duration_minutes),0) FROM time_entries e WHERE e.deleted_at IS NULL AND e.task_id IN (
+                        SELECT t.id UNION ALL SELECT child.id FROM tasks child WHERE {CHILD_EFFORT})) AS rollup_fact_minutes,
+                    (t.archived_at IS NULL AND {TASK_ASSIGNED}) AS can_log,
+                    (t.archived_at IS NULL AND scoped_board.archived_at IS NULL AND ({BOARD_EDIT} OR actor.id IN (t.user_id,t.setter_id)
+                        OR department.lead_id=actor.id OR EXISTS (SELECT 1 FROM organization_members m
+                          WHERE m.org_id=1 AND m.user_id=actor.id AND m.role='director' AND t.department_id IS NOT NULL))) AS can_plan,
                    (SELECT COUNT(*) FROM comments cm WHERE cm.task_id=t.id AND cm.deleted_at IS NULL) AS comment_count,
                    (SELECT COUNT(*) FROM checklists l JOIN checklist_items i ON i.checklist_id=l.id WHERE l.task_id=t.id) AS checklist_total,
                    (SELECT COUNT(*) FROM checklists l JOIN checklist_items i ON i.checklist_id=l.id WHERE l.task_id=t.id AND i.completed_at IS NOT NULL) AS checklist_done,
@@ -857,7 +883,7 @@ SCOPED_TASKS = f"""SELECT t.*, {UNREAD_COMMENTS} AS unread_comments, {TASK_COLLA
                        WHERE route.id=t.department_id AND route.routing_board_id=t.board_id)) AS routed_assignments,
                   (t.archived_at IS NULL AND {TASK_TRANSITION}) AS can_transition,
                   (actor.id = t.user_id OR actor.id = scoped_board.user_id) AS can_archive
-            FROM tasks_with_assignees t
+             FROM tasks_with_assignees t JOIN task_effort effort ON effort.task_id=t.id
             JOIN users sender ON sender.id = COALESCE(t.assigned_by_id, t.user_id)
            LEFT JOIN columns c ON c.id = t.column_id
            LEFT JOIN boards scoped_board ON t.board_id = scoped_board.id
@@ -917,7 +943,7 @@ TASK_SORTS = {"id": "t.id DESC", "created": "t.created_at IS NULL, t.created_at 
 def list_tasks(user_id, *, scope, board_id=None, department_id=None, status=None, cursor=None, limit=50,
                archived=False, query="", sort="id", offset=0, column_id=None, project_id=None,
                assignee_id=None, setter_id=None, tag_id=None, priority=None, due=None, due_from=None, due_to=None,
-               unassigned=False, subtasks=True, assigned_to_me=False, created_by_me=False, now=None, counted=False):
+                unassigned=False, subtasks=True, assigned_to_me=False, created_by_me=False, estimate_state=None, now=None, counted=False):
     filters = {"mine": TASK_ASSIGNED, "created": "t.user_id = actor.id",
                "assigned_by": "t.setter_id = actor.id AND EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id = t.id AND a.user_id != actor.id)",
                "board": BOARD_READ, "all": "1"}
@@ -925,7 +951,7 @@ def list_tasks(user_id, *, scope, board_id=None, department_id=None, status=None
     values = [user_id]
     for field, value in (("t.board_id", board_id), ("t.department_id", department_id), ("COALESCE(c.is_done,0)", status),
                          ("t.column_id", column_id), ("scoped_board.project_id", project_id),
-                         ("t.setter_id", setter_id), ("t.priority", priority)):
+                         ("t.setter_id", setter_id), ("t.priority", priority), ("effort.estimate_state", estimate_state)):
         if value is not None:
             conditions.append(f"{field} = ?")
             values.append(value)
@@ -1010,10 +1036,12 @@ def task_subtasks(task_id, actor_id, *, cursor=None, limit=30):
 
 def update_task(task_id: int, user_id: int, fields: dict, *, version, tag_ids=None,
                 action="edit", before_id=None, source_kind="system", target_board=None, connection=None):
-    allowed = {"title", "description", "column_id", "priority", "deadline", "planned_start", "assignee_id", "co_assignee_ids"}
+    allowed = {"title", "description", "column_id", "priority", "deadline", "planned_start", "assignee_id", "co_assignee_ids", "work_kind"}
     if fields.keys() - allowed:
         raise ValueError("Unknown task fields")
     _validate_task_fields(fields, tag_ids)
+    if "work_kind" in fields and (not isinstance(fields["work_kind"], str) or fields["work_kind"] not in WORK_KINDS):
+        raise ValueError("Неизвестный вид работы.")
     updates = dict(fields)
     with (closing(get_connection()) if connection is None else nullcontext(connection)) as conn, (conn if connection is None else nullcontext()):
         if connection is None:
@@ -1062,6 +1090,7 @@ def update_task(task_id: int, user_id: int, fields: dict, *, version, tag_ids=No
                 raise TaskConflict("The next column changed")
         old_assignees = json.loads(original["assignees_json"])
         assignments_changed = False
+        plan_changes = {}
         if updates.keys() & {"assignee_id", "co_assignee_ids"}:
             assignee_id = updates.pop("assignee_id", original["assignee_id"])
             old_roles = {a["user_id"]: a["role"] for a in old_assignees}
@@ -1074,6 +1103,8 @@ def update_task(task_id: int, user_id: int, fields: dict, *, version, tag_ids=No
                 eligible = (_department_assignees(conn, original["department_id"]) if lead is not None or original["routed_assignments"]
                             else _board_assignees(conn, original["board_id"]))
                 _save_assignments(conn, task_id, user_id, old_roles, roles, eligible)
+                if old_roles.keys() != roles.keys():
+                    plan_changes = reassign_plan(conn, task_id, old_roles, roles)
                 if (original["setter_id"] is None and old_roles.keys() <= {original["user_id"]}
                         and any(user != user_id for user in roles)):
                     updates["setter_id"] = user_id
@@ -1125,6 +1156,7 @@ def update_task(task_id: int, user_id: int, fields: dict, *, version, tag_ids=No
         row = conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, task_id)).fetchone()
         if updates or tag_ids is not None or assignments_changed:
             changes = {key: {"old": original[key], "new": row[key]} for key in updates if key not in ("column_id", "deadline_revision")}
+            changes.update(plan_changes)
             if "column_id" in updates:
                 changes["column"] = {"old": {"id": original["column_id"], "name": original["col_name"]},
                                      "new": {"id": row["column_id"], "name": row["col_name"]}}
@@ -1190,13 +1222,26 @@ def task_board_operation(task_id, user_id, action, *, board_id, column_id, versi
             tags = conn.execute("""SELECT g.id,g.name,g.user_id FROM task_tags tt JOIN tags g ON g.id=tt.tag_id
                 WHERE tt.task_id=? ORDER BY g.id""", (entry["id"],)).fetchall()
             allowed_tags = [dict(tag) for tag in tags if tag["user_id"] in tag_owners]
+            estimates, pending = None, None
+            if duplicate and options.get("plan"):
+                plan = estimate_plan(conn, entry["id"])
+                if assignees:
+                    estimates = {"people": plan["people"]}
+                    pending = plan["pending_minutes"]
+                else:
+                    parts = [plan["general_minutes"], plan["pending_minutes"], *(e["planned_minutes"] for e in plan["people"])]
+                    values = [part for part in parts if part is not None]
+                    estimates = {"general_minutes": sum(values) if values else None}
+                    if values and estimates["general_minutes"] > 525600:
+                        problems.append("Суммарная оценка копии превышает допустимый общий план. Сохраните исполнителей или отключите копирование оценки.")
             if not duplicate and len(allowed_tags) != len(tags):
                 problems.append("Снимите несовместимые метки перед переносом.")
             snapshots.append({"id": entry["id"], "version": entry["version"], "title": entry["title"],
                               "tags": [tag["name"] for tag in allowed_tags], "tag_ids": [tag["id"] for tag in allowed_tags],
                               "skipped_tags": [tag["name"] for tag in tags if tag["user_id"] not in tag_owners], "assignees": assignees,
                               "deadline": entry["deadline"] if not duplicate or options["dates"] else None,
-                              "planned_start": entry["planned_start"] if not duplicate or options["dates"] else None})
+                              "planned_start": entry["planned_start"] if not duplicate or options["dates"] else None,
+                               "estimates": estimates, "pending_plan_minutes": pending})
         preview = {"board": destination["name"], "column": destination["column_name"], "problems": problems,
                    "description": task["description"], "priority": task["priority"], "entries": snapshots,
                    "will_complete": bool(destination["is_done"])}
@@ -1220,7 +1265,9 @@ def task_board_operation(task_id, user_id, action, *, board_id, column_id, versi
                             tag_ids=snapshot["tag_ids"], deadline=snapshot["deadline"], priority=entry["priority"],
                             assignee_id=roles[0]["user_id"] if roles else None, co_assignee_ids=[a["user_id"] for a in roles[1:]],
                             parent_task_id=result["id"] if result else None, parent_version=result["version"] if result else None,
-                            planned_start=snapshot["planned_start"], connection=conn, source_kind="web")
+                            planned_start=snapshot["planned_start"], estimates=snapshot["estimates"],
+                            pending_plan_minutes=snapshot["pending_plan_minutes"], work_kind=entry["work_kind"],
+                            connection=conn, source_kind="web")
             for checklist in conn.execute("SELECT * FROM checklists WHERE task_id=? ORDER BY position,id", (entry["id"],)).fetchall():
                 new_list = conn.execute("INSERT INTO checklists(task_id,title,position) VALUES(?,?,?)",
                                         (copy["id"], checklist["title"], checklist["position"])).lastrowid

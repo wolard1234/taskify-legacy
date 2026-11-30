@@ -98,6 +98,50 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         self.update_id += 1
         return [call.args[1] for call in self.request.await_args_list[before:]]
 
+    async def test_time_entry_confirmation_and_personal_week(self):
+        owner = db.get_or_create_user(503, "tester503")["id"]
+        worker = db.get_or_create_user(504, "tester504")["id"]
+        for telegram in (503, 504):
+            set_admission(telegram, "active")
+        board = db.add_board(owner, "Synthetic time")['id']
+        db.add_board_member(board, user_id=worker, role="viewer")
+        task = db.add_task(owner, board, None, "Учёт времени", assignee_id=worker,
+                           estimates={"people": [{"user_id": worker, "planned_minutes": 0}]})['id']
+        card, _ = await self.feed(504, callback=f"task:view:{task}")
+        self.assertIn("План: 0 мин · факт: 0 мин", card.text)
+        button = next(row[0].callback_data for row in card.reply_markup.inline_keyboard if row[0].text == "Внести время")
+        self.assertTrue((await self.feed(504, callback=button, chat_type="group"))[0].show_alert)
+        await self.feed(504, callback=button)
+        self.assertIn("не будущую", (await self.feed(504, text="2099-01-01"))[0].text)
+        await self.feed(504, text="сегодня")
+        self.assertIn("от 1 минуты", (await self.feed(504, text="0"))[0].text)
+        confirm, = await self.feed(504, text="1:30")
+        self.assertIn("1 ч 30 мин", confirm.text)
+        submit = confirm.reply_markup.inline_keyboard[0][0].callback_data
+        await self.feed(504, callback=submit)
+        self.assertTrue((await self.feed(504, callback=submit))[0].show_alert)
+        self.assertTrue((await self.feed(504, callback=button))[0].show_alert)
+        self.assertEqual(db.get_task(task, worker)["fact_minutes"], 90)
+        self.assertIn("факт 1 ч 30 мин", (await self.feed(504, text="/time"))[0].text)
+        self.assertTrue((await self.feed(504, callback="menu:department-time"))[0].show_alert)
+        current = db.get_task(task, worker)["version"]
+        button = f"effort:new:{task:x}:{current:x}"
+        for reason in ("cancel", "stale", "revoked"):
+            if reason == "revoked":
+                button = f"effort:new:{task:x}:{db.get_task(task, worker)['version']:x}"
+            await self.feed(504, callback=button)
+            await self.feed(504, text="сегодня")
+            confirmation, = await self.feed(504, text="15")
+            save, cancel = (row[0].callback_data for row in confirmation.reply_markup.inline_keyboard)
+            if reason == "cancel":
+                await self.feed(504, callback=cancel)
+            elif reason == "stale":
+                db.update_task(task, owner, {"title": "Новая версия"}, version=current)
+            else:
+                set_admission(504, "disabled")
+            self.assertTrue((await self.feed(504, callback=save))[0].show_alert)
+            self.assertEqual(db.get_task(task, owner)["fact_minutes"], 90)
+
     async def test_web_login_and_deep_link_require_private_active_user(self):
         owner = db.get_or_create_user(501, "tester501")["id"]
         outsider = db.get_or_create_user(502, "tester502")["id"]
@@ -375,7 +419,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         card, _ = await self.feed(telegram_id, callback=view_button)
         self.assertIn("Доска: <b>Аналитики</b>", card.text)
         buttons = card.reply_markup.inline_keyboard
-        self.assertEqual([row[0].text for row in buttons], ["На проверке", "Комментарии", "◀️ Назад", "◀️ Главное меню"])
+        self.assertEqual([row[0].text for row in buttons], ["На проверке", "Комментарии", "Внести время", "◀️ Назад", "◀️ Главное меню"])
         self.assertEqual(buttons[-2][0].callback_data, "menu:all:1")
         review_button = buttons[0][0].callback_data
 
@@ -391,7 +435,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         self.assertNotIn("На проверке", refreshed.text)
         card, _ = await self.feed(telegram_id, callback=review_button)
         self.assertEqual(db.get_task(task_id, employee)["column_id"], working)
-        self.assertEqual([row[0].text for row in card.reply_markup.inline_keyboard], ["Готово", "Комментарии", "◀️ Назад", "◀️ Главное меню"])
+        self.assertEqual([row[0].text for row in card.reply_markup.inline_keyboard], ["Готово", "Комментарии", "Внести время", "◀️ Назад", "◀️ Главное меню"])
 
         mine, _ = await self.feed(telegram_id, callback="menu:list:1")
         self.assertLess(mine.text.index("Согласование"), mine.text.index("В работе"))
@@ -399,7 +443,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         mine_button = mine.reply_markup.inline_keyboard[1][0].callback_data
         self.assertEqual(mine_button, f"task:view:{task_id}:list:1")
         card, _ = await self.feed(telegram_id, callback=mine_button)
-        self.assertEqual([row[0].text for row in card.reply_markup.inline_keyboard], ["Готово", "Комментарии", "◀️ Назад", "◀️ Главное меню"])
+        self.assertEqual([row[0].text for row in card.reply_markup.inline_keyboard], ["Готово", "Комментарии", "Внести время", "◀️ Назад", "◀️ Главное меню"])
         self.assertEqual(card.reply_markup.inline_keyboard[-2][0].callback_data, "menu:list:1")
 
         self.assertTrue(db.reorder_columns(task_board, owner, [backlog, review, working, done], [backlog, working, done, review]))
@@ -412,7 +456,8 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         self.assertEqual(next_button.text, "Согласование")
         card, _ = await self.feed(telegram_id, callback=next_button.callback_data)
         self.assertEqual(db.get_task(task_id, employee)["column_id"], review)
-        self.assertEqual([row[0].callback_data for row in card.reply_markup.inline_keyboard], [f"comments:l:{task_id:x}", "menu:all:1", "menu:main"])
+        version = db.get_task(task_id, employee)["version"]
+        self.assertEqual([row[0].callback_data for row in card.reply_markup.inline_keyboard], [f"comments:l:{task_id:x}", f"effort:new:{task_id:x}:{version:x}", "menu:all:1", "menu:main"])
 
 
 if __name__ == "__main__":

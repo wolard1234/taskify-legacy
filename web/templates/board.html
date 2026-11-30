@@ -228,6 +228,7 @@
                  </span>
                 {% endif %}
                  <span class="prio-badge prio-badge-{{ task.priority }}">{{ priority_labels[task.priority][lang] }}</span>
+                   <a class="card-effort" href="{{ url_for('task_page', task_id=task.id) }}#effort">{{ tr('План', 'Plan') }} {{ task.rollup_planned_minutes|minutes }} · {{ tr('факт', 'actual') }} {{ task.rollup_fact_minutes|minutes }}{% if task.estimate_state == 'partial' %} · {{ tr('частично', 'partial') }}{% endif %}</a>
                    {% if task.comment_count %}<a class="card-comments" href="{{ url_for('task_page', task_id=task.id) }}#comments">{{ task.comment_count }} {{ tr('комм.', 'comments') }}{% if task.unread_comments %} · {{ task.unread_comments }} {{ tr('новых', 'new') }}{% endif %}</a>{% endif %}
                    {% if task.checklist_total %}<a href="{{ url_for('task_page', task_id=task.id) }}#checklists">{{ tr('Чек-листы', 'Checklists') }} {{ task.checklist_done }}/{{ task.checklist_total }}</a>{% endif %}
                    {% if task.subtask_total %}<a href="{{ url_for('task_page', task_id=task.id) }}#subtasks">{{ tr('Подзадачи', 'Subtasks') }} {{ task.subtask_done }}/{{ task.subtask_total }}</a>{% endif %}
@@ -354,6 +355,16 @@
           <div class="assignee-options"></div>
         </details>
       </div>
+
+      {% from 'duration_fields.html' import duration_fields %}
+      <fieldset class="effort-fields" id="f-new-plan">
+        <legend>{{ tr('План трудозатрат', 'Effort estimate') }}</legend>
+        <small>{{ tr('Пусто — без оценки. Ноль — явная оценка.', 'Blank means unknown. Zero is an explicit estimate.') }}</small>
+        <div data-estimate-people></div>
+        <template><fieldset><legend></legend>{{ duration_fields() }}</fieldset></template>
+      </fieldset>
+      <a class="btn-ghost" id="f-edit-plan" hidden>{{ tr('Изменить трудозатраты', 'Edit effort') }}</a>
+      <label class="form-group">{{ tr('Вид работы', 'Work type') }} <select class="form-input" id="f-work-kind">{% for kind, name in work_kinds.items() %}<option value="{{ kind }}">{{ name }}</option>{% endfor %}</select></label>
 
       <div class="form-row-2">
         <div class="form-group" id="f-column-row" hidden>

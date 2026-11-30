@@ -59,6 +59,8 @@ function setupSubtasks(panel) {
     const payload = {title: fields.get('title').trim(), version, column_id: Number(fields.get('column_id')),
       assignee_id: fields.get('assignee_id') ? Number(fields.get('assignee_id')) : null,
       deadline: fields.get('deadline')?.replace('T', ' ') || null, priority: fields.get('priority')};
+    const estimate = durationValue(form.querySelector('[data-duration]'));
+    if (estimate !== null) payload.estimates = payload.assignee_id ? {people: [{user_id: payload.assignee_id, planned_minutes: estimate}]} : {general_minutes: estimate};
     setFormBusy(form, submit, true);
     try {
       if (renew && !await refreshFormSession()) { showReauth(status); return; }
@@ -75,6 +77,7 @@ function setupSubtasks(panel) {
     } finally { setFormBusy(form, submit, false); }
   });
   if (requestedSection === panel.id) panel.open = true;
+  else if (panel.open) load();
 }
 
 function setupChecklists(panel) {
@@ -225,4 +228,5 @@ function setupChecklists(panel) {
     if (editor && field.value.trim()) mutate(editor.endpoint, editor.method, {[editor.key]: field.value.trim()}, submit);
   };
   if (requestedSection === panel.id) panel.open = true;
+  else if (panel.open) load();
 }
