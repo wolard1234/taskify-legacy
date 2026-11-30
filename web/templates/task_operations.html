@@ -1,0 +1,36 @@
+{% from 'deadline_fields.html' import deadline_fields %}
+<dialog class="modal task-dialog" id="task-operation" aria-labelledby="task-operation-title" data-zone="{{ work_zone }}">
+  <form data-mutation>
+    <header class="modal-hd"><h2 id="task-operation-title"></h2></header>
+    <div class="modal-bd">
+      <label data-command="title" hidden>{{ tr('Название', 'Title') }} <input class="form-input" name="title" maxlength="500" required disabled></label>
+      <label data-command="priority" hidden>{{ tr('Приоритет', 'Priority') }} <select class="form-input" name="priority" disabled>
+        {% for priority in ('high', 'medium', 'low') %}<option value="{{ priority }}">{{ priority_labels[priority][tr('ru', 'en')] }}</option>{% endfor %}
+      </select></label>
+      <label data-command="assignee" hidden>{{ tr('Основной исполнитель', 'Primary assignee') }} <select class="form-input" name="assignee" disabled></select></label>
+      <p data-assignment-warning hidden>{{ tr('Если снять основного исполнителя, соисполнители тоже будут сняты.', 'Clearing the primary assignee also removes all co-assignees.') }}</p>
+      <div data-command="deadline" hidden>{{ deadline_fields(tr('Дедлайн', 'Deadline')) }}</div>
+      <div data-command="destination" hidden>
+        <div class="form-row-2">
+          <label>{{ tr('Целевая доска', 'Destination board') }} <select class="form-input" name="board" required disabled><option value="">{{ tr('Выберите доску', 'Select a board') }}</option>
+            {% for destination in destinations %}<option value="{{ destination.id }}">{{ destination.name }}</option>{% endfor %}
+          </select></label>
+          <label>{{ tr('Целевой столбец', 'Destination column') }} <select class="form-input" name="column" required disabled></select></label>
+        </div>
+        <fieldset data-copy-options hidden>
+          <legend>{{ tr('Что добавить в копию', 'Include in the copy') }}</legend>
+          <label><input type="checkbox" name="assignees"> {{ tr('Исполнителей', 'Assignees') }}</label>
+          <label><input type="checkbox" name="dates"> {{ tr('Срок и плановое начало', 'Deadline and planned start') }}</label>
+          <label><input type="checkbox" name="subtasks"> {{ tr('Неархивные подзадачи', 'Non-archived subtasks') }}</label>
+        </fieldset>
+      </div>
+      <pre class="operation-preview" data-operation-preview hidden></pre>
+      <p role="status" data-operation-status></p>
+      <button class="btn-ghost" type="button" data-rebase hidden>{{ tr('Принять текущую версию и оставить правку', 'Use current version and keep my edit') }}</button>
+    </div>
+    <footer class="modal-ft">
+      <button class="btn-ghost" type="button" data-operation-close>{{ tr('Отмена', 'Cancel') }}</button>
+      <button class="btn-primary" type="submit">{{ tr('Сохранить', 'Save') }}</button>
+    </footer>
+  </form>
+</dialog>

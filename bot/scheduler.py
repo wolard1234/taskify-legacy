@@ -15,6 +15,7 @@ from bot.navigation import back_to_menu_kb
 from database.db import get_connection
 from services.notifications import REASONS, TASK_SCOPE, WORK_TZ, enqueue, preferences, quiet_until
 from services.permissions import TASK_ASSIGNED
+from services.deadlines import deadline_end, deadline_status, work_now
 from settings import web_origin
 
 
@@ -25,21 +26,23 @@ def schedule_notifications(now):
     digest_hour = int(os.getenv("DIGEST_HOUR", "9"))
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        for task in conn.execute("""SELECT t.id, t.deadline, t.user_id, t.assigned_by_id, a.user_id AS assignee
-            FROM tasks t JOIN columns c ON c.id = t.column_id LEFT JOIN task_assignees a ON a.task_id = t.id
-            WHERE t.archived_at IS NULL AND NOT c.is_done AND t.deadline IS NOT NULL AND t.deadline <= substr(?,1,10) || ' 23:59'""", (horizon,)):
-            deadline = task["deadline"] + (" 23:59" if len(task["deadline"]) == 10 else "")
-            overdue = deadline <= f"{day} {clock}"
+        for task in conn.execute("""SELECT t.id, t.deadline,t.deadline_revision,t.user_id,t.assigned_by_id,t.setter_id,a.user_id AS assignee
+            FROM tasks t LEFT JOIN columns c ON c.id = t.column_id LEFT JOIN task_assignees a ON a.task_id = t.id
+            WHERE t.archived_at IS NULL AND NOT COALESCE(c.is_done,0) AND t.deadline IS NOT NULL AND t.deadline <= substr(?,1,10) || ' 23:59'""", (horizon,)):
+            deadline = deadline_end(task["deadline"])
+            overdue = deadline < f"{day} {clock}"
             if deadline > horizon:
                 continue
             reason = "overdue" if overdue else "reminder"
             users = {task["assignee"]}
             if overdue:
-                users.update((task["user_id"], task["assigned_by_id"]))
+                users.update((task["setter_id"],) if task["setter_id"] is not None else (task["user_id"], task["assigned_by_id"]))
             for user in users - {None}:
                 if conn.execute("SELECT 1 " + TASK_SCOPE + " AND t.id = ? AND actor.telegram_id > 0", (user, task["id"])).fetchone():
-                    enqueue(conn, reason, {"task_id": task["id"], "deadline": task["deadline"]}, {user: {reason}},
-                            key=f"{reason}:{task['id']}:{task['deadline']}:{user}")
+                    revision = task["deadline_revision"]
+                    suffix = f":{revision}" if revision else ""
+                    enqueue(conn, reason, {"task_id": task["id"], "deadline": task["deadline"], "deadline_revision": revision},
+                            {user: {reason}}, key=f"{reason}:{task['id']}:{task['deadline']}:{user}{suffix}")
         for person in conn.execute("""SELECT u.id, COALESCE(p.timezone, ?) AS zone FROM users u
             LEFT JOIN notification_preferences p ON u.id = p.user_id WHERE u.admission_status = 'active' AND u.telegram_id > 0
             AND (EXISTS (SELECT 1 FROM task_assignees a WHERE a.user_id=u.id) OR
@@ -56,14 +59,13 @@ def notification_message(conn, row, reasons):
     context = json.loads(row["context"])
     user_id = row["recipient_id"]
     if row["kind"] == "digest":
-        tasks = conn.execute("SELECT t.id, t.title, t.deadline " + TASK_SCOPE + f""" AND {TASK_ASSIGNED} AND t.archived_at IS NULL AND NOT c.is_done
+        tasks = conn.execute("SELECT t.id, t.title, t.deadline " + TASK_SCOPE + f""" AND {TASK_ASSIGNED} AND t.archived_at IS NULL AND NOT COALESCE(c.is_done,0)
             ORDER BY t.deadline IS NULL, t.deadline, t.id LIMIT 11""", (user_id,)).fetchall()
         if not tasks:
             return None
-        now = datetime.now(ZoneInfo(WORK_TZ)).strftime("%Y-%m-%d %H:%M")
+        now = work_now()
         text = "<b>Ваши задачи</b>\n" + "\n".join(
-            f"#{t['id']} {escape(t['title'][:140])}" + (" · просрочена" if t["deadline"] and t["deadline"].ljust(16) < now
-                and (len(t["deadline"]) != 10 or t["deadline"] < now[:10]) else "") for t in tasks[:10])
+            f"CKKO-{t['id']} {escape(t['title'][:140])}" + (" · просрочена" if deadline_status(t["deadline"], False, now) == "overdue" else "") for t in tasks[:10])
         if len(tasks) > 10:
             text += "\nОстальные — в списке «Мои задачи»."
         return text, [[InlineKeyboardButton(text="Мои задачи", callback_data="menu:list")]]
@@ -82,7 +84,8 @@ def notification_message(conn, row, reasons):
     if row["kind"] == "admitted":
         return "<b>Доступ подтверждён</b>\nОткройте меню бота.", []
     if row["kind"] == "invited":
-        if not conn.execute("SELECT 1 FROM board_members WHERE board_id = ? AND user_id = ?", (context["board_id"], user_id)).fetchone():
+        if not conn.execute("""SELECT 1 FROM board_members bm JOIN boards b ON b.id=bm.board_id
+                WHERE b.id=? AND bm.user_id=? AND b.archived_at IS NULL""", (context["board_id"], user_id)).fetchone():
             return None
         origin = web_origin()
         rows = [[InlineKeyboardButton(text="Открыть доску", url=f"{origin}/?board_id={context['board_id']}")]] if origin.startswith("https://") else []
@@ -90,6 +93,7 @@ def notification_message(conn, row, reasons):
     task = conn.execute("SELECT t.*, c.is_done " + TASK_SCOPE + " AND t.id = ?", (user_id, context["task_id"])).fetchone()
     if task is None:
         return None
+    setters = (task["setter_id"],) if task["setter_id"] is not None else (task["user_id"], task["assigned_by_id"])
     role = conn.execute("SELECT role FROM task_assignees WHERE task_id = ? AND user_id = ?", (task["id"], user_id)).fetchone()
     roles = role[0] if role else None
     if task["archived_at"]:
@@ -104,7 +108,7 @@ def notification_message(conn, row, reasons):
             return None
         if not conn.execute("SELECT 1 FROM comment_mentions WHERE comment_id=? AND user_id=?", (comment_id, user_id)).fetchone():
             reasons = [reason for reason in reasons if reason != "mention"]
-        if roles is None and user_id not in (task["user_id"], task["assigned_by_id"]) and not conn.execute(
+        if roles is None and user_id not in setters and not conn.execute(
                 "SELECT 1 FROM task_subscribers WHERE task_id=? AND user_id=?", (task["id"], user_id)).fetchone():
             reasons = [reason for reason in reasons if reason not in ("comment", "attachment")]
     ready_files = 0
@@ -114,11 +118,10 @@ def notification_message(conn, row, reasons):
         if not ready_files:
             reasons = [r for r in reasons if r != "attachment"]
     if row["kind"] in ("overdue", "reminder"):
-        if task["is_done"] or task["deadline"] != context["deadline"] or (roles is None and
-                (row["kind"] == "reminder" or user_id not in (task["user_id"], task["assigned_by_id"]))):
+        if (task["is_done"] or task["deadline"] != context["deadline"] or task["deadline_revision"] != context.get("deadline_revision", 0)
+                or roles is None and (row["kind"] == "reminder" or user_id not in setters)):
             return None
-        if row["kind"] == "reminder" and datetime.now(ZoneInfo(WORK_TZ)).strftime("%Y-%m-%d %H:%M") >= (
-                task["deadline"] + (" 23:59" if len(task["deadline"]) == 10 else "")):
+        if row["kind"] == "reminder" and deadline_status(task["deadline"], False) == "overdue":
             return None
     if not reasons:
         return None
@@ -127,14 +130,14 @@ def notification_message(conn, row, reasons):
     text = f"<b>{label}</b>"
     if reason == "removed":
         return text, []
-    text += f"\n#{task['id']} {escape(task['title'][:250])}"
+    text += f"\nCKKO-{task['id']} {escape(task['title'][:250])}"
     if row["actor_name"]:
         text += f"\nОт: {escape(row['actor_name'][:100])}"
     if reason == "due_changed":
         change = json.loads(row["change_payload"])["changes"]["deadline"]
-        text += "\nСрок: " + " → ".join(escape(change[key] or "—") for key in ("old", "new"))
+        text += "\nСрок: " + " → ".join(escape(deadline_end(change[key]) or "—") for key in ("old", "new"))
     elif reason in ("overdue", "reminder"):
-        text += f"\nСрок: {escape(task['deadline'])}"
+        text += f"\nСрок: {escape(deadline_end(task['deadline']))}"
     if ready_files:
         text += f"\nГотовых вложений: {ready_files}"
     buttons = [[InlineKeyboardButton(text="Открыть задачу", callback_data=f"task:view:{task['id']}")]]

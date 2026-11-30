@@ -1,0 +1,15 @@
+{% macro deadline_fields(label) %}
+<fieldset class="deadline-fields" data-deadline-fields>
+  <legend>{{ label }}</legend>
+  <div class="form-row-2">
+    <label>{{ tr('Дата', 'Date') }} <input class="form-input" type="date" name="deadline_date"></label>
+    <label>{{ tr('Время', 'Time') }} <input class="form-input" type="time" name="deadline_time"></label>
+  </div>
+  <div class="deadline-presets">
+    {% for ru, en, days in [('Сегодня', 'Today', 0), ('Завтра', 'Tomorrow', 1), ('Через неделю', 'In a week', 7), ('Без срока', 'No deadline', '')] %}
+    <button class="btn-ghost" type="button" data-due-preset="{{ days }}">{{ tr(ru, en) }}</button>
+    {% endfor %}
+  </div>
+  <output aria-live="polite" data-due-preview></output>
+</fieldset>
+{% endmacro %}

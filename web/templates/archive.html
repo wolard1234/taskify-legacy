@@ -1,32 +1,59 @@
 <!doctype html>
-<html lang="ru">
+<html lang="{{ tr('ru', 'en') }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Архив задач</title>
+  <title>{{ title }}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
   <script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>
 </head>
 <body class="organization-page">
-  <main>
-    <a class="btn-ghost" href="{{ url_for('board') }}">← К доскам</a>
-    <h1>Архив задач</h1>
-    {% if error %}<p role="alert">{{ error }} <a href="{{ url_for('archive_page') }}">Открыть архив</a></p>{% endif %}
-    {% for task in tasks %}
-    <details>
-      <summary>{{ task.title }} · #{{ task.id }}</summary>
-      <p>{{ task.description }}</p>
-      <a class="btn-ghost" href="{{ url_for('task_page', task_id=task.id) }}">Открыть задачу</a>
-      {% if task.can_archive %}
-      <form action="{{ url_for('restore_archived_task', task_id=task.id) }}" method="post" data-native-save>
+  <main class="task-list-page">
+    {% include 'task_navigation.html' %}
+    <h1>{{ title }}</h1>
+    {% include 'task_filters.html' %}
+    <p>{{ tr('Найдено', 'Found') }}: {{ total }}</p>
+    {% if tasks %}
+    <table class="task-table">
+      {% set headings = [tr('Задача', 'Task'), tr('Доска / проект / отдел', 'Board / Project / Department'), tr('Исполнители', 'Assignees'), tr('Статус / приоритет', 'Status / Priority'), tr('Срок', 'Deadline'), tr('Метки', 'Tags')] + ([tr('Архив', 'Archive')] if archived else []) %}
+      <thead><tr>{% for heading in headings %}<th scope="col">{{ heading }}</th>{% endfor %}</tr></thead>
+      <tbody>
+      {% for task in tasks %}
+      <tr>
+        <td data-label="{{ headings[0] }}"><div><a href="{{ url_for('task_page', task_id=task.id) }}">CKKO-{{ task.id }} · {{ task.title }}</a>{% if task.comment_count %}<small>{{ task.comment_count }} {{ tr('комм.', 'comments') }}{% if task.unread_comments %} · {{ task.unread_comments }} {{ tr('новых', 'new') }}{% endif %}</small>{% endif %}</div></td>
+        <td data-label="{{ headings[1] }}"><div>{{ task.board_name or '—' }}{% if task.project_name %}<small>{{ task.project_name }}</small>{% endif %}{% if task.department_name %}<small>{{ task.department_name }}</small>{% endif %}</div></td>
+        <td data-label="{{ headings[2] }}"><div>{% include 'task_assignees.html' %}</div></td>
+        <td data-label="{{ headings[3] }}"><div>{{ task.col_name or '—' }}<small>{{ priority_labels[task.priority][tr('ru', 'en')] }}</small></div></td>
+        <td data-label="{{ headings[4] }}"><span class="due-{{ task.deadline_status }}">{{ task.deadline|fmt_deadline or '—' }}<small>{{ due_labels[task.deadline_status] }}</small></span></td>
+        <td data-label="{{ headings[5] }}">{{ task.tags|map(attribute='name')|join(', ') or '—' }}</td>
+        {% if archived %}<td data-label="{{ headings[6] }}"><div>{{ task.archived_at|work_timestamp or '—' }}
+          {% if task.can_archive and task.column_id %}
+          <form action="{{ url_for('restore_archived_task', task_id=task.id) }}" method="post" data-native-save>
+            <input type="hidden" name="csrf" value="{{ session.csrf }}">
+            <input type="hidden" name="version" value="{{ task.version }}">
+            <button type="submit" class="btn-ghost">{{ tr('Восстановить', 'Restore') }}</button>
+          </form>
+          {% elif task.can_archive %}<a href="{{ url_for('task_page', task_id=task.id) }}">{{ tr('Выбрать столбец', 'Select a column') }}</a>{% endif %}
+        </div></td>{% endif %}
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p role="status">{{ tr('Задач по этим условиям нет.', 'No tasks match these filters.') }}</p>{% endif %}
+    <nav class="task-navigation" aria-label="{{ tr('Страницы задач', 'Task pages') }}">
+      {% if previous %}<a href="{{ previous }}">← {{ tr('Назад', 'Previous') }}</a>{% endif %}
+      {% if following %}<a href="{{ following }}">{{ tr('Следующая', 'Next') }} →</a>{% endif %}
+    </nav>
+    {% if archived_boards %}
+    <section><h2>{{ tr('Доски в архиве', 'Archived boards') }}</h2>
+      {% for board in archived_boards %}
+      <form action="{{ url_for('restore_archived_board', board_id=board.id) }}" method="post" data-native-save>
         <input type="hidden" name="csrf" value="{{ session.csrf }}">
-        <input type="hidden" name="version" value="{{ task.version }}">
-        <button class="btn-primary" type="submit">Восстановить</button>
+        <span>{{ board.name }}</span> <button type="submit" class="btn-ghost">{{ tr('Восстановить', 'Restore') }}</button>
       </form>
-      {% endif %}
-    </details>
-    {% else %}<p>Архив пуст.</p>{% endfor %}
-    {% if next_cursor %}<a href="{{ url_for('archive_page', cursor=next_cursor) }}">Следующая страница</a>{% endif %}
+      {% endfor %}
+    </section>
+    {% endif %}
   </main>
 </body>
 </html>

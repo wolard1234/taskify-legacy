@@ -1,0 +1,8 @@
+{% if task.assignees %}
+  <span>{{ task.assignees[0].name }}</span>
+  {% if task.assignees|length > 1 %}
+  <details class="assignee-summary"><summary>+{{ task.assignees|length - 1 }} · {{ tr('соисполнители', 'co-assignees') }}</summary>
+    <ul>{% for assignee in task.assignees if assignee.role == 'co' %}<li>{{ assignee.name }}</li>{% endfor %}</ul>
+  </details>
+  {% endif %}
+{% else %}<span>{{ tr('Не назначен', 'Unassigned') }}</span>{% endif %}

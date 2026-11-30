@@ -4,12 +4,13 @@ import json
 import logging
 import re
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime, timezone
 from functools import wraps
 from hashlib import sha256
 from hmac import compare_digest, digest
 from secrets import token_urlsafe
 from sqlite3 import Error as DatabaseError, IntegrityError
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -23,7 +24,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from database.db import (
     get_connection,
     # boards
-    get_boards, get_board, add_board, update_board, delete_board,
+    get_boards, get_board, add_board, update_board, archive_board,
     get_or_create_default_board,
     # sharing
     get_board_members, add_board_member, remove_board_member,
@@ -35,15 +36,16 @@ from database.db import (
     # tags
     get_tags, add_tag, delete_tag,
     # tasks
-    get_tasks_by_column, get_task, list_tasks, add_task, update_task, task_events, task_subtasks, InvalidAssignee, TaskConflict, OpenSubtasks,
-    # stats
-    get_board_stats,
+    get_task, list_tasks, add_task, update_task, task_events, task_subtasks, task_board_operation, task_assignment_options,
+    InvalidAssignee, TaskConflict, OpenSubtasks, TASK_PROGRESS_FIELDS, TASK_SORTS, SCOPED_TASKS,
 )
 from database.access import redeem_challenge, resolve_session, revoke_session
 from database.migrations import require_schema
 from services.attachments import MAX_BYTES, MAX_ITEMS, access_attachment, add_attachments, list_attachments, upload_slot
 from services.checklists import list_checklists, write_checklist
 from services.comments import list_comments, mark_comments_read, mention_candidates, write_comment
+from services.deadlines import DUE_LABELS, WORK_TZ, deadline_end
+from web.description import render_description
 from services.notifications import CATEGORIES, TASK_SCOPE, preferences
 from services.permissions import TASK_COLLAB
 from services.organization import (
@@ -83,16 +85,31 @@ def fmt_deadline(value):
     if not value:
         return value
     try:
-        dt = datetime.strptime(str(value).strip(), "%Y-%m-%d %H:%M")
+        dt = datetime.strptime(deadline_end(value), "%Y-%m-%d %H:%M")
         return dt.strftime("%d.%m.%Y %H:%M")
     except ValueError:
-        try:
-            dt = datetime.strptime(str(value).strip(), "%Y-%m-%d")
-            return dt.strftime("%d.%m.%Y")
-        except ValueError:
-            return value
+        return value
 
-app.jinja_env.filters["fmt_deadline"] = fmt_deadline
+def work_timestamp(value):
+    if value is None:
+        return None
+    try:
+        return datetime.fromisoformat(value).replace(tzinfo=timezone.utc).astimezone(ZoneInfo(WORK_TZ)).strftime("%d.%m.%Y %H:%M %Z")
+    except ValueError:
+        return None
+
+
+def tr(ru, en):
+    return en if session.get("lang") == "en" else ru
+
+
+@app.context_processor
+def task_language():
+    return {"due_labels": tr(DUE_LABELS, {"overdue": "Overdue", "soon": "Due soon", "later": "Later", "none": "No deadline", "done": "Completed"})}
+
+
+app.jinja_env.filters.update(fmt_deadline=fmt_deadline, work_timestamp=work_timestamp, description_html=render_description)
+app.jinja_env.globals.update(tr=tr, work_zone=WORK_TZ)
 
 PRIORITY_LABELS = {
     "low":    {"ru": "Низкий",   "en": "Low"},
@@ -435,20 +452,18 @@ def board():
     session["active_board_id"] = active_board["id"]
     is_owner = active_board["user_id"] == user["id"]
 
-    columns = get_columns(active_board["id"])
-    show_subtasks = request.args.get("subtasks") != "0"
-    columns_data = []
-    for col in columns:
-        columns_data.append({
-            **col,
-            "tasks": [task for task in get_tasks_by_column(active_board["id"], col["id"], user["id"])
-                      if show_subtasks or task["parent_task_id"] is None],
-        })
+    try:
+        filters = task_filters(scope="board", sort="position", board_id=active_board["id"], limit=None)
+    except ValueError:
+        return "Некорректные фильтры. <a href='/'>Сбросить</a>", 400
+    columns_data = filtered_columns(user["id"], filters)
 
     # show board owner's tags when viewing a shared board
     tag_owner_id = active_board["user_id"] if not is_owner else user["id"]
     tags = get_tags(tag_owner_id)
-    stats = get_board_stats(active_board["id"])
+    stats = dict.fromkeys(("todo", "in_progress", "done"), 0)
+    for col in columns_data:
+        stats["done" if col["is_done"] else "todo" if col["key"] == "todo" else "in_progress"] += len(col["tasks"])
     members = get_board_members(active_board["id"])
     assignees = get_board_assignees(active_board["id"])
     departments = get_departments(active_board["user_id"], user["id"])
@@ -460,7 +475,8 @@ def board():
         shared_boards=shared_boards,
         active_board=active_board,
         board_signature=board_signature(columns_data),
-        show_subtasks=show_subtasks,
+        filter_options=task_filter_options(user["id"], filters),
+        filter_reset=url_for("board", board_id=active_board["id"]),
         is_owner=is_owner,
         readonly=not user_can_edit_board(active_board["id"], user["id"]),
         is_admin=employee_scope(user["id"])["role"] == "admin",
@@ -474,12 +490,22 @@ def board():
         lang=lang,
         priority_labels=PRIORITY_LABELS,
         board_colors=BOARD_COLORS,
-        now=datetime.now().strftime("%Y-%m-%d %H:%M"),
+        destinations=boards + [candidate for candidate in shared_boards if candidate["role"] == "editor"],
+        column_data=[{key: col[key] for key in ("id", "name", "position", "is_done", "key")} for col in columns_data],
     )
 
 
+def filtered_columns(user_id, filters):
+    tasks, _ = list_tasks(user_id, **filters)
+    grouped = {}
+    for task in tasks:
+        grouped.setdefault(task["column_id"], []).append(task)
+    return [{**col, "tasks": grouped.get(col["id"], [])} for col in get_columns(filters["board_id"])]
+
+
 def board_signature(columns):
-    return sha256(json.dumps([(col["id"], col["name"], col["is_done"], [(task["id"], task["version"], task["position"], task["unread_comments"])
+    return sha256(json.dumps([(col["id"], col["name"], col["is_done"], [(task["id"], task["version"], task["position"], task["unread_comments"],
+                               task["assignees"], task["deadline_status"], *(task[key] for key in TASK_PROGRESS_FIELDS))
                               for task in col["tasks"]]) for col in columns], ensure_ascii=False).encode()).hexdigest()
 
 
@@ -489,9 +515,10 @@ def api_board_sync(board_id):
     user_id = g.user["id"]
     if board_id >= 2**63 or not get_board(board_id, user_id):
         return jsonify(error="Not found"), 404
-    show_subtasks = request.args.get("subtasks") != "0"
-    columns = [{**col, "tasks": [task for task in get_tasks_by_column(board_id, col["id"], user_id)
-                 if show_subtasks or task["parent_task_id"] is None]} for col in get_columns(board_id)]
+    try:
+        columns = filtered_columns(user_id, task_filters(scope="board", sort="position", board_id=board_id, limit=None))
+    except ValueError:
+        return jsonify(error="Invalid filters"), 400
     return jsonify(signature=board_signature(columns), can_edit=user_can_edit_board(board_id, user_id))
 
 
@@ -558,12 +585,20 @@ def api_update_board(board_id):
 def api_delete_board(board_id):
     user = get_current_user()
     try:
-        ok = board_id < 2**63 and delete_board(board_id, user["id"])
+        ok = board_id < 2**63 and archive_board(board_id, user["id"])
     except TaskConflict as error:
         return jsonify(error=str(error)), 409
     if ok:
         return jsonify({"ok": True})
     return jsonify({"error": "Not found"}), 404
+
+
+@app.post("/archive/boards/<int:board_id>/restore")
+@login_required
+def restore_archived_board(board_id):
+    if not 0 < board_id < 2**63 or not archive_board(board_id, g.user["id"], restore=True):
+        return "Доска не найдена", 404
+    return redirect(url_for("board", board_id=board_id), code=303)
 
 
 # ── Column API ────────────────────────────────────────────────────────────────
@@ -701,7 +736,12 @@ def task_page(task_id):
     task = get_task(task_id, g.user["id"]) if 0 < task_id < 2**63 else None
     if task is None:
         return "Задача не найдена", 404
-    return render_template("task.html", task=task)
+    user_id = g.user["id"]
+    destinations = [candidate for candidate in get_boards(user_id) + get_boards_shared_with_user(user_id)
+                    if candidate.get("role", "editor") == "editor"] if task["can_edit"] else []
+    columns = get_columns(task["board_id"]) if task["archived_at"] and task["can_archive"] else []
+    return render_template("task.html", task=task, destinations=destinations, restore_columns=columns,
+                           priority_labels=PRIORITY_LABELS)
 
 
 @app.get("/api/tasks/<int:task_id>/events")
@@ -716,31 +756,97 @@ def api_task_events(task_id):
 
 
 def task_dto(task):
-    return {"parent_task_id": task["visible_parent_id"], **{key: task[key] for key in (
+    return {"number": f"CKKO-{task['id']}", "parent_task_id": task["visible_parent_id"],
+            "description_html": render_description(task["description"]), **{key: task[key] for key in (
         "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "assignees", "column_id", "col_name", "is_done",
-        "board_id", "department_id", "project_id", "origin_board_id", "version", "updated_at", "completed_at", "archived_at",
+        "board_id", "department_id", "project_id", "origin_board_id", "version", "created_at", "updated_at", "planned_start", "completed_at", "archived_at", "deadline_status",
         "can_open_board", "can_edit", "can_transition", "can_archive", "sender_name", "self_assigned", "unread_comments", "is_subtask",
-    )}}
+    ) + TASK_PROGRESS_FIELDS}}
+
+
+def task_filters(*, scope=None, sort="id", board_id=None, limit=50, archived=False):
+    args = request.args
+    scope = scope if scope is not None else args.get("scope", "mine")
+    flags = ("assigned_to_me", "created_by_me", "unassigned")
+    defaults = {"status": "", "priority": "", "due": "", "sort": sort, "subtasks": "1", **dict.fromkeys(flags, "0")}
+    allowed = {"status": ("", "open", "done"), "priority": ("", "low", "medium", "high"),
+               "due": ("", "none", "overdue", "today", "week"), "sort": TASK_SORTS,
+               **dict.fromkeys((*flags, "subtasks"), ("0", "1"))}
+    values = {key: args.get(key, default) or default for key, default in defaults.items()}
+    if scope not in ("mine", "created", "assigned_by", "board", "all") or any(value not in allowed[key] for key, value in values.items()):
+        raise ValueError("Invalid filters")
+    for key in ("board_id", "department_id", "project_id", "column_id", "assignee_id", "setter_id", "tag_id", "cursor", "offset", "limit"):
+        raw = args.get(key)
+        if raw:
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", raw) or int(raw) >= 2**63:
+                raise ValueError("Invalid filter ID")
+            values[key] = int(raw)
+    if board_id is not None:
+        values["board_id"] = board_id
+    if limit is None:
+        for key in ("offset", "cursor", "limit"):
+            values.pop(key, None)
+    elif values.get("limit", limit) > 100 or values.get("offset", 0) > 1000000:
+        raise ValueError("Invalid pagination")
+    if values.get("cursor") and (values["sort"] != "id" or values.get("offset")):
+        raise ValueError("Invalid pagination")
+    if values["sort"] == "id" and values.get("offset"):
+        raise ValueError("Use cursor for ID order")
+    for key in ("due_from", "due_to"):
+        if raw := args.get(key):
+            if date.fromisoformat(raw).isoformat() != raw:
+                raise ValueError("Invalid date")
+            values[key] = raw
+    if values.get("due_from", "") > values.get("due_to", "9999-12-31"):
+        raise ValueError("Inverted dates")
+    query = args.get("q", "").strip()
+    if len(query) > 200 or scope == "board" and "board_id" not in values:
+        raise ValueError("Invalid filters")
+    values.update(scope=scope, archived=archived, query=query, limit=values.get("limit", limit),
+                  status={"": None, "open": 0, "done": 1}[values["status"]], priority=values["priority"] or None,
+                  due=values["due"] or None, **{key: values[key] == "1" for key in (*flags, "subtasks")})
+    return values
+
+
+def task_filter_options(user_id, filters):
+    result = {key: {} for key in ("board_id", "department_id", "project_id", "column_id", "assignee_id", "setter_id", "tag_id")}
+    with closing(get_connection()) as conn:
+        # Only names already visible through a task, not the organization directory.
+        rows = conn.execute("""SELECT DISTINCT scoped.board_id, scoped.board_name, scoped.department_id, scoped.department_name,
+            scoped.project_id, scoped.project_name, scoped.column_id, scoped.col_name,
+            scoped.setter_id, COALESCE(NULLIF(u.full_name,''), NULLIF(u.username,''), '#' || u.id) AS setter_name,
+            scoped.assignees_json, g.id AS tag_id, g.name AS tag_name
+            FROM (""" + SCOPED_TASKS + """
+              AND (t.archived_at IS NOT NULL)=? AND (? IS NULL OR t.board_id=?)) scoped
+            LEFT JOIN users u ON u.id=scoped.setter_id
+            LEFT JOIN task_tags tt ON tt.task_id=scoped.id LEFT JOIN tags g ON g.id=tt.tag_id""",
+            (user_id, filters["archived"], filters.get("board_id") if filters["scope"] == "board" else None,
+             filters.get("board_id") if filters["scope"] == "board" else None))
+        for row in rows:
+            for key, field in (("board_id", "board_name"), ("department_id", "department_name"), ("project_id", "project_name"),
+                               ("column_id", "col_name"), ("setter_id", "setter_name"), ("tag_id", "tag_name")):
+                if row[key] is not None and row[field]:
+                    result[key][row[key]] = row[field]
+            for assignee in json.loads(row["assignees_json"]):
+                result["assignee_id"][assignee["user_id"]] = assignee["name"]
+    return {key: sorted(items.items(), key=lambda pair: (pair[1].casefold(), pair[0])) for key, items in result.items()}
 
 
 @app.get("/api/tasks")
 @login_required
 def api_list_tasks():
-    scope = request.args.get("scope", "mine")
-    status = request.args.get("status", "")
     archive = request.args.get("archived", "0")
-    query = request.args.get("q", "").strip()
-    ids = {key: request.args.get(key, type=int) for key in ("cursor", "department_id", "board_id", "limit")}
-    if (scope not in ("mine", "created", "assigned_by", "board", "all") or status not in ("", "open", "done")
-            or archive not in ("0", "1") or (scope == "board" and ids["board_id"] is None)
-            or any(key in request.args and (value is None or not 0 < value < 2**63) for key, value in ids.items())
-            or len(query) > 200 or (ids["limit"] is not None and ids["limit"] > 100)):
+    try:
+        if archive not in ("0", "1"):
+            raise ValueError("Invalid archive filter")
+        filters = task_filters(archived=archive == "1")
+    except ValueError:
         return jsonify(error="Invalid filters"), 400
-    if scope == "board" and not get_board(ids["board_id"], g.user["id"]):
+    if filters["scope"] == "board" and not get_board(filters["board_id"], g.user["id"]):
         return jsonify(error="Not found"), 404
-    ids["limit"] = ids["limit"] or 50
-    tasks, cursor = list_tasks(g.user["id"], scope=scope, status={"": None, "open": 0, "done": 1}[status], archived=archive == "1", query=query, **ids)
-    return jsonify(tasks=[task_dto(task) for task in tasks], next_cursor=cursor)
+    tasks, total, _, next_page = list_tasks(g.user["id"], **filters, counted=True)
+    return jsonify(tasks=[task_dto(task) for task in tasks], next_cursor=next_page if filters["sort"] == "id" else None,
+                    next_offset=next_page if filters["sort"] != "id" else None, total=total)
 
 
 @app.route("/api/tasks/<int:task_id>/subtasks", methods=["GET", "POST"])
@@ -810,26 +916,43 @@ def api_write_checklist(task_id=None, checklist_id=None, item_id=None, operation
 
 
 @app.get("/archive")
+@app.get("/tasks", endpoint="tasks_page")
+@app.get("/my-tasks", endpoint="my_tasks_page")
+@app.get("/assigned-by-me", endpoint="assigned_tasks_page")
 @login_required
 def archive_page():
-    cursor = request.args.get("cursor", type=int)
-    if cursor is not None and not 0 < cursor < 2**63:
-        return "Архив не найден", 404
-    tasks, next_cursor = list_tasks(g.user["id"], scope="all", board_id=None, department_id=None,
-                                    status=None, cursor=cursor, limit=50, archived=True)
-    return render_template("archive.html", tasks=tasks, next_cursor=next_cursor)
+    scope, titles = {"archive_page": ("all", ("Архив задач", "Task archive")), "tasks_page": ("all", ("Все доступные задачи", "All accessible tasks")),
+                     "my_tasks_page": ("mine", ("Мои задачи", "My tasks")), "assigned_tasks_page": ("assigned_by", ("Поставленные мной", "Assigned by me"))}[request.endpoint]
+    try:
+        filters = task_filters(scope=scope, sort="created", archived=request.endpoint == "archive_page")
+    except ValueError:
+        return tr("Некорректные фильтры. <a href='?'>Сбросить</a>", "Invalid filters. <a href='?'>Reset</a>"), 400
+    user_id = g.user["id"]
+    tasks, total, offset, next_page = list_tasks(user_id, **filters, counted=True)
+    link_args = {key: value for key, value in request.args.items() if value and key not in ("offset", "cursor")}
+    page_key = "cursor" if filters["sort"] == "id" else "offset"
+    previous = url_for(request.endpoint, **link_args, **({page_key: offset - filters["limit"]}
+                if offset > filters["limit"] else {})) if offset or filters.get("cursor") else None
+    return render_template("archive.html", tasks=tasks, title=tr(*titles), archived=filters["archived"],
+                           archived_boards=get_boards(user_id, archived=True) if filters["archived"] else [],
+                           previous=previous, following=url_for(request.endpoint, **link_args, **{page_key: next_page}) if next_page else None,
+                           filter_options=task_filter_options(user_id, filters), filter_reset=url_for(request.endpoint),
+                            priority_labels=PRIORITY_LABELS, total=total)
 
 
 @app.post("/archive/<int:task_id>/restore")
 @login_required
 def restore_archived_task(task_id):
     version = request.form.get("version", type=int)
-    if not (0 < task_id < 2**63 and version is not None and 0 < version < 2**63):
+    column_id = request.form.get("column_id", type=int)
+    if (not (0 < task_id < 2**63 and version is not None and 0 < version < 2**63)
+            or column_id is not None and not 0 < column_id < 2**63):
         return "Некорректная версия задачи", 400
     try:
-        task, _ = update_task(task_id, g.user["id"], {}, version=version, action="restore", source_kind="web")
-    except TaskConflict:
-        return render_template("archive.html", tasks=[], next_cursor=None, error="Задача изменилась. Откройте архив заново."), 409
+        task, _ = update_task(task_id, g.user["id"], {"column_id": column_id} if column_id else {},
+                              version=version, action="restore", source_kind="web")
+    except (TaskConflict, ValueError):
+        return "Не удалось восстановить задачу. <a href='/archive'>Откройте архив заново</a>.", 409
     if not task:
         return "Задача не найдена", 404
     return redirect(url_for("archive_page"), code=303)
@@ -850,7 +973,7 @@ def api_add_task():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Invalid task"}), 400
-    if data.keys() - {"title", "description", "board_id", "column_id", "tag_ids", "deadline", "priority", "assignee_id", "co_assignee_ids", "department_id", "target_department_id"}:
+    if data.keys() - {"title", "description", "board_id", "column_id", "tag_ids", "deadline", "planned_start", "priority", "assignee_id", "co_assignee_ids", "department_id", "target_department_id"}:
         return jsonify(error="Unknown task fields"), 400
     request_key = request.headers.get("Idempotency-Key")
     if request_key is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_key):
@@ -881,6 +1004,7 @@ def api_add_task():
             description=data.get("description", ""),
             tag_ids=data.get("tag_ids"),
             deadline=data.get("deadline"),
+            planned_start=data.get("planned_start"),
             priority=data.get("priority", "medium"),
             assignee_id=data.get("assignee_id"),
             co_assignee_ids=data.get("co_assignee_ids"),
@@ -903,6 +1027,50 @@ def api_add_task():
 def api_task_assignees(task_id):
     task = get_task(task_id, g.user["id"]) if 0 < task_id < 2**63 else None
     return jsonify(assignees=task["assignees"], version=task["version"]) if task else (jsonify(error="Not found"), 404)
+
+
+@app.get("/api/tasks/<int:task_id>/assignment-options")
+@login_required
+def api_assignment_options(task_id):
+    people = task_assignment_options(task_id, g.user["id"]) if 0 < task_id < 2**63 else None
+    return jsonify(people=people) if people is not None else (jsonify(error="Not found"), 404)
+
+
+@app.post('/api/tasks/<int:task_id>/<any(duplicate,"move-board"):action>')
+@login_required
+def api_task_board_operation(task_id, action):
+    data = request.get_json(silent=True)
+    fields = {"board_id", "column_id", "expected_version"}
+    if not 0 < task_id < 2**63:
+        return jsonify(error="Not found"), 404
+    if not isinstance(data, dict) or data.keys() - (fields | {"options", "confirmation"}) or any(
+            type(data.get(key)) is not int or not 0 < data[key] < 2**63 for key in fields):
+        return jsonify(error="Выберите доску и столбец; версия задачи обязательна."), 400
+    options = data.get("options", {})
+    names = {"assignees", "dates", "subtasks"} if action == "duplicate" else set()
+    if (not isinstance(options, dict) or options.keys() - names or any(type(value) is not bool for value in options.values())):
+        return jsonify(error="Некорректные параметры копии"), 400
+    key = request.headers.get("Idempotency-Key", "")
+    confirmation = data.get("confirmation")
+    if "confirmation" in data and (not isinstance(confirmation, str) or not re.fullmatch(r"[0-9a-f]{64}", confirmation)
+            or action == "duplicate" and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", key)):
+        return jsonify(error="Повторите предпросмотр перед подтверждением"), 400
+    try:
+        result = task_board_operation(task_id, g.user["id"], action, board_id=data["board_id"], column_id=data["column_id"],
+                                      version=data["expected_version"], options={name: options.get(name, False) for name in names},
+                                      signing_key=app.secret_key.encode(), confirmation=confirmation, request_key=key)
+    except PermissionError:
+        return jsonify(error="Задача или целевая доска недоступна"), 404
+    except TaskConflict as exc:
+        current = get_task(task_id, g.user["id"])
+        if not current or not current["can_edit"]:
+            return jsonify(error="Задача или целевая доска недоступна"), 404
+        if current["version"] != data["expected_version"]:
+            return jsonify(error=str(exc), current=task_dto(current)), 409
+        return jsonify(error=str(exc)), 409
+    except ValueError as exc:
+        return task_validation_error(exc)
+    return (jsonify(task_dto(result)), 201 if action == "duplicate" else 200) if confirmation else jsonify(result)
 
 
 @app.get("/api/tasks/<int:task_id>/comments")
@@ -1074,7 +1242,7 @@ def api_update_task(task_id, action="edit"):
     before_id = data.pop("before_id", None) if action == "move" else None
     if ((action == "move" and (data.keys() != {"column_id"} or
             (before_id is not None and (type(before_id) is not int or not 0 < before_id < 2**63))))
-            or (action in ("archive", "restore") and data)):
+            or (action == "archive" and data) or (action == "restore" and data.keys() - {"column_id"})):
         return jsonify(error="Invalid command"), 400
     try:
         task, _ = update_task(task_id, user["id"], data, tag_ids=tag_ids,

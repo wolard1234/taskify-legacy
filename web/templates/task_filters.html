@@ -1,0 +1,41 @@
+{% set is_board = request.endpoint == 'board' %}
+{% macro pick(key, label, choices, blank=tr('Все', 'Any')) %}
+<label>{{ label }}
+  <select class="form-input" name="{{ key }}">
+    {% if blank %}<option value="">{{ blank }}</option>{% endif %}
+    {% for value, name in choices %}<option value="{{ value }}"{% if request.args.get(key, '') == value|string %} selected{% endif %}>{{ name }}</option>{% endfor %}
+  </select>
+</label>
+{% endmacro %}
+<form class="task-filters" method="get" action="{{ url_for(request.endpoint) }}" role="search">
+  {% if is_board %}<input name="board_id" type="hidden" value="{{ active_board.id }}">{% endif %}
+  <div class="task-filter-row">
+    <label>{{ tr('Поиск на доске', 'Search board') if is_board else tr('Поиск', 'Search') }} <input class="form-input" name="q" value="{{ request.args.get('q', '') }}" maxlength="200" placeholder="{{ tr('Номер, текст, комментарий', 'Number, text, comment') }}"></label>
+    {{ pick('due', tr('Срок', 'Deadline'), ([] if archived else [('overdue', tr('Просроченные', 'Overdue')), ('today', tr('Сегодня', 'Today')), ('week', tr('Эта неделя', 'This week'))]) + [('none', due_labels.none)]) }}
+    <button class="btn-primary" type="submit">{{ tr('Применить', 'Apply') }}</button>
+    <a class="btn-ghost" href="{{ filter_reset }}">{{ tr('Сбросить', 'Reset') }}</a>
+  </div>
+  <details{% if request.args.items()|rejectattr('0', 'in', (['board_id'] if is_board else []) + ['q', 'due', 'cursor', 'offset', 'task_id'])|selectattr('1')|list %} open{% endif %}>
+    <summary>{{ tr('Другие фильтры и сортировка', 'More filters and sorting') }}</summary>
+    <div class="task-filter-row">
+      {{ pick('status', tr('Статус', 'Status'), [('open', tr('Активные', 'Open')), ('done', tr('Завершённые', 'Completed'))]) }}
+      {{ pick('priority', tr('Приоритет', 'Priority'), [('high', tr('Высокий', 'High')), ('medium', tr('Средний', 'Medium')), ('low', tr('Низкий', 'Low'))]) }}
+      {% if not is_board %}{{ pick('board_id', tr('Доска', 'Board'), filter_options.board_id) }}{% endif %}
+      {{ pick('project_id', tr('Проект', 'Project'), filter_options.project_id) }}
+      {{ pick('department_id', tr('Отдел', 'Department'), filter_options.department_id) }}
+      {{ pick('column_id', tr('Столбец', 'Column'), filter_options.column_id) }}
+      {{ pick('assignee_id', tr('Исполнитель', 'Assignee'), filter_options.assignee_id) }}
+      {{ pick('setter_id', tr('Постановщик', 'Assigned by'), filter_options.setter_id) }}
+      {{ pick('tag_id', tr('Метка', 'Tag'), filter_options.tag_id) }}
+      <label>{{ tr('Срок с', 'Due from') }} <input class="form-input" name="due_from" type="date" value="{{ request.args.get('due_from', '') }}"></label>
+      <label>{{ tr('Срок по', 'Due through') }} <input class="form-input" name="due_to" type="date" value="{{ request.args.get('due_to', '') }}"></label>
+      {{ pick('sort', tr('Сортировка', 'Sort'), [('deadline', tr('По сроку', 'By deadline')), ('priority', tr('По приоритету', 'By priority')), ('created', tr('По созданию', 'By creation date')), ('updated', tr('По обновлению', 'By last update'))], tr('Порядок на доске', 'Board order') if is_board else tr('Сначала новые', 'Newest first')) }}
+    </div>
+    <div class="task-filter-row">
+      {% if request.endpoint != 'my_tasks_page' %}<label><input type="checkbox" name="assigned_to_me" value="1"{% if request.args.get('assigned_to_me') == '1' %} checked{% endif %}> {{ tr('Мои задачи', 'Assigned to me') }}</label>{% endif %}
+      <label><input type="checkbox" name="created_by_me" value="1"{% if request.args.get('created_by_me') == '1' %} checked{% endif %}> {{ tr('Созданы мной', 'Created by me') }}</label>
+      <label><input type="checkbox" name="unassigned" value="1"{% if request.args.get('unassigned') == '1' %} checked{% endif %}> {{ tr('Без исполнителя', 'Unassigned') }}</label>
+      <label><input type="checkbox" name="subtasks" value="0"{% if request.args.get('subtasks') == '0' %} checked{% endif %}> {{ tr('Скрыть подзадачи', 'Hide subtasks') }}</label>
+    </div>
+  </details>
+</form>

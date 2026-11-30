@@ -15,8 +15,7 @@ async function syncBoard() {
   if (syncing || document.hidden || !boardIdle()) return;
   syncing = true;
   try {
-    const filter = new URLSearchParams(location.search).get('subtasks') === '0' ? '?subtasks=0' : '';
-    const response = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/sync${filter}`);
+    const response = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/sync${location.search}`);
     if (response.status === 404 || response.status === 401) { if (boardIdle()) location.assign('/'); return; }
     if (!response.ok) return;
     const state = await response.json();
@@ -96,7 +95,7 @@ function fmtDeadline(iso) {
   if (!iso) return '';
   const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}:\d{2}))?/);
   if (!m) return iso;
-  return m[4] ? `${m[3]}.${m[2]}.${m[1]} ${m[4]}` : `${m[3]}.${m[2]}.${m[1]}`;
+  return `${m[3]}.${m[2]}.${m[1]} ${m[4] || '23:59'}`;
 }
 
 /* ── Sidebar collapse ──────────────────────────────────────────────────────── */
@@ -134,7 +133,8 @@ const fAssignee    = $('#f-assignee');
 const fCoAssignees = $('#f-co-assignees');
 const fColumn      = $('#f-column');
 const fPriority    = $('#f-priority');
-const fDeadline    = $('#f-deadline');
+const fDeadline    = $('#task-form [data-deadline-fields]');
+const fPlanned     = $('#f-planned-start');
 const fTagSelect   = $('#f-tag-select');
 const tagPickerSel = $('#tag-picker-selected');
 const modalTitleEl = $('#modal-title-text');
@@ -230,7 +230,7 @@ const taskConflict = $('#task-conflict');
 function taskDraft() {
   return {
     title: fTitle.value, description: fDesc.value, priority: fPriority.value,
-    deadline: fDeadline.value ? fDeadline.value.replace('T', ' ') : null,
+    deadline: deadlineValue(fDeadline), planned_start: fPlanned.value || null,
     tag_ids: [...selectedTagIds].sort((a, b) => a - b),
     assignee_id: fAssignee.value ? Number(fAssignee.value) : null,
     co_assignee_ids: [...fCoAssignees.querySelectorAll('input:checked')].map(input => Number(input.value)).sort((a, b) => a - b),
@@ -272,7 +272,8 @@ function openTaskModal(data = {}) {
   renderAssignees(data.assignees);
   fColumn.value    = data.column_id || '';
   fPriority.value  = data.priority  || 'medium';
-  fDeadline.value  = data.deadline ? (data.deadline.length === 10 ? `${data.deadline}T00:00` : data.deadline.replace(' ', 'T').slice(0, 16)) : '';
+  deadlineValue(fDeadline, data.deadline || null);
+  fPlanned.value = data.planned_start || '';
 
   // multi-tag: restore selected tags
   selectedTagIds = (data.tag_ids || []).map(Number).filter(Boolean);
@@ -355,8 +356,8 @@ $('#task-form')?.addEventListener('submit', async event => {
         pendingConflict = error.current;
         const values = $('#task-conflict-fields');
         const labels = LANG === 'ru' ? {title: 'Название', description: 'Описание', priority: 'Приоритет', deadline: 'Срок',
-          tag_ids: 'Метки', assignee_id: 'Исполнитель', co_assignee_ids: 'Соисполнители', column_id: 'Статус'} : {title: 'Title', description: 'Description',
-          priority: 'Priority', deadline: 'Due date', tag_ids: 'Tags', assignee_id: 'Assignee', co_assignee_ids: 'Co-assignees', column_id: 'Status'};
+          tag_ids: 'Метки', assignee_id: 'Исполнитель', co_assignee_ids: 'Соисполнители', column_id: 'Статус', planned_start: 'Плановое начало'} : {title: 'Title', description: 'Description',
+          priority: 'Priority', deadline: 'Due date', tag_ids: 'Tags', assignee_id: 'Assignee', co_assignee_ids: 'Co-assignees', column_id: 'Status', planned_start: 'Planned start'};
         const [currentLabel, draftLabel] = LANG === 'ru' ? ['Сейчас', 'Черновик'] : ['Current', 'Draft'];
         const currentValue = key => key === 'tag_ids' ? error.current.tags.map(tag => tag.name).join(', ') :
           key === 'assignee_id' ? ASSIGNEES[error.current.assignee_id] || error.current.assignee_id :
@@ -393,6 +394,7 @@ $('#task-form')?.addEventListener('submit', async event => {
       return;
     }
     taskModal.close();
+    if (filteredBoard) { location.reload(); return; }
     if (editing) {
       replaceCard(task)?.querySelector('.card-title').focus({preventScroll: true});
     } else {
@@ -410,9 +412,10 @@ $('#task-form')?.addEventListener('submit', async event => {
 
 /* ── Card actions ─────────────────────────────────────────────────────────── */
 const taskDetails = $('#task-details');
+const filteredBoard = [...new URLSearchParams(location.search)].some(([key, value]) => !['board_id', 'task_id'].includes(key) && value);
 document.addEventListener('click', async e => {
   const card = e.target.closest('.card');
-  if (!card) return;
+  if (!card || e.target.closest('a, details')) return;
 
   if (e.target.closest('.btn-delete')) {
     const button = e.target.closest('.btn-delete');
@@ -449,7 +452,7 @@ document.addEventListener('click', async e => {
   }
   if (!taskDetails) { location.assign(`/tasks/${task.id}`); return; }
   $('#task-details-title').textContent = task.title;
-  $('#task-details-description').textContent = task.description || T.noDescription;
+  $('#task-details-description').innerHTML = task.description_html || T.noDescription;
   $('#task-details-status').textContent = task.col_name || '—';
   $('#task-details-priority').textContent = T.prio[task.priority];
   $('#task-details-deadline').textContent = task.deadline ? fmtDeadline(task.deadline) : T.noDeadline;
@@ -469,7 +472,7 @@ document.addEventListener('click', async e => {
 const linkedTask = new URLSearchParams(location.search).get('task_id');
 if (linkedTask && /^[1-9]\d{0,18}$/.test(linkedTask)) {
   const card = $(`.card[data-id="${linkedTask}"]`);
-  if (card) card.click();
+  if (card) $('.card-title', card).click();
   else location.replace(`/tasks/${linkedTask}`);
 }
 
@@ -484,16 +487,15 @@ function buildCardHTML(task) {
   const prio     = task.priority || 'medium';
   const prioLabel = T.prio?.[prio] || prio;
   const dl = task.deadline ? task.deadline.replace('T', ' ') : null;
-  const now = new Date().toISOString().slice(0,16).replace('T',' ');
-  const overdue = dl && dl < now ? ' overdue' : '';
+  const dueClass = `due-${esc(task.deadline_status)}`;
   const dlDisplay = dl ? fmtDeadline(dl) : '';
   const assignee = ASSIGNEES[task.assignee_id] ?? task.assignees[0]?.name;
-  const coworkers = task.assignees.length > 1 ? ` +${task.assignees.length - 1}` : '';
+  const coworkers = task.assignees.filter(person => person.role === 'co');
 
   const tagsHTML = taskTags.length
-    ? `<div class="card-tags-row">${taskTags.map(t =>
+    ? `<div class="card-tags-row">${taskTags.slice(0, 4).map(t =>
         `<span class="tag-badge" style="--tc:${esc(t.color)}">${esc(t.name)}</span>`
-      ).join('')}</div>`
+      ).join('')}${taskTags.length > 4 ? `<span class="tag-badge" title="${esc(taskTags.map(t => t.name).join(', '))}">+${taskTags.length - 4}</span>` : ''}</div>`
     : '';
 
   return `
@@ -501,18 +503,25 @@ function buildCardHTML(task) {
       <div class="card-prio-bar prio-${esc(prio)}"></div>
       <div class="card-inner">
         ${tagsHTML}
+        <a class="card-number" href="/tasks/${task.id}">${esc(task.number)}</a>
         <button type="button" class="card-title" aria-haspopup="dialog">${task.is_subtask ? '↳ ' : ''}${esc(task.title)}</button>
         ${task.description ? `<p class="card-desc">${esc(task.description)}</p>` : ''}
         ${task.sender_name ? `<p class="card-sender"${task.self_assigned ? ' hidden' : ''}>${esc(T.taskFrom)} <strong>${esc(task.sender_name)}</strong></p>` : ''}
         <div class="card-meta-row">
-          ${assignee ? `<span class="card-assignee" title="${esc(T.taskAssignee)}: ${esc(assignee)}"><svg width="13" height="13" role="img" aria-label="${esc(T.taskAssignee)}"><use href="#person-icon"/></svg><span>${esc(assignee)}${coworkers}</span></span>` : ''}
-          ${dl ? `<span class="card-deadline${overdue}"><svg width="11" height="11" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>${esc(dlDisplay)}</span>` : ''}
+          ${assignee ? `<div class="card-assignee" title="${esc(T.taskAssignee)}: ${esc(assignee)}"><svg width="13" height="13" role="img" aria-label="${esc(T.taskAssignee)}"><use href="#person-icon"/></svg><span>${esc(assignee)}</span>${coworkers.length ? `<details class="assignee-summary"><summary>+${coworkers.length} · ${taskText('соисполнители', 'co-assignees')}</summary><ul>${coworkers.map(person => `<li>${esc(person.name)}</li>`).join('')}</ul></details>` : ''}</div>` : ''}
+          ${dl ? `<span class="card-deadline ${dueClass}">${esc(dlDisplay)} · ${esc(DUE_LABELS[task.deadline_status])}</span>` : ''}
           <span class="prio-badge prio-badge-${esc(prio)}">${esc(prioLabel)}</span>
-          ${task.unread_comments ? `<a class="card-comments" href="/tasks/${task.id}#comments" aria-label="Непрочитанные комментарии">${task.unread_comments} комм.</a>` : ''}
+          ${task.comment_count ? `<a class="card-comments" href="/tasks/${task.id}#comments">${task.comment_count} ${taskText('комм.', 'comments')}${task.unread_comments ? ` · ${task.unread_comments} ${taskText('новых', 'new')}` : ''}</a>` : ''}
+          ${task.checklist_total ? `<a href="/tasks/${task.id}#checklists">${taskText('Чек-листы', 'Checklists')} ${task.checklist_done}/${task.checklist_total}</a>` : ''}
+          ${task.subtask_total ? `<a href="/tasks/${task.id}#subtasks">${taskText('Подзадачи', 'Subtasks')} ${task.subtask_done}/${task.subtask_total}</a>` : ''}
         </div>
       </div>
+      <details class="card-menu"><summary aria-label="${taskText('Действия с задачей', 'Task actions')}">⋯</summary><div class="card-menu-items">
+        ${[['deadline', 'Срок', 'Deadline'], ['assignee', 'Исполнитель', 'Assignee'], ['priority', 'Приоритет', 'Priority']].map(([key, ru, en]) => `<button type="button" class="btn-ghost" data-task-command="${key}" data-id="${task.id}">${taskText(ru, en)}</button>`).join('')}
+        <a class="btn-ghost" href="/tasks/${task.id}">${taskText('Все действия', 'All actions')}</a>
+      </div></details>
       <div class="card-actions">
-        <button class="card-action-btn btn-edit"><svg width="13" height="13" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4z"/></svg></button>
+        <button class="card-action-btn btn-edit" aria-label="${taskText('Редактировать', 'Edit')}"><svg width="13" height="13" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4z"/></svg></button>
         ${task.can_archive ? `<button class="card-action-btn btn-delete" aria-label="${LANG === 'ru' ? 'В архив' : 'Archive'}"><svg width="13" height="13" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg></button>` : ''}
       </div>
     </div>`;
@@ -558,7 +567,7 @@ function initDrag(card) {
 $$('.card[draggable="true"]').forEach(initDrag);
 
 function onDragStart(e) {
-  if (movingCard) { e.preventDefault(); return; }
+  if (movingCard || filteredBoard) { e.preventDefault(); return; }
   draggedCard = this;
   this.classList.add('dragging');
   e.dataTransfer.effectAllowed = 'move';
@@ -603,10 +612,9 @@ function initCardDrop(list) {
       });
       if (!response.ok) {
         const error = await response.json().catch(() => ({}));
-        throw new Error(error.code === 'open_subtasks' ? error.error : T.taskSaveError);
+        throw new Error(error.error || T.taskSaveError);
       }
-      card.dataset.version = (await response.json()).version;
-      updateCounts();
+      replaceCard(await response.json());
     } catch (error) {
       originalList.insertBefore(card, originalNext?.parentElement === originalList ? originalNext : null);
       card.dataset.colId = previousColumn;
@@ -891,6 +899,7 @@ function buildColumnHTML(col) {
         </div>
       </div>
       <div class="cards-list" id="col-${col.id}" data-col-id="${col.id}"></div>
+      ${col.is_done ? '' : `<button type="button" class="btn-ghost column-create" data-task-command="create" data-column="${col.id}">+ ${LANG === 'ru' ? 'Задача' : 'Task'}</button>`}
     </div>`;
 }
 

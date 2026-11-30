@@ -31,13 +31,15 @@ def main_menu_kb(user: dict) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="➕ Добавить",      callback_data="menu:add"),
         ],
         [
-            InlineKeyboardButton(text="✅ Все задачи",   callback_data="menu:all"),
+            InlineKeyboardButton(text="Все доступные",   callback_data="menu:all"),
             InlineKeyboardButton(text="📊 Статистика",   callback_data="menu:stats"),
         ],
         [
             InlineKeyboardButton(text="🌐 Веб-панель",   callback_data="menu:web"),
             InlineKeyboardButton(text="Мой профиль", callback_data="menu:profile"),
         ],
+        [InlineKeyboardButton(text="Поставленные мной", callback_data="menu:set"),
+         InlineKeyboardButton(text="Архив", callback_data="menu:arc")],
         [InlineKeyboardButton(text="Уведомления", callback_data="menu:notifications")],
     ]
     scope = employee_scope(user["id"])

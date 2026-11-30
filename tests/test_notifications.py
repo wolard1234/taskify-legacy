@@ -110,6 +110,39 @@ class NotificationTests(IsolatedAsyncioTestCase):
         schedule_notifications(int(now.timestamp()))
         self.assertEqual(len(self.deliveries("reminder")), 4)
 
+    async def test_deadline_reuse_suppresses_old_jobs_and_keeps_original_setter(self):
+        editor = db.get_or_create_user(99103, "editor")["id"]
+        with patch("database.access.enqueue"):
+            set_admission(99103, "active")
+        db.add_board_member(self.board, user_id=editor, role="editor")
+        with closing(db.get_connection()) as conn, conn:
+            preferences(conn, self.owner, {"quiet_start": None, "quiet_end": None})
+        local = datetime(2031, 3, 4, 12, tzinfo=ZoneInfo(WORK_TZ))
+        task = db.add_task(self.owner, self.board, None, "Сверка ОПИ", assignee_id=self.worker, co_assignee_ids=[self.co], deadline="2031-03-04")
+        task_id = task["id"]
+        db.update_task(task_id, editor, {"assignee_id": self.co, "co_assignee_ids": [self.worker]}, version=1)
+        schedule_notifications(int(local.timestamp()))
+        db.update_task(task_id, editor, {"deadline": "2031-03-05 07:00"}, version=2)
+        schedule_notifications(int(local.timestamp()))
+        db.update_task(task_id, editor, {"deadline": "2031-03-04"}, version=3)
+        schedule_notifications(int(local.timestamp()))
+        with patch("bot.scheduler.time", return_value=int(local.timestamp())), patch("bot.scheduler.work_now", return_value=local):
+            while await deliver_notification(self.bot):
+                pass
+        self.assertEqual([row["status"] for row in self.deliveries("reminder")], ["suppressed"] * 4 + ["sent"] * 2)
+        reminders = [call for call in self.bot.send_message.call_args_list if "До срока менее суток" in call.args[1]]
+        self.assertEqual({call.args[0] for call in reminders}, {99101, 99102})
+        self.assertTrue(all("2031-03-04 23:59" in call.args[1] for call in reminders))
+        if os.getenv("STAGE3_MOCK_OUTPUT") == "1":
+            print(reminders[0].args[1])
+        self.assertEqual({row["recipient_id"] for row in self.deliveries("task.updated") if "due_changed" in row["reasons"]},
+                         {self.owner, self.worker, self.co})
+        next_day = local.replace(day=5, hour=0)
+        schedule_notifications(int(next_day.timestamp()))
+        schedule_notifications(int(next_day.timestamp()))
+        self.assertEqual({row["recipient_id"] for row in self.deliveries("overdue")}, {self.owner, self.worker, self.co})
+        self.assertEqual(len(self.deliveries("overdue")), 3)
+
     async def test_attachment_comment_and_two_mentions_share_one_delivery_per_person(self):
         task = db.add_task(self.owner, self.board, None, "Обсуждение", assignee_id=self.worker, co_assignee_ids=[self.co])
         for _ in range(2):
@@ -138,7 +171,7 @@ class NotificationTests(IsolatedAsyncioTestCase):
                             parent_task_id=parent["id"], parent_version=1)
         self.assertTrue(await deliver_notification(self.bot))
         self.assertFalse(await deliver_notification(self.bot))
-        self.assertIn(f"Вам назначили подзадачу</b>\n#{child['id']} Проверить поля", self.bot.send_message.call_args.args[1])
+        self.assertIn(f"Вам назначили подзадачу</b>\nCKKO-{child['id']} Проверить поля", self.bot.send_message.call_args.args[1])
 
     async def test_quarantined_file_does_not_delay_direct_mention_without_attachment_subscription(self):
         task = db.add_task(self.owner, self.board, None, "Обсуждение", assignee_id=self.worker)

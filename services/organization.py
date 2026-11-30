@@ -209,7 +209,7 @@ def set_board_scope(actor_id, board_id, data):
         raise ValueError("Выберите допустимую область доступа")
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        previous = conn.execute("SELECT project_id, department_id, visibility FROM boards WHERE id = ? AND user_id = ?",
+        previous = conn.execute("SELECT project_id, department_id, visibility FROM boards WHERE id = ? AND user_id = ? AND archived_at IS NULL",
                                 (board_id, actor_id)).fetchone()
         if organization_role(conn, actor_id) != "admin" or not previous:
             raise PermissionError

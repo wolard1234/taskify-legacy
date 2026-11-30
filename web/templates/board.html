@@ -1,3 +1,4 @@
+{% from 'deadline_fields.html' import deadline_fields %}
 <!DOCTYPE html>
 <html lang="{{ lang }}">
 <head>
@@ -53,7 +54,6 @@
   <div class="sidebar-divider"></div>
   <a class="btn-ghost" href="{{ url_for('archive_page') }}">{{ 'Архив задач' if lang == 'ru' else 'Task archive' }}</a>
   <a class="btn-ghost" href="{{ url_for('notification_settings') }}">{{ 'Уведомления' if lang == 'ru' else 'Notifications' }}</a>
-  <a class="btn-ghost" href="{{ url_for('board', board_id=active_board.id) }}{% if show_subtasks %}&amp;subtasks=0{% endif %}">{{ ('Скрыть подзадачи' if show_subtasks else 'Показать подзадачи') if lang == 'ru' else ('Hide subtasks' if show_subtasks else 'Show subtasks') }}</a>
   <div class="sidebar-section-label">{{ 'Общие доски' if lang == 'ru' else 'Shared with me' }}</div>
   <nav class="boards-nav">
     {% for b in shared_boards %}
@@ -115,7 +115,7 @@
 <div class="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true"></div>
 
 <!-- ── Main ──────────────────────────────────────────────────────────────────── -->
-<div class="main-area">
+<div class="main-area" data-current-board="{{ active_board.id }}">
 
   <!-- Topbar -->
   <header class="topbar">
@@ -153,6 +153,10 @@
       <span>{{ 'Столбец' if lang == 'ru' else 'Column' }}</span>
     </button>
   </header>
+  <div class="board-filters">
+    {% include 'task_navigation.html' %}
+    {% include 'task_filters.html' %}
+  </div>
 
   <!-- Board -->
   {% set column_move_handle %}
@@ -197,12 +201,14 @@
             <div class="card-inner">
               {% if task.tags %}
               <div class="card-tags-row">
-                {% for tag in task.tags %}
+                {% for tag in task.tags[:4] %}
                 <span class="tag-badge" style="--tc:{{ tag.color }}">{{ tag.name }}</span>
                 {% endfor %}
+                {% if task.tags|length > 4 %}<span class="tag-badge" title="{{ task.tags|map(attribute='name')|join(', ') }}">+{{ task.tags|length - 4 }}</span>{% endif %}
               </div>
               {% endif %}
-              <button type="button" class="card-title" aria-haspopup="dialog">{% if task.parent_task_id %}↳ {% endif %}{{ task.title }}</button>
+               <a class="card-number" href="{{ url_for('task_page', task_id=task.id) }}">CKKO-{{ task.id }}</a>
+               <button type="button" class="card-title" aria-haspopup="dialog">{% if task.parent_task_id %}↳ {% endif %}{{ task.title }}</button>
               {% if task.description %}
               <p class="card-desc">{{ task.description }}</p>
               {% endif %}
@@ -213,19 +219,18 @@
                  {% if task.assignees %}
                  {% set assignee = assignees.get(task.assignee_id, task.assignees[0].name) %}
                 {% set assignee_label = 'Исполнитель' if lang == 'ru' else 'Assignee' %}
-                <span class="card-assignee" title="{{ assignee_label }}: {{ assignee }}">
-                  <svg width="13" height="13" role="img" aria-label="{{ assignee_label }}"><use href="#person-icon"/></svg>
-                   <span>{{ assignee }}{% if task.assignees|length > 1 %} +{{ task.assignees|length - 1 }}{% endif %}</span>
-                </span>
+                 <div class="card-assignee" title="{{ assignee_label }}: {{ assignee }}"><svg width="13" height="13" role="img" aria-label="{{ assignee_label }}"><use href="#person-icon"/></svg>{% include 'task_assignees.html' %}</div>
                 {% endif %}
                  {% if task.deadline %}
-                 <span class="card-deadline {% if task.deadline < now %}overdue{% endif %}">
+                  <span class="card-deadline due-{{ task.deadline_status }}">
                    <svg width="11" height="11" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
-                   {{ task.deadline | fmt_deadline }}
+                    {{ task.deadline | fmt_deadline }} · {{ due_labels[task.deadline_status] }}
                  </span>
                 {% endif %}
                  <span class="prio-badge prio-badge-{{ task.priority }}">{{ priority_labels[task.priority][lang] }}</span>
-                 {% if task.unread_comments %}<a class="card-comments" href="{{ url_for('task_page', task_id=task.id) }}#comments" aria-label="Непрочитанные комментарии">{{ task.unread_comments }} комм.</a>{% endif %}
+                   {% if task.comment_count %}<a class="card-comments" href="{{ url_for('task_page', task_id=task.id) }}#comments">{{ task.comment_count }} {{ tr('комм.', 'comments') }}{% if task.unread_comments %} · {{ task.unread_comments }} {{ tr('новых', 'new') }}{% endif %}</a>{% endif %}
+                   {% if task.checklist_total %}<a href="{{ url_for('task_page', task_id=task.id) }}#checklists">{{ tr('Чек-листы', 'Checklists') }} {{ task.checklist_done }}/{{ task.checklist_total }}</a>{% endif %}
+                   {% if task.subtask_total %}<a href="{{ url_for('task_page', task_id=task.id) }}#subtasks">{{ tr('Подзадачи', 'Subtasks') }} {{ task.subtask_done }}/{{ task.subtask_total }}</a>{% endif %}
               </div>
             </div>
             {% if not readonly|default(false) %}
@@ -237,11 +242,20 @@
                 <svg width="13" height="13" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
               </button>{% endif %}
             </div>
+            <details class="card-menu">
+              <summary aria-label="{{ tr('Действия с задачей', 'Task actions') }}" title="{{ tr('Действия с задачей', 'Task actions') }}">⋯</summary>
+              <div class="card-menu-items">
+                {% for command, ru, en in [('deadline', 'Срок', 'Deadline'), ('assignee', 'Исполнитель', 'Assignee'), ('priority', 'Приоритет', 'Priority')] %}
+                <button type="button" class="btn-ghost" data-task-command="{{ command }}" data-id="{{ task.id }}">{{ tr(ru, en) }}</button>
+                {% endfor %}
+                <a class="btn-ghost" href="{{ url_for('task_page', task_id=task.id) }}">{{ tr('Все действия', 'All actions') }}</a>
+              </div>
+            </details>
             {% endif %}
           </div>
           {% endfor %}
         </div>
-
+        {% if not readonly and not col.is_done %}<button type="button" class="btn-ghost column-create" data-task-command="create" data-column="{{ col.id }}">+ {{ 'Задача' if lang == 'ru' else 'Task' }}</button>{% endif %}
       </div>
       {% endfor %}
 
@@ -319,7 +333,8 @@
 
       <div class="form-group">
         <label class="form-label" for="f-desc">{{ 'Описание' if lang == 'ru' else 'Description' }}</label>
-        <textarea id="f-desc" class="form-input form-textarea" rows="3" maxlength="1000" placeholder="{{ 'Детали, заметки...' if lang == 'ru' else 'Details, notes...' }}"></textarea>
+        <textarea id="f-desc" class="form-input form-textarea" rows="3" maxlength="20000" placeholder="{{ 'Детали, заметки...' if lang == 'ru' else 'Details, notes...' }}"></textarea>
+        <small>Markdown: **полужирный**, *курсив*, список с «-» или «1.», [ссылка](https://...).</small>
       </div>
 
       <div class="form-group" id="f-department-row">
@@ -360,10 +375,8 @@
       </div>
 
       <div class="form-row-2">
-        <div class="form-group">
-          <label class="form-label" for="f-deadline">{{ 'Дедлайн' if lang == 'ru' else 'Deadline' }}</label>
-          <input type="datetime-local" id="f-deadline" class="form-input"/>
-        </div>
+        <label class="form-group">{{ tr('Плановое начало', 'Planned start') }} <input class="form-input" type="date" id="f-planned-start"></label>
+        {{ deadline_fields(tr('Дедлайн', 'Deadline')) }}
         <div class="form-group">
           <label class="form-label" for="f-tag-select">{{ 'Теги' if lang == 'ru' else 'Tags' }}</label>
           <div class="tag-picker" id="tag-picker">
@@ -440,7 +453,7 @@
         <input type="hidden" id="board-color-val" value="{{ board_colors[0] }}"/>
       </div>
       <div id="board-delete-row" style="display:none">
-        <button class="btn-danger btn-sm" id="board-delete-btn">{{ 'Удалить доску' if lang == 'ru' else 'Delete board' }}</button>
+        <button class="btn-danger btn-sm" id="board-delete-btn">{{ 'Архивировать доску' if lang == 'ru' else 'Archive board' }}</button>
       </div>
       <p data-form-status role="status"></p>
     </div>
@@ -623,12 +636,14 @@
 </div>
 {% endif %}
 
+{% include 'task_operations.html' %}
 <script>
   const COLUMN_MOVE_HANDLE = {{ ('' if readonly|default(false) else column_move_handle) | tojson }};
   const LANG            = {{ lang | tojson }};
   const ACTIVE_BOARD_ID = {{ active_board.id }};
   const BOARD_SIGNATURE = {{ board_signature|tojson }};
-  const COLUMNS_DATA    = {{ columns | tojson }};
+  const COLUMNS_DATA    = {{ column_data | tojson }};
+  const DUE_LABELS      = {{ due_labels | tojson }};
   const COLUMN_TEMPLATES = {{ column_templates | default({}) | tojson }};
   const TAGS            = {{ tags | tojson }};
   const IS_OWNER        = {{ is_owner | tojson }};
@@ -651,7 +666,7 @@
       templateError: 'Не удалось выполнить действие с шаблоном.',
       templateSaved: 'Шаблон сохранён. Теперь его можно применить.',
       confirmDelCol: 'Удалить пустой столбец? Столбец с задачами удалить нельзя.',
-      confirmDelBoard: 'Удалить доску? Доска с задачами или маршрутом не будет удалена.',
+      confirmDelBoard: 'Архивировать пустую доску? Её можно восстановить из архива. Доска с задачами или маршрутом останется на месте.',
       cancel: 'Отмена', delete: 'Удалить', create: 'Создать',
       prio: { low: 'Низкий', medium: 'Средний', high: 'Высокий' },
     },
@@ -669,13 +684,14 @@
       templateError: 'Could not complete the template action.',
       templateSaved: 'Template saved. You can now apply it.',
       confirmDelCol: 'Delete this empty column? Columns with tasks cannot be deleted.',
-      confirmDelBoard: 'Delete this board? Boards with tasks or routing are protected.',
+      confirmDelBoard: 'Archive this empty board? Boards with tasks or routing are protected. You can restore the board from the archive.',
       cancel: 'Cancel', delete: 'Delete', create: 'Create',
       prio: { low: 'Low', medium: 'Medium', high: 'High' },
     },
   }[LANG] || {};
 </script>
 <script src="{{ url_for('static', filename='js/forms.js') }}"></script>
+<script src="{{ url_for('static', filename='js/task_operations.js') }}"></script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 <script src="{{ url_for('static', filename='js/events.js') }}"></script>
 </body>

@@ -1,6 +1,6 @@
 {% from 'attachment_picker.html' import attachment_picker %}
 <!doctype html>
-<html lang="ru">
+<html lang="{{ tr('ru', 'en') }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10,26 +10,56 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
   <script defer src="{{ url_for('static', filename='js/events.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='js/task_operations.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/task.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/work_items.js') }}"></script>
 </head>
 <body class="organization-page">
   <main>
-    <a class="btn-ghost" href="{{ url_for('board') }}">← К доскам</a>
-    <section class="task-page">
-      <p>{{ 'Подзадача' if task.is_subtask else 'Задача' }} #{{ task.id }}{% if task.archived_at %} · В архиве{% endif %}</p>
-      {% if task.visible_parent_id %}<a class="btn-ghost" href="{{ url_for('task_page', task_id=task.visible_parent_id, section='subtasks') }}">К родительской задаче</a>{% endif %}
+    {% include 'task_navigation.html' %}
+    <section class="task-page" data-current-board="{{ task.board_id }}">
+      <p>{{ tr('Подзадача', 'Subtask') if task.is_subtask else tr('Задача', 'Task') }} CKKO-{{ task.id }}{% if task.archived_at %} · {{ tr('В архиве', 'Archived') }}{% endif %}</p>
+      {% if task.visible_parent_id %}<a class="btn-ghost" href="{{ url_for('task_page', task_id=task.visible_parent_id, section='subtasks') }}">{{ tr('К родительской задаче', 'Parent task') }}</a>{% endif %}
       <h1>{{ task.title }}</h1>
-      <p class="task-page-description">{{ task.description or 'Нет описания' }}</p>
-      <p>Статус: {{ task.col_name or '—' }}{% if task.deadline %} · Срок: {{ task.deadline|fmt_deadline }}{% endif %}</p>
-      {% for assignee in task.assignees %}<p>{{ 'Основной исполнитель' if assignee.role == 'primary' else 'Соисполнитель' }}: {{ 'вы' if assignee.user_id == g.user.id else assignee.name }}</p>{% endfor %}
-      {% if task.tags %}<p>Метки: {{ task.tags|map(attribute='name')|join(', ') }}</p>{% endif %}
-      {% if task.can_open_board and not task.archived_at %}<a class="btn-ghost" href="{{ url_for('board', board_id=task.board_id, task_id=task.id) }}">Открыть на доске</a>{% endif %}
-      {% if task.archived_at %}<a class="btn-ghost" href="{{ url_for('archive_page') }}">Открыть архив</a>{% endif %}
-      <button type="button" class="btn-ghost" data-copy-task="{{ task.id }}">Копировать ссылку</button>
+      <div class="task-page-description">{{ task.description|description_html or tr('Нет описания', 'No description') }}</div>
+      <p>{{ tr('Статус', 'Status') }}: {{ task.col_name or '—' }} · {{ priority_labels[task.priority][tr('ru', 'en')] }} {{ tr('приоритет', 'priority') }} · <span class="due-{{ task.deadline_status }}">{{ task.deadline|fmt_deadline or '' }} {{ due_labels[task.deadline_status] }}</span></p>
+      <p>{{ tr('Основной исполнитель', 'Primary assignee') }}:</p>
+      <div>{% include 'task_assignees.html' %}</div>
+      <dl class="task-dates">
+        <div><dt>{{ tr('Создана', 'Created') }}</dt><dd>{{ task.created_at|work_timestamp or tr('Неизвестно', 'Unknown') }}</dd></div>
+        <div><dt>{{ tr('Изменена', 'Updated') }}</dt><dd>{{ task.updated_at|work_timestamp or tr('Неизвестно', 'Unknown') }}</dd></div>
+        <div><dt>{{ tr('Плановое начало', 'Planned start') }}</dt><dd>{{ task.planned_start or tr('Не задано', 'Not set') }}</dd></div>
+        <div><dt>{{ tr('Завершена', 'Completed') }}</dt><dd>{{ task.completed_at|work_timestamp or '—' }}</dd></div>
+      </dl>
+      {% if task.tags %}<p>{{ tr('Метки', 'Tags') }}: {{ task.tags|map(attribute='name')|join(', ') }}</p>{% endif %}
+      {% if task.can_open_board and not task.archived_at %}<a class="btn-ghost" href="{{ url_for('board', board_id=task.board_id, task_id=task.id) }}">{{ tr('Открыть на доске', 'Open on board') }}</a>{% endif %}
+      {% if task.archived_at %}<a class="btn-ghost" href="{{ url_for('archive_page') }}">{{ tr('Открыть архив', 'Open archive') }}</a>{% endif %}
+      <button type="button" class="btn-ghost" data-copy-task="{{ task.id }}">{{ tr('Копировать ссылку', 'Copy link') }}</button>
+      {% if task.can_archive and not task.archived_at %}<button type="button" class="btn-ghost" data-task-command="archive" data-id="{{ task.id }}">{{ tr('В архив', 'Archive') }}</button>{% endif %}
+      {% if task.can_edit %}
+      <details>
+        <summary>{{ tr('Действия', 'Actions') }}</summary>
+        <div class="task-navigation">
+          {% if not task.archived_at %}
+          {% for command, ru, en in [('deadline', 'Изменить срок', 'Change deadline'), ('assignee', 'Изменить исполнителя', 'Change assignee'), ('priority', 'Изменить приоритет', 'Change priority'), ('move-board', 'Перенести на доску', 'Move to board')] %}<button type="button" class="btn-ghost" data-task-command="{{ command }}" data-id="{{ task.id }}">{{ tr(ru, en) }}</button>{% endfor %}
+          {% endif %}
+          <button type="button" class="btn-ghost" data-task-command="duplicate" data-id="{{ task.id }}">{{ tr('Дублировать', 'Duplicate') }}</button>
+        </div>
+      </details>
+      {% endif %}
+      {% if task.archived_at and task.can_archive and restore_columns %}
+      <form action="{{ url_for('restore_archived_task', task_id=task.id) }}" method="post" data-native-save>
+        <input type="hidden" name="csrf" value="{{ session.csrf }}">
+        <input type="hidden" name="version" value="{{ task.version }}">
+        {% if not task.column_id %}
+          <label>{{ tr('Столбец для восстановления', 'Restore to column') }} <select name="column_id" class="form-input" required><option value="">{{ tr('Выберите столбец', 'Select a column') }}</option>{% for col in restore_columns %}<option value="{{ col.id }}">{{ col.name }}</option>{% endfor %}</select></label>
+        {% endif %}
+        <button type="submit" class="btn-ghost">{{ tr('Восстановить', 'Restore') }}</button>
+      </form>
+      {% endif %}
       {% if not task.is_subtask %}
       <details class="task-section" id="subtasks">
-        <summary>Подзадачи <span data-progress></span></summary>
+        <summary>Подзадачи <span data-progress>{{ task.subtask_done }}/{{ task.subtask_total }}</span></summary>
         <p role="status"></p>
         <ul class="work-list"></ul>
         <button type="button" class="btn-ghost" data-more hidden>Ещё подзадачи</button>
@@ -50,7 +80,7 @@
       </details>
       {% endif %}
       <details class="task-section" id="checklists">
-        <summary>Чек-листы <span data-progress></span></summary>
+        <summary>Чек-листы <span data-progress>{{ task.checklist_done }}/{{ task.checklist_total }}</span></summary>
         <p role="status"></p>
         <div data-checklists></div>
         <button type="button" class="btn-ghost" data-manage aria-pressed="false" hidden>Управлять списками</button>
@@ -70,7 +100,7 @@
         {% if task.can_comment %}{{ attachment_picker('Прикрепить файл к задаче') }}{% endif %}
       </details>
       <details class="task-section" id="comments" data-task="{{ task.id }}">
-        <summary>Комментарии <span data-unread>{{ '(' ~ task.unread_comments ~ ' новых)' if task.unread_comments else '' }}</span></summary>
+        <summary>Комментарии ({{ task.comment_count }}) <span data-unread>{{ '(' ~ task.unread_comments ~ ' новых)' if task.unread_comments else '' }}</span></summary>
         <button type="button" class="btn-ghost" data-refresh>Обновить</button>
         <button type="button" class="btn-ghost" data-subscription hidden></button>
         <p role="status"></p>
@@ -91,5 +121,6 @@
       {% with events_path=url_for('api_task_events', task_id=task.id) %}{% include 'events.html' %}{% endwith %}
     </section>
   </main>
+  {% include 'task_operations.html' %}
 </body>
 </html>

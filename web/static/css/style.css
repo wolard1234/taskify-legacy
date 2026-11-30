@@ -570,7 +570,8 @@ ul, ol { list-style: none; }
 }
 
 .card-title {
-  display: block; max-width: 100%; text-align: left;
+   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+   max-width: 100%; overflow: hidden; text-align: left;
   font-size: .88rem; font-weight: 500; line-height: 1.4;
   color: var(--text); margin-bottom: .3rem;
   word-break: break-word;
@@ -1037,3 +1038,46 @@ ul, ol { list-style: none; }
 .task-page .checklist-items label { display: flex; align-items: baseline; gap: .45rem; }
 .checklist-tools { display: flex; flex-wrap: wrap; gap: .25rem; }
 #checklists:not([data-managing]) .checklist-tools { display: none; }
+.task-navigation, .task-filter-row { display: flex; align-items: end; gap: .6rem; flex-wrap: wrap; }
+.task-navigation [aria-current] { font-weight: 700; }
+.board-filters { padding: .25rem .85rem .6rem; max-height: 44dvh; overflow-y: auto; flex: none; }
+.task-filters { margin-block: .5rem; }
+.task-filter-row > label { flex: 1 1 9rem; min-width: 0; }
+.task-filter-row > label:has([name=q]) { flex-basis: 15rem; }
+.task-filters details { margin-top: .45rem; }
+.task-filters summary, .assignee-summary summary { cursor: pointer; }
+.task-filters .form-input { display: block; width: 100%; }
+.task-table { width: 100%; border-collapse: collapse; text-align: left; table-layout: fixed; }
+.task-table :is(th, td) { padding: .65rem .4rem; vertical-align: top; overflow-wrap: anywhere; }
+.task-table td { border-top: 1px solid var(--border); }
+.task-table small { display: block; }
+.assignee-summary ul { padding-inline-start: 1.1rem; max-height: 10rem; overflow: auto; }
+.card-number { display: block; font-size: .75rem; }
+.card-assignee:has(.assignee-summary) { display: flex; flex-wrap: wrap; white-space: normal; overflow-wrap: anywhere; }
+.card-assignee .assignee-summary { flex-basis: 100%; }
+.card-menu { padding: 0 .75rem .35rem; }
+.card:has(.card-menu:not([open])) .card-actions { position: absolute; bottom: .25rem; right: .25rem; padding: 0; background: none; }
+.card-menu summary { width: max-content; min-width: 2.6rem; min-height: 2rem; cursor: pointer; color: var(--text-2); }
+.card-menu-items, .deadline-presets, .task-dates { display: flex; flex-wrap: wrap; gap: .35rem .7rem; }
+.column-create { margin: .15rem .6rem .5rem; min-height: 2.5rem; text-align: left; }
+.deadline-fields { min-width: 0; border: 1px solid var(--border); padding: .55rem; border-radius: var(--r-sm); }
+.deadline-fields label, .deadline-fields input { min-width: 0; }
+.deadline-fields output { display: block; color: var(--text-2); }
+.operation-preview { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; background: var(--col-bg); padding: .7rem; }
+.task-dates dd { margin: 0; }
+.task-dates dt { font-weight: 600; }
+.task-page-description { overflow-wrap: anywhere; }
+.task-page-description :is(p, ul, ol) { margin-block: .45rem; }
+.task-page-description :is(ul, ol) { padding-inline-start: 1.45rem; }
+.task-page-description ul { list-style: disc; }
+.task-page-description ol { list-style: decimal; }
+.task-page-description a, .task-table a { text-decoration: underline; }
+.due-overdue { color: var(--danger); }
+.due-soon { color: #865300; }
+@media (max-width: 760px) {
+  .task-table, .task-table tbody, .task-table tr { display: block; }
+  .task-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .task-table tr { border-top: 1px solid var(--border); padding-block: .35rem; }
+  .task-table td { display: grid; grid-template-columns: minmax(0, 8rem) minmax(0, 1fr); gap: .2rem .5rem; border: 0; padding: .25rem; }
+  .task-table td::before { content: attr(data-label); font-weight: 600; }
+}

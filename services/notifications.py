@@ -1,11 +1,11 @@
 import json
-import os
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from services.permissions import TASK_READ
+from services.deadlines import WORK_TZ
 
 
 CATEGORIES = {
@@ -27,6 +27,7 @@ REASONS = {
     "overdue": ("deadline", "Срок истёк"),
     "priority": ("status", "Приоритет изменён"),
     "done": ("status", "Задача завершена"),
+    "moved_board": ("status", "Задача перенесена на другую доску"),
     "status": ("status", "Статус изменён"),
     "archived": ("status", "Задача в архиве"),
     "restored": ("status", "Задача восстановлена"),
@@ -34,7 +35,6 @@ REASONS = {
     "digest": ("digest", "Ваши задачи"),
     "team_digest": ("digest", "Сводка по отделам"),
 }
-WORK_TZ = os.getenv("TZ", "Europe/Moscow")
 TASK_SCOPE = f"""FROM tasks t LEFT JOIN boards scoped_board ON scoped_board.id = t.board_id
     LEFT JOIN columns c ON c.id = t.column_id
     JOIN users actor ON actor.id = ? AND actor.admission_status = 'active' WHERE {TASK_READ}"""
@@ -99,8 +99,8 @@ def enqueue(conn, kind, context, recipients, *, outbox_id=None, key=None):
 
 def task_recipients(conn, task_id, actor_id, kind, changes, context):
     roles = {r["user_id"]: r["role"] for r in conn.execute("SELECT user_id, role FROM task_assignees WHERE task_id = ?", (task_id,))}
-    task = conn.execute("SELECT user_id, assigned_by_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    setters = {task["user_id"], task["assigned_by_id"]} - {None}
+    task = conn.execute("SELECT user_id, assigned_by_id, setter_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    setters = {task["setter_id"]} if task["setter_id"] is not None else {task["user_id"], task["assigned_by_id"]} - {None}
     watchers = {r[0] for r in conn.execute("SELECT user_id FROM task_subscribers WHERE task_id = ?", (task_id,))}
     participants = setters | roles.keys() | watchers
     recipients = defaultdict(set)
@@ -115,6 +115,8 @@ def task_recipients(conn, task_id, actor_id, kind, changes, context):
     if kind in ("task.archived", "task.restored"):
         groups[kind.split(".")[1]] = participants
     if kind in ("task.updated", "task.moved"):
+        if "board_id" in changes:
+            groups["moved_board"] = participants
         if "deadline" in changes:
             groups["due_changed"] = setters | roles.keys()
         if "priority" in changes:

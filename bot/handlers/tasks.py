@@ -1,4 +1,5 @@
 import sys, os
+from datetime import datetime, timedelta
 from html import escape
 from itertools import groupby
 from uuid import uuid4
@@ -18,11 +19,12 @@ from bot.navigation import back_to_menu_kb, respond
 from settings import web_origin
 from database.db import (
     get_or_create_user, get_or_create_default_board,
-    get_all_tasks_for_user,
+    list_tasks,
     add_task, get_columns, move_task, update_task, TaskConflict, OpenSubtasks, get_stats, get_task,
     get_boards, get_tags,
 )
 from services.attachments import list_attachments
+from services.deadlines import DUE_LABELS, deadline_end, work_now
 
 router = Router()
 
@@ -40,7 +42,12 @@ def _parse_deadline(text: str | None) -> str | None:
     if not m:
         return None
     day, month, year, time = m.group(1), m.group(2), m.group(3), m.group(4)
-    return f"{year}-{month}-{day} {time}" if time else f"{year}-{month}-{day} 00:00"
+    value = f"{year}-{month}-{day} {time}" if time else f"{year}-{month}-{day}"
+    fmt = "%Y-%m-%d %H:%M" if time else "%Y-%m-%d"
+    try:
+        return value if datetime.strptime(value, fmt).strftime(fmt) == value else None
+    except ValueError:
+        return None
 
 
 def _fmt_dl_display(iso: str | None) -> str:
@@ -48,7 +55,7 @@ def _fmt_dl_display(iso: str | None) -> str:
     if not iso:
         return ""
     import re
-    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}:\d{2}))?", iso)
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}:\d{2}))?", deadline_end(iso))
     if not m:
         return iso
     y, mo, d, t = m.group(1), m.group(2), m.group(3), m.group(4)
@@ -77,7 +84,12 @@ def prio_kb() -> InlineKeyboardMarkup:
 
 
 def deadline_kb() -> InlineKeyboardMarkup:
+    today = work_now().date()
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"{label} · {day:%d.%m} 23:59", callback_data=f"dl:{day.isoformat()}")]
+        for label, delta in (("Сегодня", 0), ("Завтра", 1), ("Через неделю", 7))
+        for day in [today + timedelta(days=delta)]
+    ] + [
         [InlineKeyboardButton(text="⏭ Пропустить (без дедлайна)", callback_data="dl:skip")],
         [InlineKeyboardButton(text="❌ Отмена", callback_data="dl:cancel")],
     ])
@@ -129,13 +141,17 @@ def task_actions_kb(task: dict, next_column: dict | None, source: str) -> Inline
 # ── Helpers ───────────────────────────────────────────────────────────────────
 def _fmt_short(t: dict) -> str:
     prio = PRIO_LABELS.get(t.get("priority", "medium"), "")
-    dl   = f" 📅 {_fmt_dl_display(t['deadline'])}" if t.get("deadline") else ""
+    dl   = f" 📅 {_fmt_dl_display(t['deadline'])} · {DUE_LABELS[t['deadline_status']]}" if t.get("deadline") else ""
     title = t["title"]
     if len(title) > 120:
         title = title[:119] + "…"
     unread = f" · {t['unread_comments']} нов." if t["unread_comments"] else ""
     child = "↳ " if t["parent_task_id"] is not None else ""
-    return f"{child}<code>#{t['id']}</code> <b>{escape(title)}</b> {prio}{dl}{unread}"
+    assigned = t["assignees"]
+    people = f" · {escape(assigned[0]['name'][:45])}" if assigned else " · Без исполнителя"
+    if len(assigned) > 1:
+        people += f" +{len(assigned) - 1}"
+    return f"{child}<code>CKKO-{t['id']}</code> <b>{escape(title)}</b> {prio}{dl}{unread}{people}"
 
 
 def _fmt_full(t: dict) -> str:
@@ -143,15 +159,25 @@ def _fmt_full(t: dict) -> str:
     tags = t.get("tags", [])
     tag_str = ""
     if tags:
-        tag_str = "\n🏷 " + ", ".join(escape(tg["name"]) for tg in tags)
-    dl   = f"\n📅 {_fmt_dl_display(t['deadline'])}" if t.get("deadline") else ""
-    board = f"\n📋 Доска: <b>{escape(t['board_name'])}</b>" if t["board_name"] else ""
-    col  = f"\n📂 {escape(t['col_name'])}" if t.get("col_name") else ""
+        tag_str = "\n🏷 " + ", ".join(escape(tg["name"][:35]) for tg in tags[:6])
+        if len(tags) > 6:
+            tag_str += f" +{len(tags) - 6}"
+    dl   = f"\n📅 {_fmt_dl_display(t['deadline'])} · {DUE_LABELS[t['deadline_status']]}" if t.get("deadline") else "\nБез срока"
+    board = f"\n📋 Доска: <b>{escape(t['board_name'][:75])}</b>" if t["board_name"] else ""
+    col  = f"\n📂 {escape(t['col_name'][:75])}" if t.get("col_name") else ""
     assignees = t["assignees"]
-    people = "\nИсполнители: " + ", ".join(escape(a["name"][:60]) for a in assignees[:8]) if assignees else ""
-    if len(assignees) > 8:
-        people += f" +{len(assignees) - 8}"
-    return f"<code>#{t['id']}</code> <b>{escape(t['title'])}</b>\n{prio}{tag_str}{dl}{board}{col}{people}"
+    people = f"\nОсновной: {escape(assignees[0]['name'][:40])}" if assignees else "\nБез исполнителя"
+    if len(assignees) > 1:
+        people += "\nСоисполнители: " + ", ".join(escape(a["name"][:40]) for a in assignees[1:6])
+        if len(assignees) > 6:
+            people += f" +{len(assignees) - 6}"
+    progress = "".join(f"\n{label}: {t[key + '_done']}/{t[key + '_total']}" for label, key in
+                       (("Чек-листы", "checklist"), ("Подзадачи", "subtask")) if t[key + "_total"])
+    title = t["title"] if len(t["title"]) <= 240 else t["title"][:239] + "…"
+    desc = "\n\n" + escape(t["description"][:560]) + ("…" if len(t["description"]) > 560 else "") if t["description"] else ""
+    archived = " · В архиве" if t["archived_at"] else ""
+    discussion = f"\nКомментарии: {t['comment_count']} · новых: {t['unread_comments']}" if t["comment_count"] else ""
+    return f"<code>CKKO-{t['id']}</code>{archived} <b>{escape(title)}</b>\n{prio}{tag_str}{dl}{board}{col}{people}{progress}{discussion}{desc}"
 
 
 def _parse_add(text: str):
@@ -173,24 +199,22 @@ async def cmd_add(message: Message, state: FSMContext):
         # direct add with pipe format
         user  = get_or_create_user(message.from_user.id, message.from_user.username or "")
         board = get_or_create_default_board(user["id"])
-        cols  = get_columns(board["id"])
         title, priority, deadline = _parse_add(raw[1])
         if not title:
             await message.answer("Название задачи не может быть пустым.")
             return
-        col = cols[0] if cols else None
-        if not col:
-            await message.answer("Нет столбцов в доске. Создайте их в веб-панели.")
+        if len(raw[1].split("|")) >= 3 and raw[1].split("|")[2].strip() and deadline is None:
+            await message.answer("Проверьте дедлайн: ДД-ММ-ГГГГ или ДД-ММ-ГГГГ ЧЧ:ММ.")
             return
         try:
-            task = add_task(user["id"], board["id"], col["id"], title, priority=priority, deadline=deadline,
+            task = add_task(user["id"], board["id"], None, title, priority=priority, deadline=deadline,
                             source_kind="telegram", request_key=f"telegram_message_{message.message_id}")
         except (ValueError, PermissionError):
             await message.answer("Не удалось добавить задачу. Проверьте длину названия, срок и доступ к доске.")
             return
         dl_text = f"\n📅 {_fmt_dl_display(deadline)}" if deadline else ""
         await message.answer(
-            f"✅ Задача добавлена! <code>#{task['id']}</code>\n"
+            f"✅ Задача добавлена! <code>CKKO-{task['id']}</code>\n"
             f"<b>{escape(title)}</b>\n"
             f"Приоритет: {PRIO_LABELS.get(priority, '')}{dl_text}\n"
             f"📋 Доска: <b>{escape(board['name'])}</b>",
@@ -209,7 +233,7 @@ async def cmd_add(message: Message, state: FSMContext):
             await state.update_data(board_id=boards[0]["id"], board_name=boards[0]["name"])
             await state.set_state(AddTask.waiting_title)
             await message.answer(
-                f"📋 Доска: <b>{boards[0]['name']}</b>\n\n✏️ Введи название задачи:",
+                f"📋 Доска: <b>{escape(boards[0]['name'])}</b>\n\n✏️ Введи название задачи:",
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(text="❌ Отмена", callback_data="add:cancel")]
@@ -242,7 +266,7 @@ async def cb_menu_add(call: CallbackQuery, state: FSMContext):
         await state.set_state(AddTask.waiting_title)
         await respond(
             call,
-            f"📋 Доска: <b>{board['name']}</b>\n\n✏️ Введи название задачи:",
+            f"📋 Доска: <b>{escape(board['name'])}</b>\n\n✏️ Введи название задачи:",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="❌ Отмена", callback_data="add:cancel")]
@@ -254,7 +278,7 @@ async def cb_menu_add(call: CallbackQuery, state: FSMContext):
         await state.set_state(AddTask.waiting_title)
         await respond(
             call,
-            f"📋 Доска: <b>{boards[0]['name']}</b>\n\n✏️ Введи название задачи:",
+            f"📋 Доска: <b>{escape(boards[0]['name'])}</b>\n\n✏️ Введи название задачи:",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="❌ Отмена", callback_data="add:cancel")]
@@ -276,45 +300,51 @@ async def cb_menu_add(call: CallbackQuery, state: FSMContext):
     await call.answer()
 
 
-@router.callback_query(F.data.regexp(r"^menu:(?:list|all)(?::[0-9]{1,9})?$"))
+TASK_LIST_MENU = r"(?:list|all|set|arc)"
+TASK_LIST_PAGE = r"[0-9]{1,9}(?::[aod][almh])?"
+
+
+@router.callback_query(F.data.regexp(rf"^menu:{TASK_LIST_MENU}(?::{TASK_LIST_PAGE})?$"))
 async def cb_menu_tasks(call: CallbackQuery, user: dict):
-    _, kind, *page = call.data.split(":")
-    await show_task_list(call, user["id"], kind, int(page[0]) if page else 0)
+    _, kind, *parts = call.data.split(":")
+    await show_task_list(call, user["id"], kind, int(parts[0]) if parts else 0, parts[1] if len(parts) == 2 else None)
     await call.answer()
 
 
-async def show_task_list(target: Message | CallbackQuery, user_id: int, kind: str, page: int):
-    tasks = get_all_tasks_for_user(user_id)
-    if kind == "list":
-        tasks = [task for task in tasks if any(a["user_id"] == user_id for a in task["assignees"]) and not task["is_done"]]
-    if not tasks:
-        await respond(
-            target,
-            "Тебе не назначено активных задач." if kind == "list" else "Задач пока нет.",
-            reply_markup=back_to_menu_kb(),
-        )
-        return
-
+async def show_task_list(target: Message | CallbackQuery, user_id: int, kind: str, page: int, selection=None):
+    default = "oa" if kind == "list" else "aa"
+    status, priority = selection or default
     page_size = 8
-    last_page = (len(tasks) - 1) // page_size
-    page = min(page, last_page)
-    visible = tasks[page * page_size:(page + 1) * page_size]
-    lines = []
+    visible, total, offset, _ = list_tasks(user_id, scope={"list": "mine", "set": "assigned_by", "all": "all", "arc": "all"}[kind],
+        archived=kind == "arc", status={"a": None, "o": 0, "d": 1}[status], priority={"a": None, "l": "low", "m": "medium", "h": "high"}[priority],
+        sort="position", limit=page_size, offset=page * page_size, counted=True)
+    last_page = (total - 1) // page_size
+    page = offset // page_size
+    suffix = f":{selection}" if selection and selection != default else ""
+    lines = ["<b>" + {"list": "Мои задачи", "set": "Поставленные мной", "all": "Все доступные задачи", "arc": "Архив"}[kind] + "</b>"]
+    if not visible:
+        lines.append("Тебе не назначено активных задач." if not selection and kind == "list" else "Задач по этим условиям нет.")
     for (_, board_name), board_tasks in groupby(visible, key=lambda t: (t["board_id"], t["board_name"])):
-        lines.append(f"<b>📋 {escape(board_name or 'Без доски')}:</b>")
+        lines.append(f"<b>📋 {escape((board_name or 'Без доски')[:60])}:</b>")
         for (_, column_name), column_tasks in groupby(board_tasks, key=lambda t: (t["column_id"], t["col_name"])):
-            lines.append(f"📂 {escape(column_name or 'Без столбца')}")
+            lines.append(f"📂 {escape((column_name or 'Без столбца')[:60])}")
             lines.extend(_fmt_short(task) for task in column_tasks)
         lines.append("")
 
     rows = [[InlineKeyboardButton(
-        text=f"#{task['id']} {task['title'][:36]}",
-        callback_data=f"task:view:{task['id']}:{kind}:{page}",
+        text=f"CKKO-{task['id']} {task['title'][:32]}",
+        callback_data=f"task:view:{task['id']}:{kind}:{page}{suffix}",
     )] for task in visible]
-    if last_page:
+    rows.extend([
+        [InlineKeyboardButton(text=("✓ " if status == value else "") + label, callback_data=f"menu:{kind}:0:{value}{priority}")
+         for value, label in (("a", "Все"), ("o", "Активные"), ("d", "Готовые"))],
+        [InlineKeyboardButton(text=("✓ " if priority == value else "") + label, callback_data=f"menu:{kind}:0:{status}{value}")
+         for value, label in (("a", "Любой"), ("h", "Высокий"), ("m", "Средний"), ("l", "Низкий"))],
+    ])
+    if last_page > 0:
         lines.append(f"Страница {page + 1} из {last_page + 1}")
         rows.append([
-            InlineKeyboardButton(text=label, callback_data=f"menu:{kind}:{destination}")
+            InlineKeyboardButton(text=label, callback_data=f"menu:{kind}:{destination}{suffix}")
             for label, destination in (("⬅️ Предыдущая", page - 1), ("Следующая ➡️", page + 1))
             if 0 <= destination <= last_page
         ])
@@ -350,7 +380,7 @@ async def cb_menu_web(call: CallbackQuery, user: dict):
 
 
 # ── Task view / actions ────────────────────────────────────────────────────────
-@router.callback_query(F.data.regexp(r"^task:(?:(?:view|doing|done|delete):[0-9]{1,19}|move:[0-9]{1,19}:[0-9]{1,19}|m:[0-9a-f]{1,16}:[0-9a-f]{1,16}:[0-9a-f]{1,16})(?::(?:list|all):[0-9]{1,9})?$"))
+@router.callback_query(F.data.regexp(rf"^task:(?:(?:view|doing|done|delete):[0-9]{{1,19}}|move:[0-9]{{1,19}}:[0-9]{{1,19}}|m:[0-9a-f]{{1,16}}:[0-9a-f]{{1,16}}:[0-9a-f]{{1,16}})(?::{TASK_LIST_MENU}:{TASK_LIST_PAGE})?$"))
 async def cb_task_view(call: CallbackQuery, user: dict):
     _, action, *ids = call.data.split(":")
     id_count = {"m": 3, "move": 2}.get(action, 1)
@@ -409,8 +439,9 @@ async def cb_task_archive(call: CallbackQuery, user: dict):
         return
     try:
         task, _ = update_task(task_id, user["id"], {}, version=version, action="archive" if action == "x" else "restore", source_kind="telegram")
-    except TaskConflict:
-        await call.answer("Задача изменилась. Откройте её заново.", show_alert=True)
+    except TaskConflict as exc:
+        text = "Столбец недоступен. Откройте задачу в вебе и выберите столбец." if action == "r" and "столбец" in str(exc) else "Задача изменилась. Откройте её заново."
+        await call.answer(text, show_alert=True)
         return
     if not task:
         await call.answer("Задача не найдена.", show_alert=True)
@@ -440,7 +471,7 @@ async def fsm_got_board(call: CallbackQuery, state: FSMContext):
     await state.set_state(AddTask.waiting_title)
     await respond(
         call,
-        f"📋 Доска: <b>{board['name']}</b>\n\n✏️ Введи название задачи:",
+        f"📋 Доска: <b>{escape(board['name'])}</b>\n\n✏️ Введи название задачи:",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ Отмена", callback_data="add:cancel")]
@@ -458,7 +489,7 @@ async def fsm_got_title(message: Message, state: FSMContext):
     await state.update_data(title=title)
     await state.set_state(AddTask.waiting_priority)
     await message.answer(
-        f"Задача: <b>{title}</b>\n\nВыбери приоритет:",
+        f"Задача: <b>{escape(title)}</b>\n\nВыбери приоритет:",
         parse_mode="HTML",
         reply_markup=prio_kb(),
     )
@@ -486,17 +517,21 @@ async def fsm_got_priority(call: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(AddTask.waiting_deadline, F.data == "dl:skip")
+@router.callback_query(AddTask.waiting_deadline, F.data.regexp(r"^dl:[0-9]{4}-[0-9]{2}-[0-9]{2}$"))
 async def fsm_deadline_skip(call: CallbackQuery, state: FSMContext):
-    await state.update_data(deadline=None)
+    value = call.data.split(":")[1]
+    deadline = value if value != "skip" else None
+    await state.update_data(deadline=deadline)
     user = get_or_create_user(call.from_user.id, call.from_user.username or "")
     all_tags = get_tags(user["id"])
     if not all_tags:
         # no tags exist, skip tag step entirely
-        await _finish_add(call, state, deadline=None, tag_ids=[])
+        await _finish_add(call, state, deadline=deadline, tag_ids=[])
     else:
         await state.set_state(AddTask.waiting_tags)
         await state.update_data(selected_tag_ids=[])
-        await respond(call, TAG_PROMPT, reply_markup=tags_kb(user["id"], []))
+        await respond(call, (f"Срок: {_fmt_dl_display(deadline)}\n\n" if deadline else "") + TAG_PROMPT,
+                      reply_markup=tags_kb(user["id"], []))
     await call.answer()
 
 
@@ -586,15 +621,8 @@ async def _finish_add(target: Message | CallbackQuery, state: FSMContext, deadli
         board_id   = board["id"]
         board_name = board["name"]
 
-    cols  = get_columns(board_id)
-    col   = cols[0] if cols else None
-    if not col:
-        text = "Нет столбцов в доске. Создайте их в веб-панели."
-        await respond(target, text, reply_markup=back_to_menu_kb())
-        return
-
     try:
-        task = add_task(user["id"], board_id, col["id"], title, priority=priority, deadline=deadline, tag_ids=tag_ids,
+        task = add_task(user["id"], board_id, None, title, priority=priority, deadline=deadline, tag_ids=tag_ids,
                         source_kind="telegram", request_key=data["request_key"])
     except (ValueError, PermissionError):
         await respond(target, "Не удалось сохранить задачу. Проверьте доступ к доске или начните заново.", reply_markup=back_to_menu_kb())
@@ -606,7 +634,7 @@ async def _finish_add(target: Message | CallbackQuery, state: FSMContext, deadli
     if task.get("tags"):
         tags_txt = "\n🏷 " + ", ".join(escape(tg["name"]) for tg in task["tags"])
     text   = (
-        f"✅ Задача добавлена! <code>#{task['id']}</code>\n"
+        f"✅ Задача добавлена! <code>CKKO-{task['id']}</code>\n"
         f"<b>{escape(title)}</b>\n"
         f"Приоритет: {PRIO_LABELS.get(priority, '')}{dl_txt}{tags_txt}\n"
         f"📋 Доска: <b>{escape(board_name)}</b>"
