@@ -3,7 +3,7 @@ import sys
 import json
 import logging
 import re
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from hashlib import sha256
@@ -37,20 +37,21 @@ from database.db import (
     get_tags, add_tag, delete_tag,
     # tasks
     get_task, list_tasks, add_task, update_task, task_events, task_subtasks, task_board_operation, task_assignment_options,
-    InvalidAssignee, TaskConflict, OpenSubtasks, TASK_PROGRESS_FIELDS, TASK_SORTS, SCOPED_TASKS,
+    InvalidAssignee, TaskConflict, OpenSubtasks, TASK_PROGRESS_FIELDS, TASK_SORTS,
 )
 from database.access import redeem_challenge, resolve_session, revoke_session
 from database.migrations import require_schema
-from services.attachments import MAX_BYTES, MAX_ITEMS, access_attachment, add_attachments, list_attachments, upload_slot
-from services.checklists import list_checklists, write_checklist
+from services.attachments import (MAX_BYTES, MAX_ITEMS, access_attachment, add_attachments, list_attachments,
+                                  save_attachments, stage_attachments, upload_slot)
+from services.checklists import add_initial_checklists, checklist_text, list_checklists, write_checklist
 from services.comments import list_comments, mark_comments_read, mention_candidates, write_comment
 from services.deadlines import DUE_LABELS, WORK_TZ, deadline_end, work_now
 from services.capacity import EXCEPTIONS, calendar
 from services.effort import EFFORT_FIELDS, WORK_KINDS, change_plan, minutes_label, task_effort, work_date, write_time
 from services.reports import week_bounds, workload
 from web.description import render_description
-from services.notifications import CATEGORIES, TASK_SCOPE, preferences
-from services.permissions import TASK_COLLAB
+from services.notifications import CATEGORIES, TASK_FROM, TASK_SCOPE, preferences
+from services.permissions import TASK_COLLAB, TASK_READ
 from services.organization import (
     legacy_mapping, audit_events,
     admin_directory, department_reports, employee_scope, project_members, save_structure, set_board_scope, update_employee,
@@ -60,7 +61,7 @@ from settings import web_origin
 class UploadRequest(Request):
     @property
     def max_content_length(self):
-        if self.endpoint == "api_add_attachments" and self.mimetype == "multipart/form-data":
+        if self.endpoint in ("api_add_attachments", "api_add_task") and self.mimetype == "multipart/form-data":
             return MAX_BYTES * MAX_ITEMS + 1024 * 1024
         return super().max_content_length
 
@@ -163,7 +164,8 @@ def _valid_csrf():
 
 def _next_path(value):
     return value if value in ("/admin", "/archive", "/notifications") or re.fullmatch(
-        r"(?:/\?board_id=[1-9][0-9]{0,18}(?:&subtasks=0)?|/tasks/[1-9][0-9]{0,18}(?:\?section=(?:attachments|comments|subtasks|checklists))?)", value) else "/"
+        r"/\?board_id=[1-9][0-9]{0,18}(?:&subtasks=0)?|/tasks/[1-9][0-9]{0,18}(?:\?section=(?:attachments|comments|subtasks|checklists))?"
+        r"|/analytics\?scope=team&from=[0-9]{4}-[0-9]{2}-[0-9]{2}&to=[0-9]{4}-[0-9]{2}-[0-9]{2}", value) else "/"
 
 
 @app.get("/notifications")
@@ -234,7 +236,10 @@ def login():
     if bot_link and board_id:
         bot_link += f"?start=web_board_{board_id}"
     elif bot_link and next_path.startswith("/tasks/"):
-        bot_link += f"?start=web_task_{next_path.rsplit('/', 1)[1]}"
+        bot_link += f"?start=web_task_{next_path.removeprefix('/tasks/').replace('?section=', '_')}"
+    elif bot_link and next_path.startswith("/analytics?"):
+        start, end = next_path.split("&")[1:]
+        bot_link += f"?start=web_report_{start[5:]}_{end[3:]}"
     csrf = session.setdefault("csrf", token_urlsafe(32))
     return render_template("login.html", lang=lang, bot_link=bot_link, csrf=csrf,
                            next_path=next_path, invalid=bool(request.args.get("token") or request.args.get("invalid")))
@@ -467,7 +472,7 @@ def board():
     tags = get_tags(tag_owner_id)
     stats = dict.fromkeys(("todo", "in_progress", "done"), 0)
     for col in columns_data:
-        stats["done" if col["is_done"] else "todo" if col["key"] == "todo" else "in_progress"] += len(col["tasks"])
+        stats["done" if col["is_done"] else "todo" if col["key"] == "todo" else "in_progress"] += col["total"]
     members = get_board_members(active_board["id"])
     assignees = get_board_assignees(active_board["id"])
     departments = get_departments(active_board["user_id"], user["id"])
@@ -500,15 +505,21 @@ def board():
 
 
 def filtered_columns(user_id, filters):
-    tasks, _ = list_tasks(user_id, **filters)
-    grouped = {}
-    for task in tasks:
-        grouped.setdefault(task["column_id"], []).append(task)
-    return [{**col, "tasks": grouped.get(col["id"], [])} for col in get_columns(filters["board_id"])]
+    page_size = 40
+    columns = get_columns(filters["board_id"])
+    query = {key: value for key, value in request.args.items() if key not in ("board_id", "column_id", "cursor", "offset", "limit", "task_id")}
+    for col in columns:
+        if filters.get("column_id", col["id"]) != col["id"]:
+            col.update(tasks=[], total=0, next_task=None)
+            continue
+        tasks, total, _, _ = list_tasks(user_id, **{**filters, "column_id": col["id"], "limit": page_size + 1}, counted=True)
+        col.update(tasks=tasks[:page_size], total=total, next_task=tasks[page_size]["id"] if len(tasks) > page_size else None,
+                   list_url=url_for("tasks_page", **query, board_id=filters["board_id"], column_id=col["id"]))
+    return columns
 
 
 def board_signature(columns):
-    return sha256(json.dumps([(col["id"], col["name"], col["is_done"], [(task["id"], task["version"], task["position"], task["unread_comments"],
+    return sha256(json.dumps([(col["id"], col["name"], col["is_done"], col["total"], col["next_task"], [(task["id"], task["version"], task["position"], task["unread_comments"],
                                 task["assignees"], task["deadline_status"], *(task[key] for key in TASK_PROGRESS_FIELDS + EFFORT_FIELDS))
                               for task in col["tasks"]]) for col in columns], ensure_ascii=False).encode()).hexdigest()
 
@@ -817,23 +828,23 @@ def task_filter_options(user_id, filters):
     result = {key: {} for key in ("board_id", "department_id", "project_id", "column_id", "assignee_id", "setter_id", "tag_id")}
     with closing(get_connection()) as conn:
         # Only names already visible through a task, not the organization directory.
-        rows = conn.execute("""SELECT DISTINCT scoped.board_id, scoped.board_name, scoped.department_id, scoped.department_name,
-            scoped.project_id, scoped.project_name, scoped.column_id, scoped.col_name,
-            scoped.setter_id, COALESCE(NULLIF(u.full_name,''), NULLIF(u.username,''), '#' || u.id) AS setter_name,
-            scoped.assignees_json, g.id AS tag_id, g.name AS tag_name
-            FROM (""" + SCOPED_TASKS + """
-              AND (t.archived_at IS NOT NULL)=? AND (? IS NULL OR t.board_id=?)) scoped
-            LEFT JOIN users u ON u.id=scoped.setter_id
-            LEFT JOIN task_tags tt ON tt.task_id=scoped.id LEFT JOIN tags g ON g.id=tt.tag_id""",
-            (user_id, filters["archived"], filters.get("board_id") if filters["scope"] == "board" else None,
-             filters.get("board_id") if filters["scope"] == "board" else None))
+        board_id = filters.get("board_id") if filters["scope"] == "board" else None
+        rows = conn.execute(f"""SELECT DISTINCT t.board_id, scoped_board.name AS board_name, t.department_id, d.name AS department_name,
+            scoped_board.project_id, p.name AS project_name, t.column_id, c.name AS col_name,
+            t.setter_id, COALESCE(NULLIF(u.full_name,''), NULLIF(u.username,''), '#' || u.id) AS setter_name,
+            a.user_id AS assignee_id, COALESCE(NULLIF(assignee.full_name,''), NULLIF(assignee.username,''), '#' || a.user_id) AS assignee_name,
+            g.id AS tag_id, g.name AS tag_name {TASK_FROM}
+            LEFT JOIN departments d ON d.id=t.department_id LEFT JOIN projects p ON p.id=scoped_board.project_id
+            LEFT JOIN users u ON u.id=t.setter_id
+            LEFT JOIN task_assignees a ON a.task_id=t.id LEFT JOIN users assignee ON assignee.id=a.user_id
+            LEFT JOIN task_tags tt ON tt.task_id=t.id LEFT JOIN tags g ON g.id=tt.tag_id
+            WHERE {TASK_READ} AND (t.archived_at IS NOT NULL)=? AND (? IS NULL OR t.board_id=?)""",
+            (user_id, filters["archived"], board_id, board_id))
         for row in rows:
             for key, field in (("board_id", "board_name"), ("department_id", "department_name"), ("project_id", "project_name"),
-                               ("column_id", "col_name"), ("setter_id", "setter_name"), ("tag_id", "tag_name")):
+                               ("column_id", "col_name"), ("setter_id", "setter_name"), ("tag_id", "tag_name"), ("assignee_id", "assignee_name")):
                 if row[key] is not None and row[field]:
                     result[key][row[key]] = row[field]
-            for assignee in json.loads(row["assignees_json"]):
-                result["assignee_id"][assignee["user_id"]] = assignee["name"]
     return {key: sorted(items.items(), key=lambda pair: (pair[1].casefold(), pair[0])) for key, items in result.items()}
 
 
@@ -974,58 +985,84 @@ def task_validation_error(error):
 @app.route("/api/tasks", methods=["POST"])
 @login_required
 def api_add_task():
-    user = get_current_user()
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return jsonify({"error": "Invalid task"}), 400
-    if data.keys() - {"title", "description", "board_id", "column_id", "tag_ids", "deadline", "planned_start", "priority", "assignee_id", "co_assignee_ids", "department_id", "target_department_id", "estimates", "work_kind"}:
-        return jsonify(error="Unknown task fields"), 400
+    user_id = g.user["id"]
     request_key = request.headers.get("Idempotency-Key")
     if request_key is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_key):
         return jsonify(error="Invalid Idempotency-Key"), 400
-    title = data.get("title")
-    if not isinstance(title, str) or not title.strip():
-        return jsonify({"error": "Title required"}), 400
-
-    board_id = data.get("board_id", session.get("active_board_id"))
-    department_id = data.get("department_id")
-    target_department_id = data.get("target_department_id")
-    column_id = data.get("column_id")
-    if type(board_id) is not int or not 0 < board_id <= 2**63 - 1:
-        return jsonify({"error": "Choose a board"}), 400
-    if (department_id is not None and target_department_id is not None) or any(
-        value is not None and (type(value) is not int or not 0 < value < 2**63) for value in (department_id, target_department_id)
-    ):
-        return task_validation_error(InvalidDepartment("Department unavailable"))
-    if column_id is not None and (type(column_id) is not int or not 0 < column_id <= 2**63 - 1):
-        return jsonify({"error": "Choose a column on this board"}), 400
-
     try:
-        task = add_task(
-            user_id=user["id"],
-            board_id=board_id,
-            column_id=column_id,
-            title=title.strip(),
-            description=data.get("description", ""),
-            tag_ids=data.get("tag_ids"),
-            deadline=data.get("deadline"),
-            planned_start=data.get("planned_start"),
-            estimates=data.get("estimates"),
-            work_kind=data.get("work_kind", "task"),
-            priority=data.get("priority", "medium"),
-            assignee_id=data.get("assignee_id"),
-            co_assignee_ids=data.get("co_assignee_ids"),
-            department_id=department_id,
-            target_department_id=target_department_id,
-            source_kind="web",
-            request_key=request_key,
-        )
+        with ExitStack() as resources:
+            files, root = [], None
+            if request.mimetype == "multipart/form-data":
+                if request_key is None:
+                    return jsonify(error="Idempotency-Key required"), 400
+                request.max_form_parts = MAX_ITEMS + 1
+                root = resources.enter_context(upload_slot())
+                files = request.files.getlist("files")
+                if set(request.form) != {"task"} or len(request.form.getlist("task")) != 1 or set(request.files) != {"files"}:
+                    return jsonify(error="Invalid multipart task"), 400
+                data = json.loads(request.form["task"])
+            else:
+                data = request.get_json(silent=True)
+            child_fields = {"title", "description", "column_id", "deadline", "planned_start", "priority", "assignee_id",
+                            "co_assignee_ids", "estimates", "work_kind"}
+            if not isinstance(data, dict):
+                return jsonify(error="Invalid task"), 400
+            if data.keys() - (child_fields | {"board_id", "tag_ids", "department_id", "target_department_id", "subtasks", "checklists", "links"}):
+                return jsonify(error="Unknown task fields"), 400
+            title = data.pop("title", None)
+            if not isinstance(title, str) or not title.strip():
+                return jsonify(error="Title required"), 400
+            board_id = data.pop("board_id", session.get("active_board_id"))
+            if type(board_id) is not int or not 0 < board_id < 2**63:
+                return jsonify(error="Choose a board"), 400
+            department, target = data.get("department_id"), data.get("target_department_id")
+            if (department is not None and target is not None) or any(
+                value is not None and (type(value) is not int or not 0 < value < 2**63) for value in (department, target)
+            ):
+                raise InvalidDepartment("Department unavailable")
+            column_id = data.pop("column_id", None)
+            children, checklists, links = (data.pop(field, []) for field in ("subtasks", "checklists", "links"))
+            if not all(isinstance(value, list) for value in (children, checklists, links)) or max(len(children), len(checklists)) > 20:
+                raise ValueError("Invalid task contents (up to 20 subtasks and 20 checklists)")
+            if any(not isinstance(child, dict) or child.keys() - child_fields for child in children):
+                raise ValueError("Invalid subtask")
+            if any(value is not None and (type(value) is not int or not 0 < value < 2**63)
+                   for value in (column_id, *(child.get("column_id") for child in children))):
+                raise ValueError("Choose a column on this board")
+            for entry in checklists:
+                if (not isinstance(entry, dict) or entry.keys() != {"title", "items"}
+                        or not isinstance(entry["items"], list) or len(entry["items"]) > 100):
+                    raise ValueError("Invalid checklist (up to 100 items)")
+                entry["title"] = checklist_text(entry["title"], item=False)
+                entry["items"] = [checklist_text(item, item=True) for item in entry["items"]]
+            if children or checklists or links or files:
+                if request_key is None:
+                    return jsonify(error="Idempotency-Key required"), 400
+                prepared = resources.enter_context(stage_attachments(files, links, root))
+                composition = {"subtasks": children, "checklists": checklists, "attachments": prepared[0]}
+                with closing(get_connection()) as conn, conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    task = add_task(user_id, board_id, column_id, title.strip(), **data, source_kind="web",
+                                    request_key=request_key, connection=conn, composition=composition)
+                    if not task.get("_replayed"):
+                        add_initial_checklists(conn, task["id"], user_id, checklists)
+                        save_attachments(conn, task["id"], user_id, prepared)
+                    task = get_task(task["id"], user_id, connection=conn)
+            else:
+                task = add_task(user_id, board_id, column_id, title.strip(), **data, source_kind="web", request_key=request_key)
     except PermissionError:
         return jsonify({"error": "Forbidden"}), 403
     except TaskConflict as error:
         return jsonify(error=str(error), code="idempotency_conflict"), 409
     except ValueError as error:
         return task_validation_error(error)
+    except RequestEntityTooLarge:
+        return jsonify(error=tr("Превышен лимит загрузки", "Upload exceeds limits")), 413
+    except BlockingIOError:
+        return jsonify(error=tr("Загрузка занята. Повторите попытку.", "Upload slots busy. Try again.")), 429
+    except OSError:
+        app.logger.warning("task_create status=failed component=storage")
+        return jsonify(error=tr("Хранилище вложений недоступно", "Attachment storage unavailable")), 503
     return jsonify(task_dto(task)), 201
 
 

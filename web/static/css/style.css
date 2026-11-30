@@ -1028,6 +1028,12 @@ ul, ol { list-style: none; }
 .attachment-drop { display: grid; gap: .4rem; padding: .65rem; border: 1px dashed var(--border); border-radius: 8px; }
 .attachment-drop[data-drag] { outline: 2px solid currentColor; }
 .attachment-drop input { width: 100%; }
+#task-contents details { display: block; padding: .65rem; border: 1px solid var(--border); border-radius: var(--r-sm); }
+#task-contents details + details, #task-contents details[open] > :nth-child(2) { margin-top: .55rem; }
+#task-contents summary { cursor: pointer; font-weight: 600; }
+#task-contents fieldset { min-width: 0; }
+[data-create-files] { overflow-wrap: anywhere; }
+.column-more { align-self: flex-start; margin: .15rem .5rem; }
 .attachment-picker { margin-block: .75rem; }
 .attachment-list, .attachment-picker li { overflow-wrap: anywhere; }
 .attachment-list li { padding-block: .3rem; }

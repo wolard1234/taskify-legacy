@@ -73,12 +73,10 @@ def upload_slot():
     raise BlockingIOError("Upload slots are busy")
 
 
-def add_attachments(task_id, actor_id, *, files=(), links=(), draft, request_key, root=None):
-    if not 1 <= len(files) + len(links) <= MAX_ITEMS:
-        raise ValueError("Attach between 1 and 10 items")
-    with closing(get_connection()) as conn:
-        if not conn.execute("SELECT 1 " + TASK_SCOPE + f" AND t.id=? AND {TASK_COLLAB}", (actor_id, task_id)).fetchone():
-            return None
+@contextmanager
+def stage_attachments(files, links, root):
+    if len(files) + len(links) > MAX_ITEMS:
+        raise ValueError("Attach at most 10 items")
     metadata = []
     allowed_hosts = {host.strip().lower() for host in os.getenv("ATTACHMENT_LINK_HOSTS", "").split(",") if host.strip()}
     for url in links:
@@ -114,55 +112,68 @@ def add_attachments(task_id, actor_id, *, files=(), links=(), draft, request_key
                 mime = validate_file(path, filename, file.mimetype or "application/octet-stream")
                 metadata.append(("file", filename, mime, size, digest.hexdigest(), None))
                 staged.append(path)
-        payload = sha256(json.dumps((task_id, draft, metadata)).encode()).hexdigest()
         moved = []
         try:
-            with closing(get_connection()) as conn, conn:
-                conn.execute("BEGIN IMMEDIATE")
-                if not conn.execute("SELECT 1 " + TASK_SCOPE + f" AND t.id=? AND {TASK_COLLAB}", (actor_id, task_id)).fetchone():
-                    return None
-                receipt = conn.execute("""SELECT payload_hash,response_json FROM operation_requests
-                    WHERE actor_id=? AND operation='attachment.add' AND request_key=?""", (actor_id, request_key)).fetchone()
-                if receipt:
-                    if receipt["payload_hash"] != payload:
-                        raise TaskConflict("Idempotency key already used with different data")
-                    ids = json.loads(receipt["response_json"])
-                    if draft and conn.execute("""SELECT COUNT(*) FROM attachments WHERE id IN (SELECT value FROM json_each(?))
-                            AND status!='deleted' AND (draft_until IS NULL OR draft_until>unixepoch())""", (receipt["response_json"],)).fetchone()[0] != len(ids):
-                        raise TaskConflict("Attachment draft expired")
-                    return ids
-                if files:
-                    used = conn.execute("SELECT COALESCE(SUM(size_bytes),0) FROM attachments WHERE storage_key IS NOT NULL").fetchone()[0]
-                    if used + sum(item[3] for item in metadata if item[0] == "file") > int(os.getenv("ATTACHMENT_QUOTA_BYTES", str(10 * 1024**3))):
-                        raise ValueError("Attachment storage quota reached")
-                expiry = int(time()) + 86400 if draft else None
-                rows = []
-                for kind, name, mime, size, digest, url in metadata:
-                    key = uuid4().hex if kind == "file" else None
-                    if key:
-                        target = root / key
-                        os.link(staged.pop(0), target, follow_symlinks=False)
-                        moved.append(target)
-                    row = conn.execute("""INSERT INTO attachments(task_id,uploaded_by_id,kind,storage_key,url,original_filename,mime,
-                        size_bytes,sha256,status,draft_until) VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id,kind""",
-                        (task_id, actor_id, kind, key, url, name, mime, size, digest, "pending_scan" if key else "ready", expiry)).fetchone()
-                    rows.append(dict(row))
-                if moved:
-                    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-                    try:
-                        os.fsync(directory)
-                    finally:
-                        os.close(directory)
-                if not draft:
-                    attachment_event(conn, task_id, actor_id, "attachment.added", rows)
-                ids = [row["id"] for row in rows]
-                conn.execute("INSERT INTO operation_requests(actor_id,operation,request_key,payload_hash,resource_id,response_json) VALUES (?,?,?,?,?,?)",
-                             (actor_id, "attachment.add", request_key, payload, task_id, json.dumps(ids)))
-            return ids
+            yield metadata, staged, moved
         except Exception:
             for path in moved:
                 path.unlink(missing_ok=True)
             raise
+
+
+def save_attachments(conn, task_id, actor_id, prepared, *, draft=False):
+    metadata, staged, moved = prepared
+    if staged:
+        used = conn.execute("SELECT COALESCE(SUM(size_bytes),0) FROM attachments WHERE storage_key IS NOT NULL").fetchone()[0]
+        if used + sum(item[3] for item in metadata if item[0] == "file") > int(os.getenv("ATTACHMENT_QUOTA_BYTES", str(10 * 1024**3))):
+            raise ValueError("Attachment storage quota reached")
+    expiry = int(time()) + 86400 if draft else None
+    rows = []
+    files = iter(staged)
+    for kind, name, mime, size, digest, url in metadata:
+        key = uuid4().hex if kind == "file" else None
+        if key:
+            source = next(files)
+            target = source.with_name(key)
+            os.link(source, target, follow_symlinks=False)
+            moved.append(target)
+        row = conn.execute("""INSERT INTO attachments(task_id,uploaded_by_id,kind,storage_key,url,original_filename,mime,
+            size_bytes,sha256,status,draft_until) VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id,kind""",
+            (task_id, actor_id, kind, key, url, name, mime, size, digest, "pending_scan" if key else "ready", expiry)).fetchone()
+        rows.append(dict(row))
+    if moved:
+        directory = os.open(moved[0].parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    if rows and not draft:
+        attachment_event(conn, task_id, actor_id, "attachment.added", rows)
+    return [row["id"] for row in rows]
+
+
+def add_attachments(task_id, actor_id, *, files=(), links=(), draft, request_key, root=None):
+    if not files and not links:
+        raise ValueError("Attach at least one item")
+    with stage_attachments(files, links, root) as prepared, closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("SELECT 1 " + TASK_SCOPE + f" AND t.id=? AND {TASK_COLLAB}", (actor_id, task_id)).fetchone():
+            return None
+        payload = sha256(json.dumps((task_id, draft, prepared[0])).encode()).hexdigest()
+        receipt = conn.execute("""SELECT payload_hash,response_json FROM operation_requests
+            WHERE actor_id=? AND operation='attachment.add' AND request_key=?""", (actor_id, request_key)).fetchone()
+        if receipt:
+            if receipt["payload_hash"] != payload:
+                raise TaskConflict("Idempotency key already used with different data")
+            ids = json.loads(receipt["response_json"])
+            if draft and conn.execute("""SELECT COUNT(*) FROM attachments WHERE id IN (SELECT value FROM json_each(?))
+                    AND status!='deleted' AND (draft_until IS NULL OR draft_until>unixepoch())""", (receipt["response_json"],)).fetchone()[0] != len(ids):
+                raise TaskConflict("Attachment draft expired")
+            return ids
+        ids = save_attachments(conn, task_id, actor_id, prepared, draft=draft)
+        conn.execute("INSERT INTO operation_requests(actor_id,operation,request_key,payload_hash,resource_id,response_json) VALUES (?,?,?,?,?,?)",
+                     (actor_id, "attachment.add", request_key, payload, task_id, json.dumps(ids)))
+        return ids
 
 
 def list_attachments(task_id, actor_id, *, comment_id=None):

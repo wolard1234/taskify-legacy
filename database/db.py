@@ -13,7 +13,7 @@ from services.events import record_audit, record_task_event
 from services.deadlines import deadline_status, work_now
 from services.effort import EFFORT_FIELDS, WORK_KINDS, estimate_plan, reassign_plan, save_estimates
 from services.permissions import BOARD_EDIT, BOARD_READ, TASK_ASSIGNED, TASK_COLLAB, TASK_READ, TASK_TRANSITION, UNREAD_COMMENTS, organization_role
-from services.notifications import TASK_SCOPE, enqueue
+from services.notifications import TASK_FROM, TASK_SCOPE, enqueue
 
 DB_PATH = os.getenv("TASKIFY_DB_PATH") or os.path.join(os.path.dirname(__file__), "taskify.db")
 
@@ -723,6 +723,8 @@ def add_task(
     pending_plan_minutes=None,
     work_kind="task",
     connection=None,
+    composition=None,
+    _initial_routing=None,
 ) -> dict:
     _validate_task_fields({"title": title, "description": description, "priority": priority, "deadline": deadline,
                            "planned_start": planned_start}, tag_ids)
@@ -749,6 +751,8 @@ def add_task(
                 payload += ({"estimates": estimates, "work_kind": work_kind},)
             if pending_plan_minutes is not None:
                 payload += ({"pending_plan_minutes": pending_plan_minutes},)
+            if composition:
+                payload += (composition,)
             payload_hash = sha256(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
             previous = conn.execute("""SELECT payload_hash, resource_id, response_json FROM operation_requests
                 WHERE actor_id = ? AND operation = ? AND request_key = ?""", identity).fetchone()
@@ -764,15 +768,18 @@ def add_task(
                         "assignees": json.loads(task["assignees_json"]), "assignee_id": task["assignee_id"],
                          **{key: task[key] for key in ("can_open_board", "can_edit", "can_transition", "can_archive",
                             "unread_comments", "visible_parent_id", "is_subtask")}}
+        routed_child = False
         if parent_task_id is not None:
             parent = conn.execute(SCOPED_TASKS + " AND t.id=?", (user_id, parent_task_id)).fetchone()
-            if parent is None or not parent["can_edit"] or parent["board_id"] != board_id:
+            routed_child = (_initial_routing is not None and parent is not None and parent["user_id"] == user_id
+                            and parent["origin_board_id"] is not None)
+            if parent is None or parent["board_id"] != board_id or not (parent["can_edit"] or routed_child):
                 raise PermissionError("Task editing required")
             if parent["version"] != parent_version:
                 raise TaskConflict("Родительская задача изменилась. Обновите список.")
             if parent["is_subtask"] or parent["archived_at"] or parent["is_done"] or department_id is not None or target_department_id is not None:
                 raise ValueError("Подзадачу можно добавить только к открытой задаче на той же доске")
-        if not _board_has_editor(conn, board_id, user_id):
+        if not routed_child and not _board_has_editor(conn, board_id, user_id):
             raise PermissionError("Board access required")
         source = conn.execute("""SELECT b.user_id, b.project_id, COALESCE(d.id, b.department_id) AS department_id
             FROM boards b LEFT JOIN departments d ON d.routing_board_id = b.id WHERE b.id = ?""", (board_id,)).fetchone()
@@ -781,7 +788,10 @@ def add_task(
         if parent_task_id is not None:
             responsible_department_id = parent["department_id"]
         routed_staff = None
-        if target_department_id is not None or department_id is not None:
+        if routed_child:
+            origin_board_id, origin_project_id = parent["origin_board_id"], parent["origin_project_id"]
+            routed_staff = _initial_routing
+        elif target_department_id is not None or department_id is not None:
             departments = _departments(conn, source["user_id"], user_id)
             if target_department_id is not None:
                 department_id = next((key for key, entry in departments.items() if entry.get("department_id") == target_department_id), None)
@@ -841,6 +851,12 @@ def add_task(
             conn.execute("UPDATE tasks SET version=version+1,updated_at=datetime('now') WHERE id=?", (parent_task_id,))
             record_task_event(conn, parent_task_id, user_id, source_kind, "subtask.created", parent["version"] + 1,
                               {"subtasks": {"old": None, "new": "Добавлена подзадача"}})
+        if composition:
+            for index, child in enumerate(composition["subtasks"]):
+                add_task(user_id, board_id, child.get("column_id"), child.get("title"),
+                         **{key: value for key, value in child.items() if key not in ("column_id", "title")},
+                         source_kind=source_kind, parent_task_id=task_id, parent_version=row["version"] + index,
+                         connection=conn, _initial_routing=routed_staff)
         task = {**row, "tags": _task_tag_labels(conn, task_id, with_color=True),
                 "deadline_status": deadline_status(row["deadline"], row["is_done"])}
         if request_key is not None:
@@ -893,9 +909,10 @@ SCOPED_TASKS = f"""SELECT t.*, {UNREAD_COMMENTS} AS unread_comments, {TASK_COLLA
             WHERE {TASK_READ}"""
 
 
-def get_task(task_id: int, user_id: int) -> dict | None:
-    with closing(get_connection()) as conn, conn:
-        conn.execute("BEGIN")
+def get_task(task_id: int, user_id: int, *, connection=None) -> dict | None:
+    with (closing(get_connection()) if connection is None else nullcontext(connection)) as conn:
+        if connection is None:
+            conn.execute("BEGIN")
         row = conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, task_id)).fetchone()
         return _attach_tags_to_tasks([dict(row)], connection=conn)[0] if row else None
 
@@ -998,18 +1015,22 @@ def list_tasks(user_id, *, scope, board_id=None, department_id=None, status=None
         conn.execute("BEGIN")
         if query and not number:
             conn.create_function("casefold", 1, str.casefold, deterministic=True)
-        sql = SCOPED_TASKS + " AND " + " AND ".join(conditions)
+        estimate_join = " JOIN task_effort effort ON effort.task_id=t.id" if estimate_state is not None else ""
+        sql = f"{TASK_FROM}{estimate_join} WHERE {TASK_READ} AND " + " AND ".join(conditions)
         if counted:
-            total = conn.execute(f"SELECT COUNT(*) FROM ({sql})", values).fetchone()[0]
+            total = conn.execute("SELECT COUNT(*) " + sql, values).fetchone()[0]
             offset = min(offset, max(0, (total - 1) // limit) * limit)
         if cursor is not None:
             sql += " AND t.id < ?"
             values.append(cursor)
-        rows = conn.execute(sql + f" ORDER BY {TASK_SORTS[sort]} LIMIT ? OFFSET ?",
-                            (*values, -1 if limit is None else limit + 1, offset)).fetchall()
-        more = limit is not None and len(rows) > limit
-        tasks = _attach_tags_to_tasks([dict(row) for row in rows[:limit]], connection=conn)
-        next_page = (rows[limit - 1]["id"] if sort == "id" else offset + limit) if more else None
+        ids = [row[0] for row in conn.execute("SELECT t.id " + sql + f" ORDER BY {TASK_SORTS[sort]} LIMIT ? OFFSET ?",
+                                             (*values, -1 if limit is None else limit + 1, offset))]
+        more = limit is not None and len(ids) > limit
+        ids = ids[:limit]
+        by_id = {row["id"]: dict(row) for row in conn.execute(SCOPED_TASKS + " AND t.id IN (SELECT value FROM json_each(?))",
+                                                            (user_id, json.dumps(ids)))} if ids else {}
+        tasks = _attach_tags_to_tasks([by_id[task_id] for task_id in ids], connection=conn)
+        next_page = (ids[-1] if sort == "id" else offset + limit) if more else None
         if counted:
             return tasks, total, offset, next_page
         return tasks, next_page

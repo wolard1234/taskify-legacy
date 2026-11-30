@@ -1,0 +1,102 @@
+# Dedicated Dokploy Compose application. Publish only web:5000 through HTTPS.
+x-app: &app
+  build: .
+  image: ${APP_IMAGE:-taskify-stage5:staging}
+
+x-db: &db
+  TASKIFY_DB_PATH: /data/taskify.db
+  TZ: ${TZ:-Europe/Moscow}
+
+services:
+  migrate:
+    <<: *app
+    command: [python, manage.py, migrate]
+    environment: *db
+    volumes:
+      - db:/data
+
+  web:
+    <<: *app
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *db
+      FLASK_SECRET: ${FLASK_SECRET:?Set a separate staging FLASK_SECRET}
+      BOT_USERNAME: ${BOT_USERNAME:-}
+      WEB_URL: ${WEB_URL:?Set the staging HTTPS origin}
+      WEB_BIND: 0.0.0.0
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
+      ATTACHMENT_LINK_HOSTS: ${ATTACHMENT_LINK_HOSTS:-}
+      ATTACHMENT_QUOTA_BYTES: ${ATTACHMENT_QUOTA_BYTES:-10737418240}
+      ATTACHMENT_UPLOAD_SLOTS: ${ATTACHMENT_UPLOAD_SLOTS:-2}
+    volumes:
+      - db:/data
+      - files:/data/attachments
+    expose: ["5000"]
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:5000/health/ready', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  clamav:
+    image: ${CLAMAV_IMAGE:-clamav/clamav@sha256:cc5dfc094ba3afcec914ce00a860e9263d24ac6625131fc69c943cdd2bae5f56}
+    platform: ${CLAMAV_PLATFORM:-linux/amd64}
+    restart: unless-stopped
+    environment:
+      CLAMD_CONF_TCPAddr: 127.0.0.1
+      CLAMD_CONF_StreamMaxLength: 25M
+      CLAMD_CONF_MaxFileSize: 25M
+      CLAMD_CONF_MaxScanSize: 150M
+      CLAMD_CONF_AlertExceedsMax: "yes"
+    volumes:
+      - clamd:/tmp
+      - signatures:/var/lib/clamav
+
+  scanner:
+    <<: *app
+    restart: unless-stopped
+    command: [python, manage.py, scan-attachments, --watch]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      clamav:
+        condition: service_healthy
+    environment:
+      <<: *db
+      CLAMD_SOCKET: /clamd/clamd.sock
+    volumes:
+      - db:/data
+      - files:/data/attachments
+      - clamd:/clamd:ro
+
+  bot:
+    <<: *app
+    restart: unless-stopped
+    profiles: [telegram]
+    command: [python, run_bot.py]
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      <<: *db
+      BOT_TOKEN: ${BOT_TOKEN:-}
+      BOT_USERNAME: ${BOT_USERNAME:-}
+      WEB_URL: ${WEB_URL:?Set the staging HTTPS origin}
+      DIGEST_HOUR: ${DIGEST_HOUR:-9}
+    volumes:
+      - db:/data
+    healthcheck:
+      test: [CMD, python, manage.py, bot-health]
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 45s
+
+volumes:
+  db:
+  files:
+  signatures:
+  clamd:

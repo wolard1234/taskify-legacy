@@ -180,7 +180,7 @@
             {{ column_move_handle }}
             {% endif %}
             <span class="column-title" data-col-id="{{ col.id }}">{{ col.name }}</span>
-            <span class="column-count badge">{{ col.tasks | length }}</span>
+            <span class="column-count badge">{{ col.total }}</span>
           </div>
           {% if not readonly|default(false) %}
           <div class="column-header-right">
@@ -194,7 +194,8 @@
           {% endif %}
         </div>
 
-        <div class="cards-list" id="col-{{ col.id }}" data-col-id="{{ col.id }}">
+        {% if col.next_task %}<a class="btn-ghost column-more" href="{{ col.list_url }}">{{ tr('Все задачи столбца', 'All tasks in column') }}</a>{% endif %}
+        <div class="cards-list" id="col-{{ col.id }}" data-col-id="{{ col.id }}"{% if col.next_task %} data-next-task="{{ col.next_task }}"{% endif %}>
           {% for task in col.tasks %}
           <div class="card" data-id="{{ task.id }}" data-version="{{ task.version }}" data-col-id="{{ col.id }}" data-tag-ids="{{ task.tags | map(attribute='id') | list | tojson }}" data-deadline="{{ task.deadline or '' }}" {% if not readonly|default(false) %}data-assignee-id="{{ task.assignee_id or '' }}" draggable="true"{% endif %}>
             <div class="card-prio-bar prio-{{ task.priority }}"></div>
@@ -402,6 +403,59 @@
             </div>
           </div>
         </div>
+      </div>
+      <div id="task-contents">
+        <details class="form-group">
+          <summary>{{ tr('Файлы и ссылки', 'Files and links') }}</summary>
+          <label class="attachment-drop">
+            {{ tr('Выберите файлы или перетащите их сюда', 'Choose files or drop them here') }}
+            <input type="file" multiple accept=".pdf,.docx,.xlsx,.pptx,.txt,.csv,.png,.jpg,.jpeg,.webp">
+            <small>{{ tr('До 10 файлов и ссылок всего, до 20 МиБ на файл. Файлы доступны после проверки.', 'Up to 10 files and links total, 20 MiB per file. Files are available after scanning.') }}</small>
+          </label>
+          <ul data-create-files></ul>
+          <p data-file-status role="status"></p>
+          <label>{{ tr('Корпоративные HTTPS-ссылки, по одной на строку', 'Corporate HTTPS links, one per line') }}
+            <textarea class="form-input" rows="2" data-links></textarea>
+          </label>
+        </details>
+        <details class="form-group">
+          <summary>{{ tr('Чек-листы', 'Checklists') }}</summary>
+          <div data-draft-list="checklist"></div>
+          <button type="button" class="btn-ghost" data-add-draft="checklist">{{ tr('Добавить чек-лист', 'Add checklist') }}</button>
+          <template data-draft-template="checklist">
+            <fieldset class="form-group" data-draft-row>
+              <legend>{{ tr('Чек-лист', 'Checklist') }}</legend>
+              <label>{{ tr('Название', 'Title') }} <input class="form-input" name="title" maxlength="200" required></label>
+              <label>{{ tr('Пункты, по одному на строку', 'Items, one per line') }} <textarea class="form-input" name="items" rows="3"></textarea></label>
+              <button type="button" class="btn-ghost" data-remove-draft>{{ tr('Убрать чек-лист', 'Remove checklist') }}</button>
+            </fieldset>
+          </template>
+        </details>
+        <details class="form-group">
+          <summary>{{ tr('Подзадачи', 'Subtasks') }}</summary>
+          <div data-draft-list="subtask"></div>
+          <button type="button" class="btn-ghost" data-add-draft="subtask">{{ tr('Добавить подзадачу', 'Add subtask') }}</button>
+          <template data-draft-template="subtask">
+            <fieldset class="form-group" data-draft-row>
+              <legend>{{ tr('Подзадача', 'Subtask') }}</legend>
+              <label>{{ tr('Название', 'Title') }} <input class="form-input" name="title" maxlength="200" required></label>
+              <label>{{ tr('Описание', 'Description') }} <textarea class="form-input" name="description" rows="2"></textarea></label>
+              <div class="form-row-2">
+                <label>{{ tr('Исполнитель', 'Assignee') }} <select class="form-input" name="assignee_id"></select></label>
+                <label>{{ tr('Приоритет', 'Priority') }} <select class="form-input" name="priority">
+                  <option value="low">{{ tr('Низкий', 'Low') }}</option><option value="medium" selected>{{ tr('Средний', 'Medium') }}</option><option value="high">{{ tr('Высокий', 'High') }}</option>
+                </select></label>
+                <label data-child-column>{{ tr('Статус', 'Status') }} <select class="form-input" name="column_id">
+                  <option value="">{{ tr('По умолчанию', 'Default') }}</option>
+                  {% for col in columns %}<option value="{{ col.id }}">{{ col.name }}</option>{% endfor %}
+                </select></label>
+              </div>
+              {{ deadline_fields(tr('Дедлайн', 'Deadline')) }}
+              <fieldset><legend>{{ tr('План трудозатрат', 'Effort estimate') }}</legend>{{ duration_fields() }}</fieldset>
+              <button type="button" class="btn-ghost" data-remove-draft>{{ tr('Убрать подзадачу', 'Remove subtask') }}</button>
+            </fieldset>
+          </template>
+        </details>
       </div>
       <div class="form-group" id="f-sender-row" hidden>
         <span class="form-label">{{ 'Отправитель' if lang == 'ru' else 'Sender' }}</span>

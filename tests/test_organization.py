@@ -121,6 +121,32 @@ class OrganizationTests(TestCase):
         self.assertEqual(self.client.get("/api/me").json["role"], "employee")
         self.assertEqual(self.client.get("/admin").status_code, 403)
 
+    def test_composed_route_does_not_grant_board_access_or_enable_post_creation_editing(self):
+        operator, analyst = (self.users[name] for name in ("operator", "analyst"))
+        source = db.add_board(operator, "Источник")["id"]
+        route = self.routes["ОИКО"]
+        sign_in(self.client, operator)
+        draft = {"title": "Поручение", "board_id": source, "target_department_id": self.departments["ОИКО"],
+                 "checklists": [{"title": "Порядок", "items": ["Каждый этап"]}],
+                 "subtasks": [{"title": "Подготовить расчёт", "assignee_id": analyst}]}
+        headers = {"Idempotency-Key": "composed-route"}
+        self.assertEqual(self.client.post("/api/tasks", json={**draft, "subtasks": [{"title": "Bad", "assignee_id": operator}]},
+                                          headers=headers).status_code, 400)
+        parent = self.client.post("/api/tasks", json=draft, headers=headers)
+        self.assertEqual(parent.status_code, 201, parent.json)
+        path = f"/api/tasks/{parent.json['id']}"
+        child, = self.client.get(path + "/subtasks").json["tasks"]
+        child = self.client.get(f"/api/tasks/{child['id']}").json
+        self.assertEqual(parent.json["board_id"], route)
+        self.assertFalse(parent.json["can_open_board"])
+        self.assertEqual((child["board_id"], child["origin_board_id"], child["assignee_id"]), (route, source, analyst))
+        self.assertEqual(self.client.get(f"/api/boards/{route}/columns").status_code, 404)
+        self.assertEqual(self.client.post(path + "/subtasks", json={"title": "Late", "version": parent.json["version"]},
+                                          headers={"Idempotency-Key": "late-child"}).status_code, 404)
+        sign_in(self.client, analyst)
+        self.assertEqual(self.client.get(f"/api/tasks/{child['id']}").status_code, 200)
+        self.assertEqual(self.client.get(path).status_code, 404)
+
     def test_audit_records_admin_actor_and_membership_change(self):
         self.assertEqual(self.save_employee("applicant", "active", "ОА", ["ОМ"]).status_code, 200)
         result = self.client.get("/api/admin/audit").json["events"][0]

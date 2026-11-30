@@ -146,7 +146,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         owner = db.get_or_create_user(501, "tester501")["id"]
         outsider = db.get_or_create_user(502, "tester502")["id"]
         board = db.add_board(owner, "Private fixture")["id"]
-        set_admission(501, "active")
+        set_admission(501, "active", admin=True)
         set_admission(502, "active")
         task = db.add_task(owner, board, None, "Synthetic private task")
         task_id = task["id"]
@@ -154,14 +154,21 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         self.assertTrue((await self.feed(501, callback="menu:web", chat_type="group"))[0].show_alert)
         self.assertIn("Доска недоступна", (await self.feed(502, text=f"/start web_board_{board}"))[0].text)
         self.assertIn("Задача недоступна", (await self.feed(502, text=f"/start web_task_{task_id}"))[0].text)
+        report_command = "/start web_report_2026-11-23_2026-11-29"
+        self.assertIn("Отчёт недоступен", (await self.feed(502, text=report_command))[0].text)
         self.assertEqual(await self.feed(501, text=f"/start web_task_{task_id}", chat_type="group"), [])
         for update, next_path in (({"text": "/web"}, "/"), ({"callback": "menu:web"}, "/"),
                                   ({"text": f"/start web_board_{board}"}, f"/?board_id={board}"),
-                                  ({"text": f"/start web_task_{task_id}"}, f"/tasks/{task_id}")):
+                                  ({"text": f"/start web_task_{task_id}"}, f"/tasks/{task_id}"),
+                                  ({"text": f"/start web_task_{task_id}_attachments"}, f"/tasks/{task_id}?section=attachments")):
             response = (await self.feed(501, **update))[0]
             challenge = re.search(r'/login#challenge=([\w-]{43})"', response.text)[1]
             self.assertTrue(response.disable_web_page_preview)
             self.assertEqual(redeem_challenge(challenge, "synthetic-bot-peer")[1], next_path)
+        with patch("database.access.time", return_value=datetime.now(timezone.utc).timestamp() + 61):
+            response = (await self.feed(501, text=report_command))[0]
+            challenge = re.search(r'/login#challenge=([\w-]{43})"', response.text)[1]
+            self.assertEqual(redeem_challenge(challenge, "synthetic-bot-peer")[1], "/analytics?scope=team&from=2026-11-23&to=2026-11-29")
         set_admission(501, "disabled")
         self.assertIn("Доступ отключён", (await self.feed(501, text="/web"))[0].text)
         self.assertTrue((await self.feed(501, callback="menu:list"))[0].show_alert)

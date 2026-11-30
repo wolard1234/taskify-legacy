@@ -3,13 +3,16 @@ import {mkdtemp} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
 
 const [metadata, screenshots] = Bun.argv.slice(2);
-const {task, lead, employee, boards, departments, start, end, login} = await Bun.file(metadata).json();
-const origin = 'http://localhost:15584';
-const profile = await mkdtemp(join(dirname(metadata), 'stage4-chrome-'));
+const {task, lead, employee, boards, departments, start, end, login, hidden} = await Bun.file(metadata).json();
+const stage5 = Bun.env.STAGE5 === '1';
+const stage = stage5 ? 5 : 4;
+const origin = `http://localhost:${Bun.env.PILOT_PORT || `1558${stage}`}`;
+const container = Bun.env.PILOT_CONTAINER || `ccko-stage${stage}-web`;
+const profile = await mkdtemp(join(dirname(metadata), `stage${stage}-chrome-`));
 const chrome = Bun.spawn(['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '--headless=new', '--disable-gpu',
   '--disable-background-networking', '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
   '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost', 'about:blank'], {stdout: 'ignore', stderr: 'ignore'});
-try {
+pilot: try {
   let tab;
   for (let attempt = 0; attempt < 100 && !tab && chrome.exitCode === null; attempt++) {
     try {
@@ -58,7 +61,13 @@ try {
   const shot = async (name, selector) => {
     if (selector) await js(`${el(selector)}.scrollIntoView({block:'start',inline:'nearest'})`);
     const {data} = await call('Page.captureScreenshot', {format: 'png'});
-    await Bun.write(join(screenshots, `stage4-${name}.png`), Buffer.from(data, 'base64'));
+    await Bun.write(join(screenshots, `stage${stage}-${name}.png`), Buffer.from(data, 'base64'));
+  };
+  const scanNext = () => {
+    const scan = Bun.spawnSync(['docker', 'exec', container, 'python', '-c', stage5 ?
+      'from services.scanning import scan_attachments; assert scan_attachments()' :
+      'from unittest.mock import patch; from services.scanning import scan_attachments; p=patch("services.scanning.scan_blob",return_value="ready"); p.start(); assert scan_attachments()']);
+    if (scan.exitCode) throw Error(scan.stderr.toString());
   };
   const signIn = async name => {
     await open(`/login#challenge=${login[name]}`, '#redeem-form');
@@ -75,9 +84,107 @@ try {
   const fit = 'innerWidth===360 && document.documentElement.scrollWidth===360';
   const title = `Браузерная оценка ${Date.now()}`;
   const operation = '#task-operation';
+  const compose = async mobile => {
+    const mode = mobile ? 'mobile' : 'desktop';
+    const label = `Составная задача · ${mode} · ${Date.now()}`;
+    const modal = '#task-modal', form = '#task-form', contents = '#task-contents';
+    const checklist = '[data-draft-list="checklist"]';
+    const child = '[data-draft-list="subtask"]';
+    await click('#btn-add-task-topbar');
+    await wait('full editor', `${el(modal)}.open && !${el(contents)}.hidden`);
+    await set('#f-title', label);
+    await set('#f-department', dept);
+    await set('#f-assignee', lead);
+    await click('#f-co-assignees summary');
+    await click(`#f-co-assignees input[value="${employee}"]`);
+    await set('#f-new-plan [data-hours]', 1);
+    await set(`#f-new-plan [data-user="${employee}"] [data-hours]`, 0);
+    for (const index of [1, 2, 3]) await click(`${contents} details:nth-child(${index}) summary`);
+    const pick = `${contents} input[type=file]`;
+    const drop = `${contents} .attachment-drop`;
+    await js(`{const data=new DataTransfer();for(const name of ['first.txt','second.txt'])data.items.add(new File([${JSON.stringify('synthetic\n')}],name,{type:'text/plain'}));${mobile ?
+      `const input=${el(pick)};input.files=data.files;input.dispatchEvent(new Event('change',{bubbles:true}));` :
+      `${el(drop)}.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:data}));`}}`);
+    await wait('both files selected', `${el('[data-create-files]')}.children.length===2`);
+    await set(`${contents} [data-links]`, 'http://example.com/not-allowed');
+    await click('[data-add-draft="checklist"]');
+    await set(`${checklist} [name=title]`, 'Проверка при создании');
+    await set(`${checklist} [name=items]`, 'Первый шаг\nВторой шаг');
+    await click('[data-add-draft="subtask"]');
+    await set(`${child} [name=title]`, 'Дочерняя задача при создании');
+    await set(`${child} [name=assignee_id]`, employee);
+    await set(`${child} [name=priority]`, 'high');
+    await click(`${child} [data-due-preset="1"]`);
+    await set(`${child} [data-minutes]`, 25);
+    await submit(form);
+    await wait('invalid link preserves one draft', `${el(modal)}.open && ${el('#task-error')}.textContent && ${el('[data-create-files]')}.children.length===2 && ${el(`${child} [name=title]`)}.value`);
+    await set(`${contents} [data-links]`, 'https://example.com/pilot');
+    if (mobile) await wait('editor fits at 360px', `${fit} && ${el(modal)}.scrollWidth<=${el(modal)}.clientWidth+1`);
+    await shot(`compose-${mode}`, `${contents} details:first-child`);
+    await shot(`compose-${mode}-subtask`, child);
+    await submit(form);
+    await wait('task saved once with content', `!${el(modal)}.open && [...document.querySelectorAll('.card-title')].some(c=>c.textContent.trim()===${JSON.stringify(label)})`);
+    const id = await js(`[...document.querySelectorAll('.card-title')].find(c=>c.textContent.trim()===${JSON.stringify(label)}).closest('.card').dataset.id`);
+    await open(`/tasks/${id}`, '#attachments');
+    await click('#attachments summary');
+    await wait('quarantine and corporate link', `document.querySelectorAll('#attachments .attachment-list li').length===3 && !${el('#attachments a[href$="/download"]')} && ${el('#attachments a[href="https://example.com/pilot"]')}`);
+    scanNext();
+    scanNext();
+    await click('#attachments [data-refresh]');
+    await wait('two real scans completed', `document.querySelectorAll('#attachments a[href$="/download"]').length===2`);
+    await click('#checklists summary');
+    await click('#subtasks summary');
+    await wait('checklist and child visible', `${el('#checklists summary')}.textContent.includes('0/2') && ${el('#subtasks li a')}.textContent==='Дочерняя задача при создании'`);
+    await shot(`composed-${mode}`, '#subtasks');
+  };
   await call('Page.enable');
   await call('Runtime.enable');
   await width(1280, false);
+  if (stage5 && Bun.env.PILOT_ROLES_ONLY === '1') {
+    await open('/login?check=preview', '#redeem-form');
+    await width(360, true);
+    await wait('login fits', fit);
+    await shot('login-mobile');
+    for (const [role, path, selector, name] of [
+      ['employee', '/my-tasks', '.task-table', 'mine-mobile'],
+      ['lead', `/workload?${period}`, '.report-kpis', 'lead-workload-mobile'],
+      ['director', '/analytics', '.report-kpis', 'director-analytics-desktop'],
+      ['admin', '/admin', 'main', 'admin-desktop'],
+    ]) {
+      await width(role === 'employee' || role === 'lead' ? 360 : 1280, role === 'employee' || role === 'lead');
+      await signIn(role);
+      await open(path, selector);
+      const statuses = await js(`Promise.all(['/api/tasks/${hidden}', '/api/admin/registrations'].map(p=>fetch(p).then(r=>r.status)))`);
+      if (statuses.join() !== (role === 'admin' ? '200,200' : '404,403')) throw Error(`Unexpected ${role} scope: ${statuses}`);
+      if (role === 'lead') await wait('lead team workload', `${fit} && document.body.innerText.includes('56 ч')`);
+      if (role === 'director') await wait('director sees four departments', `['ОПИ','ОИКО','ОМ','ОА'].every(d=>Array.from(document.querySelectorAll('option')).some(o=>o.textContent===d))`);
+      await shot(name);
+      if (role === 'admin') {
+        for (const [path, name] of [['/assigned-by-me', 'assigned-desktop'], ['/my-tasks', 'mine-desktop'], ['/archive', 'archive-desktop'], ['/notifications', 'notifications-desktop']]) {
+          await open(path, 'main');
+          await shot(name);
+        }
+        await js(`fetch('/set-lang/en').then(r=>r.ok)`);
+        for (const [path, selector, name, marker] of [
+          [`/?board_id=${board}`, '#board', 'board', 'Search board'], [taskUrl, '.task-page', 'task', 'Duplicate'],
+          ['/tasks', '.task-list-page', 'tasks', 'More filters and sorting'], ['/analytics', '.report-kpis', 'analytics', 'Аналитика план–факт'],
+          ['/workload', '.report-kpis', 'workload', 'Загрузка сотрудников'], [`/work-calendars/${lead}`, '.calendar-days', 'calendar', 'Рабочий календарь'],
+          ['/archive', 'main', 'archive', 'Archive'], ['/admin', 'main', 'admin', 'Сотрудники и доступ'],
+          ['/notifications', 'main', 'notifications', 'Уведомления'],
+        ]) {
+          await open(path, selector);
+          const observed = await js(`document.body.textContent.includes(${JSON.stringify(marker)})`);
+          console.log(`EN audit ${name}: ${observed ? marker : 'expected label absent'}`);
+          if (name === 'board' || name === 'task' || name === 'analytics') await shot(`en-${name}-desktop`);
+        }
+      }
+      if (!await logout()) throw Error(`${role} logout failed`);
+    }
+    if (errors.length) throw Error(errors.join('\n'));
+    ws.close();
+    console.log('Chrome: employee, lead, director, admin; private task/admin ACL; workload and reports; navigation.');
+    break pilot;
+  }
   await signIn('admin');
   await open(`/analytics?${period}`, '.report-bars');
   await wait('weighted capacity', `document.body.innerText.includes('77.8%') && document.body.innerText.includes('56 ч')`);
@@ -167,9 +274,7 @@ try {
   await js(`{const data=new DataTransfer();data.items.add(new File([${JSON.stringify(fileText)}],'synthetic.txt',{type:'text/plain'}));const input=${el('#attachments input[type=file]')};input.files=data.files;input.dispatchEvent(new Event('change',{bubbles:true}));}`);
   await click('#attachments [data-upload]');
   await wait('file in quarantine', `${el('#attachments .attachment-list li')}.textContent.includes('В карантине') && !${el('#attachments .attachment-list a')}`);
-  const scan = Bun.spawnSync(['docker', 'exec', 'ccko-stage4-web', 'python', '-c',
-    'from unittest.mock import patch; from services.scanning import scan_attachments; p=patch("services.scanning.scan_blob",return_value="ready"); p.start(); assert scan_attachments()']);
-  if (scan.exitCode) throw Error(scan.stderr.toString());
+  scanNext();
   await click('#attachments [data-refresh]');
   await wait('approved file downloadable', `${el('#attachments .attachment-list a[href$="/download"]')}`);
   if (await js(`fetch(${el('#attachments .attachment-list a[href$="/download"]')}.href).then(r=>r.text())`) !== fileText) throw Error('Downloaded bytes differ');
@@ -178,7 +283,15 @@ try {
   await click('#attachments [data-add-links]');
   await wait('allowed HTTPS link rendered', `${el('#attachments .attachment-list a[href="https://example.com/pilot"]')}`);
   await shot('attachments-desktop', '#attachments');
+  if (stage5) {
+    await open(`/?board_id=${board}`, '#btn-add-task-topbar');
+    await compose(false);
+  }
   await width(360, true);
+  if (stage5) {
+    await open(`/?board_id=${board}`, '#btn-add-task-topbar');
+    await compose(true);
+  }
   await open(`/work-calendars/${lead}?${period}`, '.calendar-days');
   await wait('calendar mobile fits', fit);
   await click('#exception summary');
@@ -227,5 +340,5 @@ try {
   await shot('log-reauth-mobile', '#effort');
   if (errors.length) throw Error(errors.join('\n'));
   ws.close();
-  console.log('Chrome: login; benchmark; quick create zero; create/edit/co-assignee/allocate/copy; subtask, checklist, quarantine/mock scan, HTTPS link; calendar/filters; time add/edit/delete/history, real 401/409 and preserved draft; desktop and 360 px.');
+  console.log(`Chrome: login; benchmark; quick create zero; create/edit/co-assignee/allocate/copy; subtask, checklist, quarantine/${stage5 ? 'real ClamAV, composed creation via drop/picker with draft retry' : 'mock scan'}, HTTPS link; calendar/filters; time add/edit/delete/history, real 401/409 and preserved draft; desktop and 360 px.`);
 } finally { chrome.kill(); }

@@ -62,6 +62,15 @@ class NotificationTests(IsolatedAsyncioTestCase):
         self.assertEqual(resumed.send_message.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data, f"task:view:{task['id']}")
         self.assertEqual((self.deliveries()[0]["status"], self.deliveries()[0]["telegram_message_id"]), ("sent", 78))
 
+    async def test_ready_mentions_precede_older_assignments(self):
+        task = db.add_task(self.owner, self.board, None, "Приоритет очереди", assignee_id=self.worker)
+        write_comment(self.owner, task_id=task['id'], body="Проверка", mentions=[self.co])
+        self.assertTrue(await deliver_notification(self.bot))
+        self.assertEqual(self.bot.send_message.call_args.args[0], 99102)
+        self.assertEqual(self.deliveries()[0]['status'], 'pending')
+        self.assertTrue(await deliver_notification(self.bot))
+        self.assertEqual(self.bot.send_message.call_args.args[0], 99101)
+
     async def test_lease_expiry_429_and_blocked_recipient(self):
         db.add_task(self.owner, self.board, None, "Поручение", assignee_id=self.worker)
         first = self.deliveries()[0]

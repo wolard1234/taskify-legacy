@@ -40,9 +40,10 @@ REASONS = {
     "overrun": ("overrun", "Превышен план времени"),
     "overload": ("overload", "Перегрузка недели"),
 }
-TASK_SCOPE = f"""FROM tasks t LEFT JOIN boards scoped_board ON scoped_board.id = t.board_id
+TASK_FROM = """FROM tasks t LEFT JOIN boards scoped_board ON scoped_board.id = t.board_id
     LEFT JOIN columns c ON c.id = t.column_id
-    JOIN users actor ON actor.id = ? AND actor.admission_status = 'active' WHERE {TASK_READ}"""
+    JOIN users actor ON actor.id = ? AND actor.admission_status = 'active'"""
+TASK_SCOPE = f"{TASK_FROM} WHERE {TASK_READ}"
 
 
 def preferences(conn, user_id, patch=None):

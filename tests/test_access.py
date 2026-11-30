@@ -121,3 +121,8 @@ class AccessTests(TestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             set_admission(182, "active", admin=True)
         self.assertEqual(self.redeem(issue_challenge(self.user, "//outside.example"), self.login_form()).location, "/")
+        target = "/analytics?scope=team&from=2026-11-23&to=2026-11-29"
+        with patch("web.app.BOT_USERNAME", "synthetic_bot"):
+            login = app.test_client().get(target, follow_redirects=True)
+            self.assertIn(b"https://t.me/synthetic_bot?start=web_report_2026-11-23_2026-11-29", login.data)
+        self.assertEqual(self.redeem(issue_challenge(self.user, target), self.login_form()).location, target)

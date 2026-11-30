@@ -232,7 +232,11 @@ function updateCoAssignees() {
   }
 }
 
-fDepartment?.addEventListener('change', () => renderAssignees());
+fDepartment?.addEventListener('change', () => {
+  renderAssignees();
+  $('#f-column-row').hidden = Boolean(fDepartment.value);
+  syncChildAssignees();
+});
 fAssignee?.addEventListener('change', updateCoAssignees);
 fCoAssignees?.addEventListener('change', updateCoAssignees);
 
@@ -241,6 +245,98 @@ let pendingConflict;
 let createKey;
 let resumeSession = false;
 const taskConflict = $('#task-conflict');
+const taskContents = $('#task-contents');
+const createFileInput = taskContents?.querySelector('input[type=file]');
+const createDrop = createFileInput?.closest('.attachment-drop');
+let createFiles = [];
+
+function syncChildAssignees() {
+  for (const row of taskContents.querySelectorAll('[data-draft-list="subtask"] > fieldset')) {
+    const select = row.querySelector('[name=assignee_id]');
+    const value = select.value;
+    select.replaceChildren(new Option(T.unassigned, ''), ...[...fAssignee.options].filter(option => option.value && !option.disabled)
+      .map(option => option.cloneNode(true)));
+    if ([...select.options].some(option => option.value === value)) select.value = value;
+    row.querySelector('[data-child-column]').hidden = Boolean(fDepartment.value);
+  }
+}
+
+function selectCreateFiles(files) {
+  const status = $('[data-file-status]', taskContents);
+  if (createFiles.length + files.length > 10 || files.some(file => !file.size || file.size > 20 * 1024 ** 2)) {
+    status.textContent = taskText('Выберите до 10 непустых файлов по 20 МиБ или меньше.', 'Choose up to 10 nonempty files of 20 MiB or less.');
+    return;
+  }
+  status.textContent = '';
+  createFiles.push(...files);
+  $('[data-create-files]', taskContents).replaceChildren(...createFiles.map((file, index) => {
+    const item = document.createElement('li');
+    const remove = Object.assign(document.createElement('button'), {className: 'btn-ghost', type: 'button',
+      textContent: taskText('Убрать', 'Remove')});
+    remove.setAttribute('aria-label', `${remove.textContent}: ${file.name}`);
+    remove.dataset.removeFile = index;
+    item.append(file.name, ' ', remove);
+    return item;
+  }));
+}
+
+createFileInput?.addEventListener('change', () => {
+  selectCreateFiles([...createFileInput.files]);
+  createFileInput.value = '';
+});
+createDrop?.addEventListener('dragover', event => {
+  if (!event.dataTransfer.types.includes('Files')) return;
+  event.preventDefault();
+  if (!saveTaskBtn.disabled) createDrop.setAttribute('data-drag', '');
+});
+createDrop?.addEventListener('dragleave', () => createDrop.removeAttribute('data-drag'));
+createDrop?.addEventListener('drop', event => {
+  event.preventDefault();
+  createDrop.removeAttribute('data-drag');
+  if (!saveTaskBtn.disabled) selectCreateFiles([...event.dataTransfer.files]);
+});
+taskContents?.addEventListener('click', event => {
+  const button = event.target.closest('button');
+  if (!button || saveTaskBtn.disabled) return;
+  if ('removeFile' in button.dataset) {
+    createFiles.splice(Number(button.dataset.removeFile), 1);
+    selectCreateFiles([]);
+    createFileInput.focus();
+  } else if ('removeDraft' in button.dataset) {
+    const row = button.closest('[data-draft-row]');
+    const list = row.parentElement;
+    row.remove();
+    $(`[data-add-draft="${list.dataset.draftList}"]`, taskContents).focus();
+  } else if (button.dataset.addDraft) {
+    const kind = button.dataset.addDraft;
+    const list = $(`[data-draft-list="${kind}"]`, taskContents);
+    if (list.children.length >= 20) return;
+    list.append($(`[data-draft-template="${kind}"]`, taskContents).content.cloneNode(true));
+    if (kind === 'subtask') syncChildAssignees();
+    $('input', list.lastElementChild).focus();
+  }
+});
+taskContents?.addEventListener('invalid', event => { event.target.closest('details').open = true; }, true);
+
+function taskContentsDraft() {
+  const lines = field => field.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  return {
+    links: lines($('[data-links]', taskContents)),
+    checklists: [...$('[data-draft-list="checklist"]', taskContents).children].map(row => ({
+      title: $('[name=title]', row).value.trim(), items: lines($('[name=items]', row)),
+    })),
+    subtasks: [...$('[data-draft-list="subtask"]', taskContents).children].map(row => {
+      const assignee = Number($('[name=assignee_id]', row).value);
+      const minutes = durationValue(row);
+      return {title: $('[name=title]', row).value.trim(), description: $('[name=description]', row).value.trim(),
+        column_id: !fDepartment.value && Number($('[name=column_id]', row).value) || null,
+        assignee_id: assignee || null, priority: $('[name=priority]', row).value,
+        deadline: deadlineValue($('[data-deadline-fields]', row)),
+        estimates: assignee ? {people: [{user_id: assignee, planned_minutes: minutes}]} : {general_minutes: minutes},
+      };
+    }),
+  };
+}
 
 function taskDraft() {
   return {
@@ -283,7 +379,7 @@ function openTaskModal(data = {}) {
   fTitle.classList.remove('input-error');
   fDesc.value      = data.description || '';
   $('#f-department-row').hidden = editing;
-  $('#f-column-row').hidden = !editing;
+  $('#f-column-row').hidden = false;
   $('#f-sender-row').hidden = !data.sender;
   $('#f-sender').textContent = data.sender ?? '';
   fDepartment.value = '';
@@ -295,7 +391,7 @@ function openTaskModal(data = {}) {
   fWorkKind.value = data.work_kind || 'task';
   fCoAssignees.open = false;
   renderAssignees(data.assignees);
-  fColumn.value    = data.column_id || '';
+  fColumn.value    = data.column_id || (COLUMNS_DATA.find(col => col.key === 'todo') || COLUMNS_DATA[0])?.id || '';
   fPriority.value  = data.priority  || 'medium';
   deadlineValue(fDeadline, data.deadline || null);
   fPlanned.value = data.planned_start || '';
@@ -304,8 +400,14 @@ function openTaskModal(data = {}) {
   selectedTagIds = (data.tag_ids || []).map(Number).filter(Boolean);
   renderSelectedTags();
 
+  taskContents.hidden = editing;
+  taskContents.querySelectorAll('details').forEach(section => { section.open = false; });
+  taskContents.querySelectorAll('[data-draft-list]').forEach(list => list.replaceChildren());
+  $('[data-links]', taskContents).value = '';
+  createFiles = [];
+  selectCreateFiles([]);
   originalDraft = taskDraft();
-  watchForm(taskModal, () => JSON.stringify(taskDraft()));
+  watchForm(taskModal, () => JSON.stringify(editing ? taskDraft() : [taskDraft(), taskContentsDraft(), createFiles.length]));
   if (!taskModal.open) taskModal.showModal();
   taskModal.scrollTop = 0;
   if (!editing) fTitle.focus();
@@ -351,9 +453,13 @@ $('#task-form')?.addEventListener('submit', async event => {
     if (!Object.keys(body).length) { formBaselines.delete(taskModal); taskModal.close(); return; }
     body.version = Number(taskModal.dataset.version);
   } else {
-    body = {...draft, title, description: draft.description.trim(), board_id: ACTIVE_BOARD_ID};
-    delete body.column_id;
+    body = {...draft, ...taskContentsDraft(), title, description: draft.description.trim(), board_id: ACTIVE_BOARD_ID};
+    if (createFiles.length + body.links.length > 10) {
+      taskError.textContent = taskText('Можно добавить до 10 файлов и ссылок всего.', 'You can add up to 10 files and links total.');
+      return;
+    }
     if (department) {
+      delete body.column_id;
       const route = DEPARTMENTS[department];
       const confirm = LANG === 'ru' ? `Направить задачу в «${route.name}»? Карточка появится на рабочей доске отдела, а доступ к остальным задачам не изменится.` :
         `Route the task to ${route.name}? It will appear on that department’s board; other tasks stay private.`;
@@ -367,10 +473,16 @@ $('#task-form')?.addEventListener('submit', async event => {
   try {
     if (resumeSession && !await refreshFormSession()) { showReauth(taskError); return; }
     resumeSession = false;
+    const multipart = !editing && createFiles.length > 0;
+    const payload = multipart ? new FormData() : JSON.stringify(body);
+    if (multipart) {
+      payload.append('task', JSON.stringify(body));
+      for (const file of createFiles) payload.append('files', file);
+    }
     const res = await apiFetch(editing ? `/api/tasks/${fId.value}` : '/api/tasks', {
       method: editing ? 'PATCH' : 'POST',
-      headers: {'Content-Type':'application/json', ...(!editing && {'Idempotency-Key': createKey})},
-      body: JSON.stringify(body),
+      headers: {...(!multipart && {'Content-Type':'application/json'}), ...(!editing && {'Idempotency-Key': createKey})},
+      body: payload,
     });
     if (!res.ok || res.redirected) {
       const error = await res.json().catch(() => ({}));
@@ -419,7 +531,7 @@ $('#task-form')?.addEventListener('submit', async event => {
       return;
     }
     taskModal.close();
-    if (filteredBoard) { location.reload(); return; }
+    if (filteredBoard || boundedBoard || (!editing && task.subtask_total)) { location.reload(); return; }
     if (editing) {
       replaceCard(task)?.querySelector('.card-title').focus({preventScroll: true});
     } else {
@@ -438,6 +550,7 @@ $('#task-form')?.addEventListener('submit', async event => {
 /* ── Card actions ─────────────────────────────────────────────────────────── */
 const taskDetails = $('#task-details');
 const filteredBoard = [...new URLSearchParams(location.search)].some(([key, value]) => !['board_id', 'task_id'].includes(key) && value);
+const boundedBoard = Boolean($('.cards-list[data-next-task]'));
 document.addEventListener('click', async e => {
   const card = e.target.closest('.card');
   if (!card || e.target.closest('a, details')) return;
@@ -451,7 +564,10 @@ document.addEventListener('click', async e => {
       boardMutation(card, button, `/api/tasks/${card.dataset.id}/archive`, {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({version: Number(card.dataset.version)}),
-      }, () => { card.remove(); updateCounts(); showToast(label, 'success'); });
+      }, () => {
+        if (boundedBoard || filteredBoard) { void syncBoard(); return; }
+        card.remove(); updateCounts(); showToast(label, 'success');
+      });
     }, label);
     return;
   }
@@ -634,13 +750,16 @@ function initCardDrop(list) {
     try {
       const response = await apiFetch(`/api/tasks/${card.dataset.id}/move`, {
         method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({column_id: newColId, before_id: Number(card.nextElementSibling?.dataset.id) || null, version: Number(card.dataset.version)}),
+        body: JSON.stringify({column_id: newColId, before_id: Number(card.nextElementSibling?.dataset.id ?? list.dataset.nextTask) || null,
+          version: Number(card.dataset.version)}),
       });
       if (!response.ok) {
         const error = await response.json().catch(() => ({}));
         throw new Error(error.error || T.taskSaveError);
       }
-      replaceCard(await response.json());
+      const task = await response.json();
+      if (boundedBoard) location.reload();
+      else replaceCard(task);
     } catch (error) {
       originalList.insertBefore(card, originalNext?.parentElement === originalList ? originalNext : null);
       card.dataset.colId = previousColumn;
@@ -1122,7 +1241,7 @@ $('#sidebar-tags-list')?.addEventListener('click', async e => {
         fTagSelect?.querySelector(`option[value="${id}"]`)?.remove();
         selectedTagIds = selectedTagIds.filter(t => t !== id);
         if (tagPickerSel) renderSelectedTags();
-        if (activeFilterTagId === id) { activeFilterTagId = null; applyTagFilter(); }
+        if (activeFilterTagId === id) setTagFilter(null);
       });
     });
     return;
@@ -1130,55 +1249,26 @@ $('#sidebar-tags-list')?.addEventListener('click', async e => {
 
   // Tag filter — click on the pill itself
   const pill = e.target.closest('.tag-pill');
-  if (pill) {
-    const id = parseInt(pill.dataset.id);
-    if (activeFilterTagId === id) {
-      activeFilterTagId = null;
-    } else {
-      activeFilterTagId = id;
-    }
-    applyTagFilter();
-  }
+  if (pill) setTagFilter(Number(pill.dataset.id) === activeFilterTagId ? null : pill.dataset.id);
 });
 
 /* ── Tag filter logic ──────────────────────────────────────────────────────── */
-let activeFilterTagId = null;
-const filterChip     = $('#filter-chip');
-const filterChipDot  = $('#filter-chip-dot');
-const filterChipName = $('#filter-chip-name');
-
-function applyTagFilter() {
-  // highlight active pill in sidebar
-  $$('#sidebar-tags-list .tag-pill').forEach(p => {
-    p.classList.toggle('tag-pill-active', parseInt(p.dataset.id) === activeFilterTagId);
-  });
-
-  // update filter chip in topbar
-  const tag = TAGS.find(t => t.id === activeFilterTagId);
-  filterChip.hidden = !tag;
-  if (tag) {
-    filterChipDot.style.background = tag.color;
-    filterChipName.textContent = tag.name;
-  }
-
-  // show/hide cards
-  $$('.card').forEach(card => {
-    if (!activeFilterTagId) {
-      card.style.display = '';
-      return;
-    }
-    let tagIds = [];
-    try { tagIds = JSON.parse(card.dataset.tagIds || '[]'); } catch(e) {}
-    card.style.display = tagIds.includes(activeFilterTagId) ? '' : 'none';
-  });
-
-  updateCounts();
+const activeFilterTagId = Number(new URLSearchParams(location.search).get('tag_id'));
+function setTagFilter(id) {
+  const url = new URL(location.href);
+  url.searchParams.delete('task_id');
+  if (id === null) url.searchParams.delete('tag_id');
+  else url.searchParams.set('tag_id', id);
+  location.assign(url);
 }
-
-$('#filter-chip-clear')?.addEventListener('click', () => {
-  activeFilterTagId = null;
-  applyTagFilter();
-});
+const activeTag = TAGS.find(tag => tag.id === activeFilterTagId);
+if (activeTag) {
+  $(`#sidebar-tags-list .tag-pill[data-id="${activeTag.id}"]`)?.classList.add('tag-pill-active');
+  $('#filter-chip').hidden = false;
+  $('#filter-chip-dot').style.background = activeTag.color;
+  $('#filter-chip-name').textContent = activeTag.name;
+}
+$('#filter-chip-clear')?.addEventListener('click', () => setTagFilter(null));
 
 /* ── ESC ───────────────────────────────────────────────────────────────────── */
 document.addEventListener('keydown', e => {

@@ -6,6 +6,25 @@ from services.notifications import TASK_SCOPE
 from services.permissions import BOARD_EDIT, TASK_COLLAB
 
 
+def checklist_text(value, *, item):
+    label = value.strip() if isinstance(value, str) else ""
+    if not 1 <= len(label) <= (500 if item else 200):
+        raise ValueError("Invalid checklist text")
+    return label
+
+
+def add_initial_checklists(conn, task_id, actor_id, checklists):
+    for position, entry in enumerate(checklists):
+        checklist = dict(conn.execute("INSERT INTO checklists(task_id,title,position) VALUES (?,?,?) RETURNING *",
+                                     (task_id, entry["title"], position)).fetchone())
+        checklist["items"] = [dict(conn.execute("INSERT INTO checklist_items(checklist_id,body,position) VALUES (?,?,?) RETURNING *",
+                                               (checklist["id"], body, index)).fetchone())
+                              for index, body in enumerate(entry["items"])]
+        version = conn.execute("UPDATE tasks SET version=version+1 WHERE id=? RETURNING version", (task_id,)).fetchone()[0]
+        record_task_event(conn, task_id, actor_id, "web", "checklist.changed", version,
+                          {"checklist": {"old": None, "new": checklist}})
+
+
 def list_checklists(task_id, actor_id):
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN")
@@ -44,11 +63,7 @@ def write_checklist(actor_id, operation, data, *, task_id=None, checklist_id=Non
         raise ValueError("Invalid checklist order")
     if toggle and type(data["completed"]) is not bool:
         raise ValueError("Invalid completion value")
-    label = None
-    if name in fields:
-        label = data[name].strip() if isinstance(data[name], str) else ""
-        if not 1 <= len(label) <= (500 if items else 200):
-            raise ValueError("Invalid checklist text")
+    label = checklist_text(data[name], item=items) if name in fields else None
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         if item_id is not None:

@@ -27,24 +27,34 @@ def schedule_notifications(now):
     horizon = (local + timedelta(hours=24)).strftime("%Y-%m-%d %H:%M")
     digest_hour = int(os.getenv("DIGEST_HOUR", "9"))
     with closing(get_connection()) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        for task in conn.execute("""SELECT t.id, t.deadline,t.deadline_revision,t.user_id,t.assigned_by_id,t.setter_id,a.user_id AS assignee
-            FROM tasks t LEFT JOIN columns c ON c.id = t.column_id LEFT JOIN task_assignees a ON a.task_id = t.id
-            WHERE t.archived_at IS NULL AND NOT COALESCE(c.is_done,0) AND t.deadline IS NOT NULL AND t.deadline <= substr(?,1,10) || ' 23:59'""", (horizon,)):
-            deadline = deadline_end(task["deadline"])
-            overdue = deadline < f"{day} {clock}"
-            if deadline > horizon:
-                continue
-            reason = "overdue" if overdue else "reminder"
-            users = {task["assignee"]}
-            if overdue:
-                users.update((task["setter_id"],) if task["setter_id"] is not None else (task["user_id"], task["assigned_by_id"]))
-            for user in users - {None}:
-                if conn.execute("SELECT 1 " + TASK_SCOPE + " AND t.id = ? AND actor.telegram_id > 0", (user, task["id"])).fetchone():
-                    revision = task["deadline_revision"]
-                    suffix = f":{revision}" if revision else ""
-                    enqueue(conn, reason, {"task_id": task["id"], "deadline": task["deadline"], "deadline_revision": revision},
-                            {user: {reason}}, key=f"{reason}:{task['id']}:{task['deadline']}:{user}{suffix}")
+        last = 0
+        while True:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                tasks = conn.execute("""WITH batch AS MATERIALIZED (
+                        SELECT t.id,t.deadline,t.deadline_revision,t.user_id,t.assigned_by_id,t.setter_id FROM tasks t
+                        LEFT JOIN columns c ON c.id=t.column_id WHERE t.id>? AND t.archived_at IS NULL
+                        AND NOT COALESCE(c.is_done,0) AND t.deadline <= substr(?,1,10) || ' 23:59' ORDER BY t.id LIMIT 100)
+                    SELECT batch.*,a.user_id AS assignee FROM batch LEFT JOIN task_assignees a ON a.task_id=batch.id
+                    ORDER BY batch.id""", (last, horizon)).fetchall()
+                if not tasks:
+                    break
+                last = tasks[-1]["id"]
+                for task in tasks:
+                    deadline = deadline_end(task["deadline"])
+                    if deadline > horizon:
+                        continue
+                    overdue = deadline < f"{day} {clock}"
+                    reason = "overdue" if overdue else "reminder"
+                    users = {task["assignee"]}
+                    if overdue:
+                        users.update((task["setter_id"],) if task["setter_id"] is not None else (task["user_id"], task["assigned_by_id"]))
+                    for user in users - {None}:
+                        if conn.execute("SELECT 1 " + TASK_SCOPE + " AND t.id = ? AND actor.telegram_id > 0", (user, task["id"])).fetchone():
+                            revision = task["deadline_revision"]
+                            suffix = f":{revision}" if revision else ""
+                            enqueue(conn, reason, {"task_id": task["id"], "deadline": task["deadline"], "deadline_revision": revision},
+                                     {user: {reason}}, key=f"{reason}:{task['id']}:{task['deadline']}:{user}{suffix}")
         for person in conn.execute("""SELECT u.id, COALESCE(p.timezone, ?) AS zone,
             (EXISTS (SELECT 1 FROM departments d WHERE d.lead_id=u.id) OR
              EXISTS (SELECT 1 FROM organization_members m WHERE m.user_id=u.id AND m.role IN ('director','admin'))) AS manages FROM users u
@@ -200,8 +210,7 @@ def notification_message(conn, row, reasons):
     return text, buttons
 
 
-async def deliver_notification(bot):
-    now = int(time())
+def claim_notification(now):
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         claimed = conn.execute("""UPDATE notification_deliveries SET status='processing', lease_until=? WHERE id=(
@@ -211,9 +220,10 @@ async def deliver_notification(bot):
                 NOT EXISTS (SELECT 1 FROM json_each(d.reasons) WHERE value='attachment') OR
                 (json_array_length(d.reasons)>1 AND unixepoch(o.created_at)+90<=?) OR NOT EXISTS (
                     SELECT 1 FROM json_each(j.context,'$.attachment_ids') ids JOIN attachments a ON a.id=ids.value WHERE a.status='pending_scan'))
-            ORDER BY d.next_attempt_at, d.id LIMIT 1) RETURNING *""", (now + 60, now, now, now)).fetchone()
+            ORDER BY CASE WHEN EXISTS (SELECT 1 FROM json_each(d.reasons) WHERE value='mention') THEN 0 ELSE 1 END,
+                     d.next_attempt_at, d.id LIMIT 1) RETURNING *""", (now + 60, now, now, now)).fetchone()
         if claimed is None:
-            return False
+            return None
         row = conn.execute("""SELECT j.*, u.telegram_id, u.admission_status, e.payload_json AS change_payload,
             COALESCE(NULLIF(a.full_name, ''), NULLIF(a.username, '')) AS actor_name
             FROM notification_jobs j JOIN users u ON u.id = ? LEFT JOIN outbox_events o ON o.id = j.outbox_id
@@ -223,14 +233,34 @@ async def deliver_notification(bot):
         settings = preferences(conn, claimed["recipient_id"])
         reasons = [r for r in json.loads(claimed["reasons"]) if settings["enabled"][REASONS[r][0]]]
         message = notification_message(conn, row, reasons) if reasons and row["admission_status"] == "active" and row["telegram_id"] > 0 else None
-        status, error, next_at, message_id = "suppressed", "ineligible", now, None
+        status, error, next_at = "suppressed", "ineligible", now
         if message:
             quiet = quiet_until(settings, now)
             if quiet is not None:
                 status, error, next_at = "pending", None, quiet
             else:
                 conn.execute("UPDATE notification_deliveries SET attempts=attempts+1 WHERE id=?", (claimed["id"],))
-    if message and quiet is None:
+    return claimed, row, message, status, error, next_at
+
+
+def finish_notification(claimed, row, status, error, next_at, message_id, now):
+    with closing(get_connection()) as conn, conn:
+        conn.execute("""UPDATE notification_deliveries SET status=?, last_error=?, next_attempt_at=?,
+            lease_until=NULL, sent_at=?, telegram_message_id=? WHERE id=? AND lease_until=?""",
+            (status, error, next_at, now if status == "sent" else None, message_id, claimed["id"], claimed["lease_until"]))
+        if row["outbox_id"] is not None and status not in ("pending", "processing"):
+            conn.execute("""UPDATE outbox_events SET status='processed' WHERE id=? AND NOT EXISTS (
+                SELECT 1 FROM notification_deliveries WHERE job_id=? AND status IN ('pending','processing'))""", (row["outbox_id"], row["id"]))
+
+
+async def deliver_notification(bot):
+    now = int(time())
+    delivery = await asyncio.to_thread(claim_notification, now)
+    if delivery is None:
+        return False
+    claimed, row, message, status, error, next_at = delivery
+    message_id = None
+    if message and status != "pending":
         text, buttons = message
         try:
             sent = await bot.send_message(row["telegram_id"], text, request_timeout=20, parse_mode="HTML",
@@ -243,13 +273,7 @@ async def deliver_notification(bot):
         except Exception as exc:
             status, error = ("undeliverable" if claimed["attempts"] >= 7 else "pending"), type(exc).__name__
             next_at = now + min(3600, 15 * 2**min(claimed["attempts"], 8))
-    with closing(get_connection()) as conn, conn:
-        conn.execute("""UPDATE notification_deliveries SET status=?, last_error=?, next_attempt_at=?,
-            lease_until=NULL, sent_at=?, telegram_message_id=? WHERE id=? AND lease_until=?""",
-            (status, error, next_at, now if status == "sent" else None, message_id, claimed["id"], claimed["lease_until"]))
-        if row["outbox_id"] is not None and status not in ("pending", "processing"):
-            conn.execute("""UPDATE outbox_events SET status='processed' WHERE id=? AND NOT EXISTS (
-                SELECT 1 FROM notification_deliveries WHERE job_id=? AND status IN ('pending','processing'))""", (row["outbox_id"], row["id"]))
+    await asyncio.to_thread(finish_notification, claimed, row, status, error, next_at, message_id, int(time()))
     return True
 
 
@@ -265,5 +289,6 @@ async def notification_worker(bot):
                 await asyncio.sleep(0.08)
                 continue
         except Exception as exc:
-            logging.warning("notification_worker status=failed error_type=%s", type(exc).__name__)
+            logging.warning("notification_worker status=failed error_type=%s storage_code=%s",
+                            type(exc).__name__, getattr(exc, "sqlite_errorname", "none"))
         await asyncio.sleep(2)

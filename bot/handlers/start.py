@@ -144,13 +144,14 @@ def registration_callback(entry):
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext, user: dict, command: CommandObject):
     await state.clear()
-    if target := re.fullmatch(r"(web_)?task_([1-9][0-9]{0,18})", command.args or ""):
+    if target := re.fullmatch(r"(web_task_|task_)([1-9][0-9]{0,18})(?:_(attachments|comments|subtasks|checklists))?", command.args or ""):
         task_id = int(target[2])
         task = get_task(task_id, user["id"]) if task_id < 2**63 else None
         if task is None:
             await message.answer("Задача недоступна.", reply_markup=back_to_menu_kb())
-        elif target[1]:
-            await send_login(message, user["id"], f"/tasks/{task_id}")
+        elif target[1] == "web_task_":
+            section = f"?section={target[3]}" if target[3] else ""
+            await send_login(message, user["id"], f"/tasks/{task_id}{section}")
         else:
             await message.answer(f"Задача #{task_id}", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="Открыть задачу", callback_data=f"task:view:{task_id}")],
@@ -163,6 +164,13 @@ async def cmd_start(message: Message, state: FSMContext, user: dict, command: Co
             await send_login(message, user["id"], f"/?board_id={board_id}")
         else:
             await message.answer("Доска недоступна.", reply_markup=back_to_menu_kb())
+        return
+    if target := re.fullmatch(r"web_report_([0-9]{4}-[0-9]{2}-[0-9]{2})_([0-9]{4}-[0-9]{2}-[0-9]{2})", command.args or ""):
+        scope = employee_scope(user["id"])
+        if scope["role"] in ("admin", "director") or scope["leads"]:
+            await send_login(message, user["id"], f"/analytics?scope=team&from={target[1]}&to={target[2]}")
+        else:
+            await message.answer("Отчёт недоступен.", reply_markup=back_to_menu_kb())
         return
     await send_main_menu(message, user)
 

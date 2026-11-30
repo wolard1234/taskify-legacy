@@ -240,14 +240,14 @@ if (operationDialog) {
           document.querySelector('.task-page h1').after(link);
         }
       } else if (typeof showToast === 'function') {
-        if (!filteredBoard) {
+        if (!filteredBoard && !boundedBoard) {
           if (command === 'create') {
             if (!document.querySelector(`.card[data-id="${result.id}"]`)) prependCard(result);
             updateCounts();
           } else replaceCard(result)?.querySelector('.card-title').focus({preventScroll: true});
         }
         showToast(taskText('Задача сохранена', 'Task saved'), 'success');
-        if (filteredBoard) syncBoard();
+        if (filteredBoard || boundedBoard) syncBoard();
       } else if (!hasDirtyForms()) location.reload();
       else document.querySelector('.task-page h1').insertAdjacentText('afterend', taskText('Задача сохранена. Обновите страницу после сохранения других правок.', 'Task saved. Refresh the page after saving your other edits.'));
     } catch (error) {

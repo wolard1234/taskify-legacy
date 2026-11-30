@@ -1,6 +1,7 @@
+import json
 import os
 import socket
-from contextlib import closing
+from contextlib import closing, nullcontext
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,6 +21,9 @@ from services.file_validation import MIME, OFFICE
 from services.scanning import reconcile_attachments, scan_attachments, scan_blob
 from tests.support import sign_in
 from web.app import app
+
+
+EICAR = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
 
 
 class AttachmentTests(TestCase):
@@ -63,7 +67,7 @@ class AttachmentTests(TestCase):
                   f'<Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="{document}"/></Relationships>')
                 package.writestr(document, "<synthetic/>")
             fixtures[extension] = buffer.getvalue()
-        for extension, fmt in (("png", "PNG"), ("jpg", "JPEG"), ("webp", "WEBP")):
+        for extension, fmt in (("png", "PNG"), ("jpg", "JPEG"), ("jpeg", "JPEG"), ("webp", "WEBP")):
             buffer = BytesIO()
             Image.new("RGB", (3, 3), "blue").save(buffer, format=fmt)
             fixtures[extension] = buffer.getvalue()
@@ -72,15 +76,25 @@ class AttachmentTests(TestCase):
         self.assertEqual(uploaded.status_code, 201, uploaded.json)
         ids = uploaded.json["ids"]
         self.assertEqual(self.upload(files).json["ids"], ids)
-        self.assertEqual(len(self.reader.get(self.path + "/attachments").json["attachments"]), 9)
+        self.assertEqual(len(self.reader.get(self.path + "/attachments").json["attachments"]), len(MIME))
         self.assertEqual(self.reader.get(f"/api/attachments/{ids[0]}/download").status_code, 404)
         self.assertTrue(scan_attachments())
         self.assertEqual(self.reader.get(f"/api/attachments/{ids[0]}/download").status_code, 404)
+        real_socket = os.getenv("TEST_CLAMD_SOCKET")
+        if real_socket:
+            rejected, = self.upload([("test.txt", "text/plain", EICAR)], key="eicar").json["ids"]
         with closing(db.get_connection()) as conn, conn:
             conn.execute("UPDATE attachments SET scan_after=0")
-        with patch("services.scanning.scan_blob", return_value="ready"):
+        with patch.dict(os.environ, CLAMD_SOCKET=real_socket or ""), (
+                nullcontext() if real_socket else patch("services.scanning.scan_blob", return_value="ready")):
             for _ in ids:
                 self.assertTrue(scan_attachments())
+            if real_socket:
+                self.assertTrue(scan_attachments())
+        if real_socket:
+            rows = {row["id"]: row["status"] for row in self.reader.get(self.path + "/attachments").json["attachments"]}
+            self.assertEqual(rows, {**dict.fromkeys(ids, "ready"), rejected: "rejected"})
+            self.assertEqual(self.reader.get(f"/api/attachments/{rejected}/download").status_code, 404)
         for (name, mime, expected), value in zip(files, ids):
             with self.reader.get(f"/api/attachments/{value}/download") as response:
                 self.assertEqual(response.get_data(), expected, name)
@@ -88,8 +102,10 @@ class AttachmentTests(TestCase):
                 self.assertEqual(response.headers["Cache-Control"], "no-store")
                 self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
                 self.assertTrue(response.headers["Content-Disposition"].startswith("attachment;"))
-        with self.reader.get(f"/api/attachments/{ids[-1]}/preview") as response:
-            self.assertTrue(response.headers["Content-Disposition"].startswith("inline;"))
+            if mime.startswith("image/"):
+                with self.reader.get(f"/api/attachments/{value}/preview") as response:
+                    self.assertEqual(response.get_data(), expected, name)
+                    self.assertTrue(response.headers["Content-Disposition"].startswith("inline;"))
         self.assertEqual(self.reader.get(f"/api/attachments/{ids[0]}/preview").status_code, 404)
         self.assertEqual(app.test_client().get(f"/api/attachments/{ids[0]}/download").status_code, 401)
         sign_in(self.reader, self.outsider)
@@ -103,6 +119,8 @@ class AttachmentTests(TestCase):
         (self.root / key).write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "match database metadata"):
             backup(self.root.parent / "bad-backup", self.root)
+        self.assertEqual(self.client.delete(f"/api/attachments/{ids[-1]}").status_code, 204)
+        self.assertEqual(self.client.get(f"/api/attachments/{ids[-1]}/download").status_code, 404)
 
     def test_draft_binding_replies_links_rejection_removal_and_reconciliation(self):
         file = [("report.txt", "text/plain", b"Text")]
@@ -151,12 +169,46 @@ class AttachmentTests(TestCase):
         self.assertEqual(self.client.get(self.path + "/attachments").json["attachments"], [])
         self.assertEqual([path.name for path in self.root.iterdir()], [".upload-lock-0"])
 
+    def test_composed_creation_is_atomic_and_idempotent(self):
+        draft = {"title": "Составная задача", "board_id": self.board, "assignee_id": self.worker,
+                 "estimates": {"people": [{"user_id": self.worker, "planned_minutes": 0}]},
+                 "checklists": [{"title": "Готовность", "items": ["Проверить", "Согласовать"]}],
+                 "subtasks": [{"title": "Дочерняя задача", "estimates": {"general_minutes": 90}}],
+                 "links": ["https://docs.example.test/report"]}
+
+        def submit(content=b"Synthetic note\n"):
+            return self.client.post("/api/tasks", headers={"Idempotency-Key": "composed-task"},
+                                    data={"task": json.dumps(draft), "files": (BytesIO(content), "note.txt", "text/plain")})
+
+        tables = ("tasks", "checklists", "checklist_items", "attachments", "operation_requests", "task_events", "notification_jobs", "outbox_events")
+        with closing(db.get_connection()) as conn:
+            before = [conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in tables]
+        with patch.dict(os.environ, ATTACHMENT_QUOTA_BYTES="1"):
+            self.assertEqual(submit().status_code, 400)
+        with patch("services.attachments.os.fsync", side_effect=[None, OSError("synthetic directory sync failure")]):
+            self.assertEqual(submit().status_code, 503)
+        with closing(db.get_connection()) as conn:
+            self.assertEqual([conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in tables], before)
+        self.assertEqual([path.name for path in self.root.iterdir()], [".upload-lock-0"])
+        response = submit()
+        self.assertEqual(response.status_code, 201, response.json)
+        task = response.json
+        self.assertEqual(submit().json, task)
+        self.assertEqual(submit(b"Other note\n").status_code, 409)
+        self.assertEqual((task["subtask_total"], task["checklist_total"], task["planned_minutes"], task["rollup_planned_minutes"]), (1, 2, 0, 90))
+        path = f"/api/tasks/{task['id']}"
+        self.assertEqual({row["kind"]: row["status"] for row in self.client.get(path + "/attachments").json["attachments"]},
+                         {"link": "ready", "file": "pending_scan"})
+        self.assertEqual([row["title"] for row in self.client.get(path + "/subtasks").json["tasks"]], ["Дочерняя задача"])
+        sign_in(self.reader, self.outsider)
+        for suffix in ("", "/subtasks", "/checklists", "/attachments"):
+            self.assertEqual(self.reader.get(path + suffix).status_code, 404)
+
     def test_scanner_protocol_blocks_safe_antivirus_sample(self):
         path = str(self.root.parent / "scanner.sock")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as scanner:
             scanner.bind(path)
             scanner.listen()
-            sample = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
             received = bytearray()
 
             def reply():
@@ -169,6 +221,6 @@ class AttachmentTests(TestCase):
             server = Thread(target=reply, daemon=True)
             server.start()
             with patch.dict(os.environ, CLAMD_SOCKET=path):
-                self.assertEqual(scan_blob(BytesIO(sample)), "rejected")
+                self.assertEqual(scan_blob(BytesIO(EICAR)), "rejected")
             server.join(2)
-            self.assertEqual(received, b"zINSTREAM\0" + len(sample).to_bytes(4, "big") + sample + b"\0\0\0\0")
+            self.assertEqual(received, b"zINSTREAM\0" + len(EICAR).to_bytes(4, "big") + EICAR + b"\0\0\0\0")

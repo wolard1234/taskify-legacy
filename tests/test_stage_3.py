@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, patch
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 from werkzeug.datastructures import FileStorage
@@ -72,6 +73,23 @@ class StageThreeTests(TestCase):
         self.assertNotIn(f'data-id="{ids[0]}" data-version=', filtered)
         self.assertIn('<span class="column-count badge">33</span>', filtered)
         self.assertEqual(self.reader.get("/api/tasks?scope=all&sort=not-allowed").status_code, 400)
+
+    def test_board_window_counts_filters_and_next_position_include_unrendered_tasks(self):
+        tag = db.add_tag(self.owner, "Сверка")['id']
+        ids = [db.add_task(self.owner, self.board, self.todo, f"Синтетическая задача {i}",
+                           tag_ids=[tag] if i == 0 else [])['id'] for i in range(42)]
+        db.add_board_member(self.board, user_id=self.worker, role="viewer")
+        url = f"/?board_id={self.board}"
+        page = self.reader.get(url).get_data(as_text=True)
+        self.assertEqual(page.count('class="card"'), 40)
+        self.assertIn('<span class="column-count badge">42</span>', page)
+        self.assertIn(f'data-next-task="{ids[1]}"', page)
+        self.assertNotIn(f'data-id="{ids[0]}" data-version=', page)
+        self.assertIn(f'/tasks?board_id={self.board}&amp;column_id={self.todo}', unquote(page))
+        filtered = self.reader.get(f"{url}&tag_id={tag}").get_data(as_text=True)
+        self.assertIn(f'data-id="{ids[0]}" data-version=', filtered)
+        self.assertIn('<span class="column-count badge">1</span>', filtered)
+        self.assertNotIn('data-next-task', filtered)
 
     def test_stable_setter_dates_markdown_and_protected_link(self):
         for recipient in (self.worker, self.other):
@@ -169,7 +187,7 @@ class StageThreeTests(TestCase):
         path = base + "/move-board"
         comment = write_comment(self.worker, task_id=task_id, body="Не потерять обсуждение")
         content = b"stage-3 attachment"
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(patch.dict("os.environ", ATTACHMENTS_PATH=str(root)))
         with closing(FileStorage(stream=BytesIO(content), filename="sample.txt", content_type="text/plain")) as file:
             attach, = add_attachments(task_id, self.owner, files=[file], draft=False, request_key="attach", root=root)
