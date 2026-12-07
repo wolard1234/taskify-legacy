@@ -4,7 +4,7 @@ from pathlib import Path
 
 from database.db import get_connection
 
-LATEST_VERSION = 13
+LATEST_VERSION = 14
 LEGACY_COLUMNS = {
     "users": {"full_name": "TEXT NOT NULL DEFAULT ''", "department_id": "INTEGER REFERENCES boards(id) ON DELETE SET NULL"},
     "boards": {"share_token": "TEXT DEFAULT NULL", "department_lead_id": "INTEGER REFERENCES users(id) ON DELETE SET NULL"},

@@ -28,7 +28,7 @@ async function taskRequest(url, method = 'GET', body, key) {
     ...(body && {'Content-Type': 'application/json'}), ...(key && {'Idempotency-Key': key}),
   }, body: body ? JSON.stringify(body) : undefined});
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw Object.assign(new Error(data.error || 'Запрос не выполнен.'), {status: response.status});
+  if (!response.ok) throw Object.assign(new Error(data.error || 'Запрос не выполнен.'), {status: response.status, data});
   return data;
 }
 
@@ -80,15 +80,15 @@ async function refreshFormSession() {
   return true;
 }
 
-function showReauth(status) {
+function showReauth(status, after) {
   const english = document.documentElement.lang === 'en';
   const link = document.createElement('a');
   link.href = '/login';
   link.target = '_blank';
   link.rel = 'noopener';
   link.textContent = english ? 'Sign in in a new tab' : 'Войти в новой вкладке';
-  status.replaceChildren(english ? 'Session expired. ' : 'Сессия истекла. ', link, english ?
-    ' with the same account, then return and retry.' : ' под тем же аккаунтом, затем вернитесь и повторите сохранение.');
+  status.replaceChildren(english ? 'Session expired. ' : 'Сессия истекла. ', link, after ?? (english ?
+    ' with the same account, then return and retry.' : ' под тем же аккаунтом, затем вернитесь и повторите сохранение.'));
 }
 
 document.querySelectorAll('form[data-path], #tag-add-form').forEach(form => watchForm(form));
@@ -115,12 +115,15 @@ document.addEventListener('click', async event => {
   const button = event.target.closest('[data-copy-task]');
   if (!button || !/^[1-9]\d*$/.test(button.dataset.copyTask)) return;
   const path = new URL(`/tasks/${button.dataset.copyTask}`, location.origin).href;
+  const link = new URL(path);
+  const active = document.querySelector('.task-section-nav [aria-current]')?.hash.slice(1);
+  if (active && active !== 'overview') link.hash = active;
   try {
-    await navigator.clipboard.writeText(path);
+    await navigator.clipboard.writeText(link.href);
     const label = button.textContent;
     button.textContent = document.documentElement.lang === 'en' ? 'Link copied' : 'Ссылка скопирована';
     setTimeout(() => { button.textContent = label; }, 1500);
   } catch {
-    window.prompt(document.documentElement.lang === 'en' ? 'Copy this link:' : 'Скопируйте ссылку:', path);
+    window.prompt(document.documentElement.lang === 'en' ? 'Copy this link:' : 'Скопируйте ссылку:', link.href);
   }
 });

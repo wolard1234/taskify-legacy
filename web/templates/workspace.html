@@ -1,0 +1,64 @@
+{% from 'workspace_icons.html' import icon, symbols %}
+{% from 'avatar.html' import avatar_view %}
+<!doctype html>
+<html lang="{{ tr('ru', 'en') }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="csrf-token" content="{{ session.csrf }}">
+  <meta name="actor-id" content="{{ g.user.id }}">
+  <title>{% block title %}ЦККО{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/workspace.css') }}">
+  {% block head %}{% endblock %}
+</head>
+<body class="{% if not embedded %}workspace-shell {% endif %}{% block body_class %}organization-page{% endblock %}">
+{{ symbols() }}
+{% if not embedded %}
+  <a class="skip-link btn-primary" href="#workspace-content">{{ tr('К содержанию', 'Skip to content') }}</a>
+  {% set nav_board = active_board if active_board is defined else listed_board|default(none) %}
+  {% set nav = workspace_navigation(nav_board.id if nav_board else task.board_id if task is defined else none, boards + shared_boards if boards is defined else none) %}
+  {% set profile_name = g.user.full_name or g.user.username or ('#' ~ g.user.id) %}
+  {% set own_avatar = assignee_avatar({'user_id': g.user.id, 'name': profile_name}) %}
+  {% include 'workspace_sidebar.html' %}
+  <div class="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true"></div>
+  <div class="work-area">
+    <header class="global-bar">
+      <button type="button" class="global-icon" id="sidebar-open" aria-controls="sidebar" aria-expanded="false" aria-label="{{ tr('Открыть меню', 'Open menu') }}">{{ icon('menu') }}</button>
+      <form method="get" action="{{ url_for('tasks_page') }}" id="workspace-search" class="global-search" role="search"
+        data-board="{{ nav.active_id or nav.edit_board or '' }}" data-empty="{{ tr('Совпадений нет.', 'No matches.') }}"
+        data-error="{{ tr('Не удалось выполнить поиск. Попробуйте ещё раз.', 'Could not search. Try again.') }}"
+        data-loading="{{ tr('Ищем…', 'Searching…') }}" data-session="{{ tr('Сессия истекла. Войдите в новой вкладке.', 'Session expired. Sign in in a new tab.') }}">
+        <label class="search-field" for="workspace-search-input">
+          {{ icon('search') }}
+          <span class="sr-only">{{ tr('Поиск по рабочему пространству', 'Search workspace') }}</span>
+          <input type="search" id="workspace-search-input" name="q" placeholder="{{ tr('Поиск задач, проектов, сотрудников…', 'Search tasks, projects, people…') }}"
+            role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="workspace-search-results"
+            aria-keyshortcuts="Control+K Meta+K" maxlength="120" autocomplete="off" required>
+          <kbd aria-hidden="true">Ctrl K</kbd>
+        </label>
+        <div class="search-popover" hidden>
+          <p class="search-status" role="status"></p>
+          <div class="search-results" id="workspace-search-results" role="listbox" aria-label="{{ tr('Подсказки поиска', 'Search suggestions') }}">
+            {% for key, ru, en in [('tasks', 'Задачи', 'Tasks'), ('boards', 'Доски', 'Boards'), ('projects', 'Проекты', 'Projects'), ('people', 'Сотрудники', 'People')] %}
+            <div data-search-group="{{ key }}" role="group" aria-label="{{ tr(ru, en) }}" hidden>
+              <p class="search-category" aria-hidden="true">{{ tr(ru, en) }}</p><ul role="presentation"></ul>
+            </div>
+            {% endfor %}
+          </div>
+          <div class="search-footer"><button type="submit">{{ tr('Все результаты по задачам', 'All task results') }} →</button></div>
+        </div>
+      </form>
+      <a class="global-icon" href="{{ url_for('notification_settings') }}" aria-label="{{ tr('Уведомления в Telegram', 'Telegram notifications') }}" title="{{ tr('Уведомления в Telegram', 'Telegram notifications') }}">{{ icon('bell') }}</a>
+      <button type="button" class="global-icon" data-toggle-profile aria-controls="profile-menu" aria-expanded="false" aria-label="{{ tr('Настройки профиля', 'Profile settings') }}" title="{{ tr('Настройки профиля', 'Profile settings') }}">{{ avatar_view(own_avatar, 'header-avatar') }}</button>
+    </header>
+{% endif %}
+{% block content %}{% endblock %}
+{% if not embedded %}
+  </div>
+  <script defer src="{{ url_for('static', filename='js/workspace.js') }}"></script>
+  {% include 'task_workspace.html' %}
+{% endif %}
+{% block overlays %}{% endblock %}
+</body>
+</html>

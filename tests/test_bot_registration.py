@@ -2,14 +2,17 @@ import os
 import re
 from contextlib import closing
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase, main
 from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot
-from aiogram.methods import EditMessageText, SendMessage
-from aiogram.types import Chat, Message, Update
+from aiogram.exceptions import TelegramNetworkError
+from aiogram.methods import EditMessageText, GetUserProfilePhotos, SendMessage
+from aiogram.types import Chat, Message, PhotoSize, Update, UserProfilePhotos
+from PIL import Image
 
 from bot.navigation import track_sent_messages
 from database import db
@@ -17,6 +20,7 @@ from database.access import redeem_challenge, set_admission
 from database.migrations import migrate
 from services.organization import save_structure, update_employee
 from run_bot import create_dispatcher
+from services.avatars import store_photo, thumbnail
 from services.checklists import list_checklists, write_checklist
 from services.comments import write_comment
 
@@ -68,6 +72,7 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.bot.session.close)
         self.update_id = 1
         self.message_id = 0
+        self.profile_photos = UserProfilePhotos(total_count=0, photos=[])
 
         async def request(bot, method, timeout=None):
             if isinstance(method, SendMessage):
@@ -76,6 +81,8 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
                     message_id=self.message_id, date=datetime.now(timezone.utc),
                     chat=Chat(id=method.chat_id, type="private"), text=method.text,
                 )
+            if isinstance(method, GetUserProfilePhotos):
+                return self.profile_photos
             return True
 
         self.request = self.enterContext(patch.object(self.bot.session, "make_request", AsyncMock(side_effect=request)))
@@ -173,6 +180,38 @@ class RegistrationBotTests(IsolatedAsyncioTestCase):
         self.assertIn("Доступ отключён", (await self.feed(501, text="/web"))[0].text)
         self.assertTrue((await self.feed(501, callback="menu:list"))[0].show_alert)
         self.assertEqual(db.get_user_by_id(outsider)["admission_status"], "active")
+
+    async def test_login_imports_and_refreshes_only_the_telegram_photo(self):
+        uid = db.get_or_create_user(501, "tester501")["id"]
+        set_admission(501, "active")
+        self.profile_photos = UserProfilePhotos(total_count=1, photos=[[
+            PhotoSize(file_id="remote-file", file_unique_id="v1", width=320, height=320, file_size=4096),
+        ]])
+        image = BytesIO()
+        Image.new("RGB", (320, 320), "blue").save(image, "JPEG")
+        image.seek(0)
+        store_photo(uid, "upload", thumbnail(image))
+
+        async def download(file, *, destination, timeout):
+            destination.write(image.getvalue())
+            destination.seek(0)
+
+        with patch.object(self.bot, "download", side_effect=download) as fetch:
+            self.assertIn("Войти в веб-панель", (await self.feed(501, text="/web"))[0].text)
+            await self.feed(501, callback="menu:web")
+            fetch.assert_awaited_once()
+        with closing(db.get_connection()) as conn:
+            self.assertEqual(list(map(tuple, conn.execute("SELECT source, remote_id FROM profile_photos ORDER BY source"))),
+                             [("telegram", "v1"), ("upload", "")])
+
+        with patch.object(self.bot, "get_user_profile_photos", side_effect=TelegramNetworkError(GetUserProfilePhotos(user_id=501), "test")):
+            self.assertIn("Войти в веб-панель", (await self.feed(501, text="/web"))[0].text)
+        with closing(db.get_connection()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM profile_photos").fetchone()[0], 2)
+        self.profile_photos = UserProfilePhotos(total_count=0, photos=[])
+        await self.feed(501, text="/web")
+        with closing(db.get_connection()) as conn:
+            self.assertEqual(conn.execute("SELECT source FROM profile_photos").fetchone()[0], "upload")
 
     async def test_comment_read_reply_and_revocation_in_telegram(self):
         owner = db.get_or_create_user(511, "tester511")["id"]

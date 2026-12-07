@@ -12,7 +12,7 @@ from pathlib import Path
 from services.events import record_audit, record_task_event
 from services.deadlines import deadline_status, work_now
 from services.effort import EFFORT_FIELDS, WORK_KINDS, estimate_plan, reassign_plan, save_estimates
-from services.permissions import BOARD_EDIT, BOARD_READ, TASK_ASSIGNED, TASK_COLLAB, TASK_READ, TASK_TRANSITION, UNREAD_COMMENTS, organization_role
+from services.permissions import BOARD_EDIT, BOARD_READ, COMMENT_COUNT, TASK_ASSIGNED, TASK_ASSIGNED_BY, TASK_COLLAB, TASK_READ, TASK_TRANSITION, UNREAD_COMMENTS, organization_role
 from services.notifications import TASK_FROM, TASK_SCOPE, enqueue
 
 DB_PATH = os.getenv("TASKIFY_DB_PATH") or os.path.join(os.path.dirname(__file__), "taskify.db")
@@ -866,11 +866,15 @@ def add_task(
 
 
 PARENT_READ = TASK_READ.replace("t.", "p.").replace("scoped_board.", "parent_board.")
-TASK_PROGRESS_FIELDS = ("comment_count", "checklist_total", "checklist_done", "subtask_total", "subtask_done")
+TASK_PROGRESS_FIELDS = ("comment_count", "attachment_count", "checklist_total", "checklist_done", "subtask_total", "subtask_done")
 CHILD_READ = TASK_READ.replace("t.", "child.")
 CHILD_EFFORT = f"child.parent_task_id=t.id AND child.archived_at IS NULL AND {CHILD_READ}"
 SCOPED_TASKS = f"""SELECT t.*, {UNREAD_COMMENTS} AS unread_comments, {TASK_COLLAB} AS can_comment, c.name AS col_name, c.is_done, scoped_board.name AS board_name,
                    c.key AS col_key, project.name AS project_name, department.name AS department_name,
+                    unixepoch(COALESCE((SELECT event.created_at FROM task_events event
+                        WHERE event.task_id=t.id AND event.event_type IN ('task.moved', 'task.restored')
+                          AND json_extract(event.payload_json, '$.changes.column.new.id')=t.column_id
+                        ORDER BY event.id DESC LIMIT 1), t.created_at)) AS column_entered_at,
                     effort.planned_minutes, effort.estimate_state,
                     (SELECT COALESCE(SUM(e.duration_minutes),0) FROM time_entries e WHERE e.task_id=t.id AND e.deleted_at IS NULL) AS fact_minutes,
                     (SELECT SUM(minutes) FROM (SELECT effort.planned_minutes AS minutes UNION ALL SELECT ce.planned_minutes
@@ -881,7 +885,8 @@ SCOPED_TASKS = f"""SELECT t.*, {UNREAD_COMMENTS} AS unread_comments, {TASK_COLLA
                     (t.archived_at IS NULL AND scoped_board.archived_at IS NULL AND ({BOARD_EDIT} OR actor.id IN (t.user_id,t.setter_id)
                         OR department.lead_id=actor.id OR EXISTS (SELECT 1 FROM organization_members m
                           WHERE m.org_id=1 AND m.user_id=actor.id AND m.role='director' AND t.department_id IS NOT NULL))) AS can_plan,
-                   (SELECT COUNT(*) FROM comments cm WHERE cm.task_id=t.id AND cm.deleted_at IS NULL) AS comment_count,
+                     {COMMENT_COUNT} AS comment_count,
+                    (SELECT COUNT(*) FROM attachments a WHERE a.task_id=t.id AND a.comment_id IS NULL AND a.draft_until IS NULL AND a.status='ready') AS attachment_count,
                    (SELECT COUNT(*) FROM checklists l JOIN checklist_items i ON i.checklist_id=l.id WHERE l.task_id=t.id) AS checklist_total,
                    (SELECT COUNT(*) FROM checklists l JOIN checklist_items i ON i.checklist_id=l.id WHERE l.task_id=t.id AND i.completed_at IS NOT NULL) AS checklist_done,
                    (SELECT COUNT(*) FROM tasks child WHERE child.parent_task_id=t.id AND child.archived_at IS NULL AND {CHILD_READ}) AS subtask_total,
@@ -960,9 +965,9 @@ TASK_SORTS = {"id": "t.id DESC", "created": "t.created_at IS NULL, t.created_at 
 def list_tasks(user_id, *, scope, board_id=None, department_id=None, status=None, cursor=None, limit=50,
                archived=False, query="", sort="id", offset=0, column_id=None, project_id=None,
                assignee_id=None, setter_id=None, tag_id=None, priority=None, due=None, due_from=None, due_to=None,
-                unassigned=False, subtasks=True, assigned_to_me=False, created_by_me=False, estimate_state=None, now=None, counted=False):
+               unassigned=False, subtasks=True, assigned_to_me=False, created_by_me=False, estimate_state=None, now=None, counted=False, open_first=False):
     filters = {"mine": TASK_ASSIGNED, "created": "t.user_id = actor.id",
-               "assigned_by": "t.setter_id = actor.id AND EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id = t.id AND a.user_id != actor.id)",
+                "assigned_by": TASK_ASSIGNED_BY,
                "board": BOARD_READ, "all": "1"}
     conditions = [filters[scope], "t.archived_at IS NOT NULL" if archived else "t.archived_at IS NULL"]
     values = [user_id]
@@ -1023,7 +1028,8 @@ def list_tasks(user_id, *, scope, board_id=None, department_id=None, status=None
         if cursor is not None:
             sql += " AND t.id < ?"
             values.append(cursor)
-        ids = [row[0] for row in conn.execute("SELECT t.id " + sql + f" ORDER BY {TASK_SORTS[sort]} LIMIT ? OFFSET ?",
+        order = ("COALESCE(c.is_done,0), " if open_first else "") + TASK_SORTS[sort]
+        ids = [row[0] for row in conn.execute("SELECT t.id " + sql + f" ORDER BY {order} LIMIT ? OFFSET ?",
                                              (*values, -1 if limit is None else limit + 1, offset))]
         more = limit is not None and len(ids) > limit
         ids = ids[:limit]
@@ -1174,7 +1180,7 @@ def update_task(task_id: int, user_id: int, fields: dict, *, version, tag_ids=No
             conn.execute(f"UPDATE tasks SET {set_clause} WHERE id = ?", (*updates.values(), task_id))
         if tag_ids is not None:
             _set_task_tags(conn, task_id, tag_ids)
-        row = conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, task_id)).fetchone()
+        row = dict(conn.execute(SCOPED_TASKS + " AND t.id = ?", (user_id, task_id)).fetchone())
         if updates or tag_ids is not None or assignments_changed:
             changes = {key: {"old": original[key], "new": row[key]} for key in updates if key not in ("column_id", "deadline_revision")}
             changes.update(plan_changes)
@@ -1188,9 +1194,11 @@ def update_task(task_id: int, user_id: int, fields: dict, *, version, tag_ids=No
                 if original["assignee_id"] != row["assignee_id"]:
                     changes["assignee_id"] = {"old": original["assignee_id"], "new": row["assignee_id"]}
             kind = {"archive": "archived", "restore": "restored", "move": "moved", "move_board": "moved", "advance": "moved"}.get(action)
-            record_task_event(conn, task_id, user_id, source_kind, "task." + (kind or ("moved" if "column_id" in updates else "updated")),
-                              row["version"], changes, context={"is_subtask": bool(row["is_subtask"])})
-    return _attach_tags_to_tasks([dict(row)], connection=connection)[0], original["assignee_id"]
+            event_id = record_task_event(conn, task_id, user_id, source_kind, "task." + (kind or ("moved" if "column_id" in updates else "updated")),
+                                         row["version"], changes, context={"is_subtask": bool(row["is_subtask"])})
+            if "column" in changes:
+                row["column_entered_at"] = conn.execute("SELECT unixepoch(created_at) FROM task_events WHERE id=?", (event_id,)).fetchone()[0]
+    return _attach_tags_to_tasks([row], connection=connection)[0], original["assignee_id"]
 
 
 def task_board_operation(task_id, user_id, action, *, board_id, column_id, version, options, signing_key, confirmation=None, request_key=None):

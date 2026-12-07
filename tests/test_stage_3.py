@@ -91,6 +91,31 @@ class StageThreeTests(TestCase):
         self.assertIn('<span class="column-count badge">1</span>', filtered)
         self.assertNotIn('data-next-task', filtered)
 
+    def test_workspace_first_visit_does_not_create_board(self):
+        for _ in range(2):
+            page = self.reader.get("/")
+            self.assertIn("data-first-board", page.get_data(as_text=True))
+            self.assertEqual(db.get_boards(self.worker), [])
+        result = self.reader.post("/api/boards", json={"name": "Первая доска"})
+        self.assertEqual(result.status_code, 201)
+        self.assertEqual([board["name"] for board in db.get_boards(self.worker)], ["Первая доска"])
+
+    def test_workspace_search_and_personal_deadline_groups(self):
+        db.add_board_member(self.board, user_id=self.worker, role="viewer")
+        task = db.add_task(self.owner, self.board, self.todo, "Доступная", assignee_id=self.worker, deadline="2001-01-01")["id"]
+        db.add_task(self.owner, self.board, self.todo, "Без даты", assignee_id=self.worker)
+        hidden = db.add_task(self.owner, self.target, self.destination, "Закрытая", assignee_id=self.owner)["id"]
+        tasks = "/api/workspace/search"
+        self.assertEqual(self.reader.get(tasks, query_string={"q": f"ckko-{task}"}).json["tasks"][0]["url"], f"/tasks/{task}")
+        self.assertEqual(self.reader.get(tasks, query_string={"q": f"ckko-{hidden}"}).json["tasks"], [])
+        self.assertEqual(self.reader.get(tasks, query_string={"q": "Целевая"}).json["boards"], [])
+        self.assertEqual(self.reader.get(tasks, query_string={"q": "owner", "board_id": self.target}).json["people"], [])
+        self.assertEqual(self.reader.get(tasks, query_string={"q": "WORKER"}).json["people"][0]["url"], f"/tasks?assignee_id={self.worker}")
+        page = self.reader.get("/my-tasks").get_data(as_text=True)
+        self.assertRegex(page, r'<th[^>]+scope="rowgroup">Просрочено <small>1</small>')
+        self.assertRegex(page, r'<th[^>]+scope="rowgroup">Без срока <small>1</small>')
+        self.assertNotIn(f"/tasks/{hidden}", page)
+
     def test_stable_setter_dates_markdown_and_protected_link(self):
         for recipient in (self.worker, self.other):
             db.add_board_member(self.board, user_id=recipient, role="viewer")
@@ -126,12 +151,42 @@ class StageThreeTests(TestCase):
         task = db.add_task(self.owner, self.board, None, "Synthetic task")["id"]
         with self.client.session_transaction() as session:
             session["lang"] = "en"
-        for path, markers in (("/assigned-by-me", ["Assigned by me", "More filters and sorting", "No tasks match"]),
-                              (f"/?board_id={self.board}", ["Search board", "Task actions", "In a week", "Planned start"]),
+        for path, markers in (("/assigned-by-me", ["Assigned by me", "More filters and sorting", "No tasks in this section yet"]),
+                              (f"/?board_id={self.board}", ["Search board", "Task actions", "In a week", "Planned start", 'href="/notifications" title="Notifications"']),
                               (f"/tasks/{task}", ["No deadline", "Duplicate", "Copy link", "Destination board"])):
             html = self.client.get(path).get_data(as_text=True)
             for marker in ['<html lang="en">', *markers]:
                 self.assertIn(marker, html)
+
+    def test_embedded_card_uses_existing_status_rights_and_conflict_rules(self):
+        db.add_board_member(self.board, user_id=self.worker, role="viewer")
+        task = db.add_task(self.owner, self.board, self.todo, "Доступная задача", assignee_id=self.worker)
+        task_id = task["id"]
+        private_id = db.add_task(self.owner, self.target, self.destination, "Закрытая задача")["id"]
+        path = f"/tasks/{task_id}"
+        page = self.reader.get(path + "?panel=1")
+        self.assertEqual(page.headers["X-Frame-Options"], "SAMEORIGIN")
+        self.assertEqual(page.headers["Cache-Control"], "no-store")
+        html = page.get_data(as_text=True)
+        self.assertIn('data-inline="status" data-method="advance"', html)
+        self.assertNotIn('data-inline="priority"', html)
+        self.assertNotIn('class="task-navigation"', html.split('class="task-page"')[0])
+        self.assertEqual(self.reader.get(f"/tasks/{private_id}?panel=1").status_code, 404)
+        base = f"/api/tasks/{task_id}"
+        self.assertEqual(self.reader.post(base + "/move", json={"column_id": self.done, "version": 1}).status_code, 404)
+        self.assertEqual(self.reader.patch(base, json={"priority": "high", "version": 1}).status_code, 404)
+        skip = self.reader.post(base + "/advance", json={"column_id": self.done, "version": 1})
+        self.assertEqual(skip.status_code, 409)
+        self.assertEqual(skip.json["current"]["next_columns"][0]["id"], self.doing)
+        move = self.reader.post(base + "/advance", json={"column_id": self.doing, "version": 1})
+        self.assertEqual(move.status_code, 200)
+        self.assertEqual((move.json["column_id"], move.json["version"]), (self.doing, 2))
+        child = self.client.post(base + "/subtasks", json={"title": "Открытая подзадача", "version": 2}, headers={"Idempotency-Key": "open-child"})
+        self.assertEqual(child.status_code, 201)
+        stale = self.reader.post(base + "/advance", json={"column_id": self.done, "version": 2})
+        self.assertEqual((stale.status_code, stale.json["current"]["version"]), (409, 3))
+        blocked = self.reader.post(base + "/advance", json={"column_id": self.done, "version": 3})
+        self.assertEqual((blocked.status_code, blocked.json["code"]), (409, "open_subtasks"))
 
     def test_duplicate_preview_copies_selected_data_once(self):
         db.add_board_member(self.board, user_id=self.worker)

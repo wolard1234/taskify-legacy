@@ -1,3 +1,17 @@
+const employeeSearch = document.querySelector('[data-employee-search]');
+employeeSearch?.addEventListener('input', () => {
+  const query = employeeSearch.value.trim().toLocaleLowerCase();
+  const section = employeeSearch.closest('section');
+  const rows = [...section.querySelectorAll('[data-employee-row]')];
+  const status = section.querySelector('[data-employee-matches]');
+  for (const row of rows) row.hidden = !row.dataset.search.toLocaleLowerCase().includes(query);
+  for (const group of section.querySelectorAll(':scope > details:not([data-employee-row])')) {
+    group.open = Boolean(query && group.querySelector('[data-employee-row]:not([hidden])'));
+  }
+  status.hidden = !query;
+  status.textContent = `Найдено: ${rows.filter(row => !row.hidden).length}`;
+});
+
 document.addEventListener('submit', async event => {
   const form = event.target;
   if (!form.dataset.path) return;

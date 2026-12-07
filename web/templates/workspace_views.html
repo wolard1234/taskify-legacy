@@ -1,0 +1,5 @@
+{% from 'workspace_icons.html' import icon %}
+<nav class="workspace-views task-navigation" aria-label="{{ tr('Виды доски', 'Board views') }}">
+  <a href="{{ workspace_view_url('board', nav_board.id) }}"{% if request.endpoint == 'board' %} aria-current="page"{% endif %}>{{ icon('board') }} {{ tr('Канбан', 'Board') }}</a>
+  <a href="{{ workspace_view_url('tasks_page', nav_board.id) }}"{% if request.endpoint == 'tasks_page' %} aria-current="page"{% endif %}>{{ icon('list') }} {{ tr('Список', 'List') }}</a>
+</nav>

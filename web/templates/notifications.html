@@ -1,33 +1,30 @@
-<!doctype html>
-<html lang="ru">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="csrf-token" content="{{ session.csrf }}">
-  <meta name="actor-id" content="{{ g.user.id }}">
-  <title>Уведомления — ЦККО</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+{% extends 'workspace.html' %}
+{% block title %}{{ tr('Уведомления', 'Notifications') }} — ЦККО{% endblock %}
+{% block head %}
   <script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/notifications.js') }}"></script>
-</head>
-<body class="organization-page">
-  <main>
-    <a class="btn-ghost" href="{{ url_for('board') }}">← К доскам</a>
-    <section class="task-page">
-      <h1>Уведомления в Telegram</h1>
+{% endblock %}
+{% block content %}
+  <main id="workspace-content" class="settings-page" tabindex="-1">
+      <h1>{{ tr('Уведомления в Telegram', 'Telegram notifications') }}</h1>
+      <p>{{ tr('Выберите события, о которых бот будет сообщать в Telegram.', 'Choose which events the bot sends to Telegram.') }}</p>
       <form id="notification-preferences">
+        {% set en = {'mention': 'Mentions', 'assignment': 'Assignments', 'comment': 'Comments and replies', 'attachment': 'Attachments', 'status': 'Statuses and archive', 'deadline': 'Deadlines', 'digest': 'Digest', 'overrun': 'Estimate exceeded', 'overload': 'Team overload', 'team_digest': 'Daily team digest', 'weekly_digest': 'Weekly team digest'} %}
         <fieldset>
-          <legend>События</legend>
-          {% for name, label in categories.items() %}<p><label><input type="checkbox" name="{{ name }}" {% if settings.enabled[name] %}checked{% endif %}> {{ label }}</label></p>{% endfor %}
+          <legend>{{ tr('События', 'Events') }}</legend>
+          {% for name, label in categories.items() %}<label><input type="checkbox" name="{{ name }}" {% if settings.enabled[name] %}checked{% endif %}> {{ tr(label, en[name]) }}</label>{% endfor %}
         </fieldset>
-        <p><label>Часовой пояс <input class="form-input" name="timezone" maxlength="100" required value="{{ settings.timezone }}" placeholder="Europe/Moscow"></label></p>
-        <p>Тихие часы: оставьте оба поля пустыми, чтобы отключить.</p>
-        <p><label>С <input class="form-input" type="time" name="quiet_start" value="{{ settings.quiet_start or '' }}"></label>
-           <label>До <input class="form-input" type="time" name="quiet_end" value="{{ settings.quiet_end or '' }}"></label></p>
-        <button type="submit" class="btn-ghost">Сохранить</button>
-        <p role="status"></p>
+        <label class="settings-wide">{{ tr('Часовой пояс', 'Time zone') }} <input class="form-input" name="timezone" maxlength="100" required value="{{ settings.timezone }}" placeholder="Europe/Moscow"></label>
+        <fieldset>
+          <legend>{{ tr('Тихие часы', 'Quiet hours') }}</legend>
+          <small>{{ tr('Оставьте оба поля пустыми, чтобы отключить.', 'Leave both fields empty to turn off quiet hours.') }}</small>
+          <div class="form-row-2">
+            <label>{{ tr('С', 'From') }} <input class="form-input" type="time" name="quiet_start" value="{{ settings.quiet_start or '' }}"></label>
+            <label>{{ tr('До', 'To') }} <input class="form-input" type="time" name="quiet_end" value="{{ settings.quiet_end or '' }}"></label>
+          </div>
+        </fieldset>
+        <button type="submit" class="btn-primary">{{ tr('Сохранить', 'Save') }}</button>
+        <p class="form-status" role="status"></p>
       </form>
-    </section>
   </main>
-</body>
-</html>
+{% endblock %}

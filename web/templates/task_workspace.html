@@ -1,0 +1,13 @@
+{% from 'workspace_icons.html' import icon %}
+<aside id="task-workspace" aria-labelledby="workspace-title" hidden>
+  <header>
+    <strong id="workspace-title" tabindex="-1">{{ tr('Карточка задачи', 'Task details') }}</strong>
+    <a class="global-icon workspace-open-tab" data-workspace-link target="_blank" rel="noopener" aria-label="{{ tr('Открыть в новой вкладке', 'Open in new tab') }}" title="{{ tr('Открыть в новой вкладке', 'Open in new tab') }}">{{ icon('external') }}</a>
+    <button type="button" class="btn-ghost" data-workspace-expand aria-pressed="false">{{ tr('На весь экран', 'Full screen') }}</button>
+    <button type="button" class="btn-ghost" data-workspace-close>{{ tr('← Назад', '← Back') }}</button>
+  </header>
+  <p data-workspace-loading role="status">{{ tr('Загрузка карточки…', 'Loading task…') }}</p>
+  <button type="button" class="btn-ghost workspace-retry" data-workspace-retry hidden>{{ tr('Повторить загрузку', 'Retry loading') }}</button>
+</aside>
+<button type="button" class="btn-primary workspace-refresh" data-workspace-refresh hidden>{{ tr('Обновить данные', 'Refresh data') }}</button>
+<script defer src="{{ url_for('static', filename='js/task_workspace.js') }}"></script>

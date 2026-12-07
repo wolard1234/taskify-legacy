@@ -1,0 +1,37 @@
+{% extends 'workspace.html' %}
+{% from 'avatar.html' import avatar_view %}
+{% block title %}{{ tr('Профиль', 'Profile') }} — ЦККО{% endblock %}
+{% block body_class %}profile-page{% endblock %}
+{% block content %}
+<main id="workspace-content" tabindex="-1">
+  <h1>{{ tr('Профиль', 'Profile') }}</h1>
+  <section class="photo-settings" aria-labelledby="photo-heading">
+    <h2 id="photo-heading">{{ tr('Фото профиля', 'Profile photo') }}</h2>
+    <div class="photo-current">
+      {{ avatar_view(own_avatar, 'profile-preview') }}
+      <div>
+        <strong>{{ profile_name }}</strong>
+        <p>{{ tr('Своё фото', 'Custom photo') if 'upload' in sources else tr('Фото из Telegram', 'Telegram photo') if 'telegram' in sources else tr('Вместо фото — инициалы', 'Showing initials') }}</p>
+      </div>
+    </div>
+    <form method="post" enctype="multipart/form-data" action="{{ url_for('profile_page') }}">
+      <input type="hidden" name="csrf" value="{{ session.csrf }}">
+      <input type="hidden" name="action" value="upload">
+      <label class="form-label" for="profile-photo">{{ tr('Своё фото', 'Custom photo') }}</label>
+      <input class="form-input photo-input" type="file" name="photo" id="profile-photo" accept="image/jpeg,image/png,image/webp" required
+        aria-describedby="photo-help{% if error %} photo-error{% endif %}"{% if error %} aria-invalid="true"{% endif %}>
+      <p class="photo-help" id="photo-help">{{ tr('JPG, PNG или WebP до 5 МБ. Фото обрежется по центру.', 'JPG, PNG or WebP up to 5 MB. Photos are cropped from the centre.') }}</p>
+      {% if error %}<p class="photo-error" id="photo-error" role="alert">{{ error }}</p>{% endif %}
+      <button type="submit" class="btn-primary">{{ tr('Сохранить фото', 'Save photo') }}</button>
+    </form>
+    {% if 'upload' in sources %}
+    <form method="post" action="{{ url_for('profile_page') }}">
+      <input type="hidden" name="csrf" value="{{ session.csrf }}">
+      <button class="btn-ghost" type="submit" name="action" value="reset">{{ tr('Вернуть фото Telegram', 'Use Telegram photo') if 'telegram' in sources else tr('Удалить своё фото', 'Remove custom photo') }}</button>
+    </form>
+    {% endif %}
+    {% for message in get_flashed_messages() %}<p class="photo-notice" role="status">{{ message }}</p>{% endfor %}
+    <p class="photo-help photo-sync">{{ tr('Фото из Telegram обновляется, когда ты запрашиваешь ссылку на вход у бота. Своё фото при этом не меняется.', 'Your Telegram photo updates when you request a sign-in link from the bot. Your custom photo stays in place.') }}</p>
+  </section>
+</main>
+{% endblock %}

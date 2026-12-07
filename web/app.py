@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from flask import (
-    Flask, Request, render_template, request, redirect,
+    Flask, Request, Response, flash, render_template, request, redirect,
     url_for, session, jsonify, g, send_file,
 )
 from werkzeug.exceptions import RequestEntityTooLarge
@@ -25,7 +25,6 @@ from database.db import (
     get_connection,
     # boards
     get_boards, get_board, add_board, update_board, archive_board,
-    get_or_create_default_board,
     # sharing
     get_board_members, add_board_member, remove_board_member,
     get_boards_shared_with_user, user_can_edit_board,
@@ -43,6 +42,7 @@ from database.access import redeem_challenge, resolve_session, revoke_session
 from database.migrations import require_schema
 from services.attachments import (MAX_BYTES, MAX_ITEMS, access_attachment, add_attachments, list_attachments,
                                   save_attachments, stage_attachments, upload_slot)
+from services.avatars import MAX_PHOTO_BYTES, store_photo, thumbnail
 from services.checklists import add_initial_checklists, checklist_text, list_checklists, write_checklist
 from services.comments import list_comments, mark_comments_read, mention_candidates, write_comment
 from services.deadlines import DUE_LABELS, WORK_TZ, deadline_end, work_now
@@ -51,7 +51,7 @@ from services.effort import EFFORT_FIELDS, WORK_KINDS, change_plan, minutes_labe
 from services.reports import week_bounds, workload
 from web.description import render_description
 from services.notifications import CATEGORIES, TASK_FROM, TASK_SCOPE, preferences
-from services.permissions import TASK_COLLAB, TASK_READ
+from services.permissions import TASK_ASSIGNED, TASK_ASSIGNED_BY, TASK_COLLAB, TASK_READ
 from services.organization import (
     legacy_mapping, audit_events,
     admin_directory, department_reports, employee_scope, project_members, save_structure, set_board_scope, update_employee,
@@ -61,8 +61,11 @@ from settings import web_origin
 class UploadRequest(Request):
     @property
     def max_content_length(self):
-        if self.endpoint in ("api_add_attachments", "api_add_task") and self.mimetype == "multipart/form-data":
-            return MAX_BYTES * MAX_ITEMS + 1024 * 1024
+        if self.mimetype == "multipart/form-data":
+            if self.endpoint in ("api_add_attachments", "api_add_task"):
+                return MAX_BYTES * MAX_ITEMS + 1024 * 1024
+            if self.endpoint == "profile_page":
+                return MAX_PHOTO_BYTES + 64 * 1024
         return super().max_content_length
 
 
@@ -163,9 +166,66 @@ def _valid_csrf():
 
 
 def _next_path(value):
-    return value if value in ("/admin", "/archive", "/notifications") or re.fullmatch(
+    return value if value in ("/admin", "/archive", "/notifications", "/profile") or re.fullmatch(
         r"/\?board_id=[1-9][0-9]{0,18}(?:&subtasks=0)?|/tasks/[1-9][0-9]{0,18}(?:\?section=(?:attachments|comments|subtasks|checklists))?"
         r"|/analytics\?scope=team&from=[0-9]{4}-[0-9]{2}-[0-9]{2}&to=[0-9]{4}-[0-9]{2}-[0-9]{2}", value) else "/"
+
+
+def render_profile(error="", status=200):
+    with closing(get_connection()) as conn:
+        sources = {row[0] for row in conn.execute("SELECT source FROM profile_photos WHERE user_id=?", (g.user["id"],))}
+    return render_template("profile.html", sources=sources, error=error), status
+
+
+@app.route("/profile", methods=["GET", "POST"])
+@login_required
+def profile_page():
+    if request.method == "GET":
+        return render_profile()
+    action = request.form.get("action")
+    if action == "reset":
+        content = None
+    elif action == "upload" and (file := request.files.get("photo")):
+        try:
+            content = thumbnail(file.stream)
+        except OverflowError as exc:
+            raise RequestEntityTooLarge from exc
+        except ValueError:
+            return render_profile(tr("Не удалось открыть фото. Выберите JPG, PNG или WebP без анимации.",
+                                     "Could not open the photo. Choose a JPG, PNG or WebP without animation."), 400)
+    else:
+        return render_profile(tr("Выберите файл с фото.", "Choose a photo file."), 400)
+    try:
+        store_photo(g.user["id"], "upload", content)
+    except DatabaseError:
+        app.logger.warning("profile_photo status=failed source=upload")
+        return render_profile(tr("Не удалось сохранить фото. Попробуйте ещё раз.", "Could not save the photo. Try again."), 503)
+    flash(tr("Фото профиля обновлено.", "Profile photo updated."))
+    return redirect(url_for("profile_page"), code=303)
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def upload_too_large(error):
+    if request.endpoint == "profile_page" and g.get("user"):
+        return render_profile(tr("Фото должно быть не больше 5 МБ.", "The photo must be 5 MB or less."), 413)
+    return error
+
+
+@app.get("/api/avatars/<int:user_id>")
+@login_required
+def user_avatar(user_id):
+    if not 0 < user_id < 2**63:
+        return "", 404
+    actor = g.user["id"]
+    with closing(get_connection()) as conn:
+        row = conn.execute(f"""SELECT photo.content FROM profile_photos photo JOIN users u ON u.id=photo.user_id
+            WHERE photo.user_id=? AND u.admission_status='active' AND (photo.user_id=? OR EXISTS (
+                SELECT 1 {TASK_FROM} JOIN task_assignees a ON a.task_id=t.id
+                WHERE a.user_id=photo.user_id AND {TASK_READ}
+            )) ORDER BY photo.source = 'upload' DESC LIMIT 1""", (user_id, actor, actor)).fetchone()
+    if not row:
+        return "", 404
+    return Response(row[0], mimetype="image/jpeg", headers={"X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/notifications")
@@ -435,6 +495,89 @@ def api_board_scope(board_id):
         return jsonify(error=str(error)), 400
     return jsonify(ok=True)
 
+@app.template_global()
+def workspace_navigation(active_board_id=None, boards=None):
+    user_id = g.user["id"]
+    if boards is None:
+        boards = get_boards(user_id) + get_boards_shared_with_user(user_id)
+    projects, departments, shared, personal = {}, {}, [], []
+    board_ids = json.dumps([board["id"] for board in boards])
+    with closing(get_connection()) as conn:
+        projects.update((row["id"], {"name": row["name"], "boards": []}) for row in conn.execute("""SELECT id, name FROM projects p
+            WHERE archived_at IS NULL AND (owner_id = ? OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = ?)
+              OR id IN (SELECT project_id FROM boards WHERE id IN (SELECT value FROM json_each(?)))) ORDER BY name, id""",
+            (user_id, user_id, board_ids)))
+        by_route = {}
+        for row in conn.execute("""SELECT id, name, routing_board_id FROM departments WHERE id IN
+            (SELECT department_id FROM boards WHERE id IN (SELECT value FROM json_each(?))
+             UNION SELECT department_id FROM department_members WHERE user_id = ?)
+            OR routing_board_id IN (SELECT value FROM json_each(?)) ORDER BY name, id""", (board_ids, user_id, board_ids)):
+            departments[row["id"]] = {"name": row["name"], "boards": []}
+            by_route[row["routing_board_id"]] = row["id"]
+        counts = dict(conn.execute(f"""SELECT COUNT(CASE WHEN {TASK_ASSIGNED} THEN 1 END) AS mine,
+            COUNT(CASE WHEN {TASK_ASSIGNED_BY} THEN 1 END) AS assigned
+            {TASK_FROM} WHERE {TASK_READ} AND t.archived_at IS NULL AND COALESCE(c.is_done, 0) = 0
+            AND ({TASK_ASSIGNED} OR ({TASK_ASSIGNED_BY}))""", (user_id,)).fetchone())
+    for board in boards:
+        project = projects.get(board["project_id"])
+        department = departments.get(board["department_id"] or by_route.get(board["id"]))
+        target = project or department
+        if target is not None:
+            target["boards"].append(board)
+        else:
+            (personal if board["user_id"] == user_id else shared).append(board)
+    if active_board_id not in {board["id"] for board in boards}:
+        active_board_id = None
+    editable = [board["id"] for board in boards if board.get("role", "editor") == "editor"]
+    current = active_board_id or session.get("active_board_id")
+    return {"projects": projects, "departments": departments, "shared": shared, "personal": personal,
+            "counts": counts, "role": employee_scope(user_id), "active_id": active_board_id,
+            "edit_board": current if current in editable else next(iter(editable), None)}
+
+
+@app.get("/api/workspace/search")
+@login_required
+def workspace_search():
+    query = request.args.get("q", "").strip()
+    if not 0 < len(query) <= 120:
+        return jsonify(error="Invalid query"), 400
+    user_id = g.user["id"]
+    needle = query.casefold()
+    tasks, _ = list_tasks(user_id, scope="all", query=query, limit=8)
+    boards = get_boards(user_id) + get_boards_shared_with_user(user_id)
+    directory = sorted(boards, key=lambda board: (board["name"].casefold(), board["id"]))
+    with closing(get_connection()) as conn:
+        project_ids = json.dumps([board["project_id"] for board in boards if board["project_id"] is not None])
+        conn.create_function("casefold", 1, str.casefold, deterministic=True)
+        projects = conn.execute("""SELECT id, name FROM projects p WHERE archived_at IS NULL AND instr(casefold(name), ?) > 0
+            AND (owner_id = ? OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id=p.id AND pm.user_id=?)
+                 OR id IN (SELECT value FROM json_each(?))) ORDER BY name,id LIMIT 6""", (needle, user_id, user_id, project_ids)).fetchall()
+        people = dict(conn.execute(f"""WITH visible_people AS (SELECT DISTINCT u.id, COALESCE(NULLIF(u.full_name,''), NULLIF(u.username,''), '#' || u.id) AS name
+            {TASK_FROM} JOIN task_assignees a ON a.task_id=t.id JOIN users u ON u.id=a.user_id
+            WHERE {TASK_READ} AND t.archived_at IS NULL AND u.admission_status='active')
+            SELECT id,name FROM visible_people WHERE instr(casefold(name),?)>0 OR '#' || id=?
+            ORDER BY casefold(name),id LIMIT 6""", (user_id, needle, needle)))
+    board_id = request.args.get("board_id", type=int)
+    if any(board["id"] == board_id and board.get("role", "editor") == "editor" for board in boards):
+        for person_id, name in get_board_assignees(board_id).items():
+            if needle in name.casefold() or needle == f"#{person_id}":
+                people.setdefault(person_id, name)
+    return jsonify(
+        tasks=[{"label": task["title"], "detail": f"CKKO-{task['id']}", "url": url_for("task_page", task_id=task["id"])} for task in tasks],
+        boards=[{"label": board["name"], "url": url_for("board", board_id=board["id"])} for board in directory if needle in board["name"].casefold()][:6],
+        projects=[{"label": row["name"], "url": url_for("tasks_page", project_id=row["id"])} for row in projects],
+        people=[{"label": name, "url": url_for("tasks_page", assignee_id=person_id)}
+                for person_id, name in sorted(people.items(), key=lambda item: (item[1].casefold(), item[0]))[:6]],
+    )
+
+
+@app.template_global()
+def workspace_view_url(endpoint, board_id):
+    keep = {"q", "status", "priority", "due", "due_from", "due_to", "column_id", "department_id", "project_id", "assignee_id",
+            "setter_id", "tag_id", "sort", "subtasks", "assigned_to_me", "created_by_me", "unassigned", "estimate_state"}
+    return url_for(endpoint, board_id=board_id, **{key: value for key, value in request.args.items() if key in keep})
+
+
 @app.route("/")
 @login_required
 def board():
@@ -452,11 +595,9 @@ def board():
         return "Board not found", 404
 
     if not all_boards:
-        active_board = get_or_create_default_board(user["id"])
-        boards = get_boards(user["id"])
-        all_boards = boards
-    else:
-        active_board = next((b for b in all_boards if b["id"] == board_id), all_boards[0])
+        session.pop("active_board_id", None)
+        return render_template("workspace_empty.html", boards=[], shared_boards=[], column_templates=get_column_templates(user["id"], lang))
+    active_board = next((b for b in all_boards if b["id"] == board_id), all_boards[0])
 
     session["active_board_id"] = active_board["id"]
     is_owner = active_board["user_id"] == user["id"]
@@ -488,13 +629,13 @@ def board():
         filter_reset=url_for("board", board_id=active_board["id"]),
         is_owner=is_owner,
         readonly=not user_can_edit_board(active_board["id"], user["id"]),
-        is_admin=employee_scope(user["id"])["role"] == "admin",
         columns=columns_data,
         column_templates=get_column_templates(user["id"], lang),
         tags=tags,
         stats=stats,
         members=members if is_owner else [],
         assignees=assignees,
+        assignee_avatar=assignee_avatar,
         departments=departments,
         lang=lang,
         priority_labels=PRIORITY_LABELS,
@@ -668,6 +809,20 @@ def api_get_columns(board_id):
     return jsonify(get_columns(board_id))
 
 
+@app.get("/api/boards/<int:board_id>/task-fields")
+@login_required
+def api_task_fields(board_id):
+    user_id = g.user["id"]
+    if not 0 < board_id < 2**63 or not user_can_edit_board(board_id, user_id):
+        return jsonify(error="Not found"), 404
+    target = get_board(board_id, user_id)
+    if not target:
+        return jsonify(error="Not found"), 404
+    owner = target["user_id"]
+    return jsonify(columns=get_columns(board_id), assignees=get_board_assignees(board_id),
+                   tags=get_tags(owner), departments=get_departments(owner, user_id))
+
+
 @app.route("/api/boards/<int:board_id>/columns", methods=["POST"])
 @login_required
 def api_add_column(board_id):
@@ -754,9 +909,19 @@ def task_page(task_id):
     user_id = g.user["id"]
     destinations = [candidate for candidate in get_boards(user_id) + get_boards_shared_with_user(user_id)
                     if candidate.get("role", "editor") == "editor"] if task["can_edit"] else []
-    columns = get_columns(task["board_id"]) if task["archived_at"] and task["can_archive"] else []
-    return render_template("task.html", task=task, destinations=destinations, restore_columns=columns, today=work_now().date().isoformat(),
-                           priority_labels=PRIORITY_LABELS)
+    columns = get_columns(task["board_id"]) if task["can_transition"] or task["archived_at"] and task["can_archive"] else []
+    return render_template("task.html", task=task, destinations=destinations,
+                           restore_columns=columns if task["archived_at"] else [],
+                           status_columns=columns if task["can_edit"] and task["can_transition"] else next_task_columns(task, columns),
+                           today=work_now().date().isoformat(), priority_labels=PRIORITY_LABELS,
+                           bot_username=BOT_USERNAME, embedded=request.args.get("panel") == "1"), 200, {"X-Frame-Options": "SAMEORIGIN"}
+
+
+def next_task_columns(task, columns):
+    if not task["can_transition"]:
+        return []
+    index = next((i + 1 for i, column in enumerate(columns) if column["id"] == task["column_id"]), 0)
+    return columns[index:index + 1]
 
 
 @app.get("/api/tasks/<int:task_id>/events")
@@ -770,10 +935,31 @@ def api_task_events(task_id):
     return jsonify(events) if events is not None else (jsonify(error="Not found"), 404)
 
 
+@app.template_global()
+def assignee_avatar(person):
+    # Permute distinct RGB triples, keeping every ring saturated and dark enough on white.
+    sector, tone = divmod((person["user_id"] - 1) * 149567 % (6 * 32**3), 32**3)
+    low, high = 38 + tone % 32, 144 + tone // 32 % 32
+    middle = low + 6 + (tone // 1024) * 2
+    rgb = ((high, middle, low), (middle, high, low), (low, high, middle),
+           (low, middle, high), (middle, low, high), (high, low, middle))[sector]
+    initials = "".join(word[0].upper() for word in person["name"].lstrip("@#").split()[:2]) or "?"
+    if "photo_users" not in g:
+        with closing(get_connection()) as conn:
+            g.photo_users = {row[0] for row in conn.execute("""SELECT DISTINCT p.user_id FROM profile_photos p
+                JOIN users u ON u.id=p.user_id WHERE u.admission_status='active'""")}
+    return {"initials": initials, "color": "#%02x%02x%02x" % rgb,
+            "url": url_for("user_avatar", user_id=person["user_id"]) if person["user_id"] in g.photo_users else None}
+
+
 def task_dto(task):
     return {"number": f"CKKO-{task['id']}", "parent_task_id": task["visible_parent_id"],
+            # Receipts written before the timer store the original creation snapshot.
+            "column_entered_at": task["column_entered_at"] if "column_entered_at" in task else
+            int(datetime.fromisoformat(task["created_at"]).replace(tzinfo=timezone.utc).timestamp()),
+            "assignees": [{**person, "avatar": assignee_avatar(person)} for person in task["assignees"]],
             "description_html": render_description(task["description"]), **{key: task[key] for key in (
-        "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "assignees", "column_id", "col_name", "is_done",
+        "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "column_id", "col_name", "is_done",
         "board_id", "department_id", "project_id", "origin_board_id", "version", "created_at", "updated_at", "planned_start", "completed_at", "archived_at", "deadline_status",
         "can_open_board", "can_edit", "can_transition", "can_archive", "sender_name", "self_assigned", "unread_comments", "is_subtask", "work_kind",
     ) + TASK_PROGRESS_FIELDS + EFFORT_FIELDS}}
@@ -939,20 +1125,38 @@ def api_write_checklist(task_id=None, checklist_id=None, item_id=None, operation
 def archive_page():
     scope, titles = {"archive_page": ("all", ("Архив задач", "Task archive")), "tasks_page": ("all", ("Все доступные задачи", "All accessible tasks")),
                      "my_tasks_page": ("mine", ("Мои задачи", "My tasks")), "assigned_tasks_page": ("assigned_by", ("Поставленные мной", "Assigned by me"))}[request.endpoint]
+    user_id = g.user["id"]
+    board_id = request.args.get("board_id", 0, type=int)
+    listed_board = get_board(board_id, user_id) if request.endpoint == "tasks_page" and 0 < board_id < 2**63 else None
+    personal = scope in ("mine", "assigned_by")
+    grouped = personal and not request.args.get("sort")
     try:
-        filters = task_filters(scope=scope, sort="created", archived=request.endpoint == "archive_page")
+        filters = task_filters(scope="board" if listed_board else scope, sort="position" if listed_board else "deadline" if personal else "created",
+                               archived=request.endpoint == "archive_page")
     except ValueError:
         return tr("Некорректные фильтры. <a href='?'>Сбросить</a>", "Invalid filters. <a href='?'>Reset</a>"), 400
-    user_id = g.user["id"]
-    tasks, total, offset, next_page = list_tasks(user_id, **filters, counted=True)
+    now = work_now()
+    tasks, total, offset, next_page = list_tasks(user_id, **filters, counted=True, now=now, open_first=grouped)
+    groups = {"": tasks}
+    if grouped:
+        groups = {tr("Просрочено", "Overdue"): [], tr("Сегодня", "Today"): [], tr("На этой неделе", "This week"): [],
+                  tr("Позже", "Later"): [], tr("Без срока", "No deadline"): [], tr("Завершено", "Completed"): []}
+        overdue, today, week, later, no_due, done = groups.values()
+        day = now.date().isoformat()
+        week_end = (now.date() + timedelta(days=6 - now.weekday())).isoformat()
+        for task in tasks:
+            due = task["deadline"]
+            bucket = done if task["is_done"] else no_due if not due else overdue if task["deadline_status"] == "overdue" else today if due[:10] == day else week if due[:10] <= week_end else later
+            bucket.append(task)
     link_args = {key: value for key, value in request.args.items() if value and key not in ("offset", "cursor")}
     page_key = "cursor" if filters["sort"] == "id" else "offset"
     previous = url_for(request.endpoint, **link_args, **({page_key: offset - filters["limit"]}
                 if offset > filters["limit"] else {})) if offset or filters.get("cursor") else None
-    return render_template("archive.html", tasks=tasks, title=tr(*titles), archived=filters["archived"],
+    return render_template("archive.html", tasks=tasks, task_groups=groups, personal=personal, title=tr(*titles), archived=filters["archived"], listed_board=listed_board,
                            archived_boards=get_boards(user_id, archived=True) if filters["archived"] else [],
                            previous=previous, following=url_for(request.endpoint, **link_args, **{page_key: next_page}) if next_page else None,
-                           filter_options=task_filter_options(user_id, filters), filter_reset=url_for(request.endpoint),
+                             filter_options=task_filter_options(user_id, filters),
+                             filter_reset=url_for(request.endpoint, **({"board_id": listed_board["id"]} if listed_board else {})),
                             priority_labels=PRIORITY_LABELS, total=total)
 
 
@@ -1256,7 +1460,7 @@ def api_access_attachment(attachment_id, preview=False):
 
 @app.put("/api/tasks/<int:task_id>/assignees", defaults={"action": "assign"})
 @app.route("/api/tasks/<int:task_id>", methods=["PATCH"])
-@app.post("/api/tasks/<int:task_id>/<any(move,archive,restore):action>")
+@app.post("/api/tasks/<int:task_id>/<any(move,advance,archive,restore):action>")
 @app.delete("/api/tasks/<int:task_id>", defaults={"action": "archive"})
 @login_required
 def api_update_task(task_id, action="edit"):
@@ -1284,7 +1488,7 @@ def api_update_task(task_id, action="edit"):
                 "co_assignee_ids": [entry["user_id"] for entry in assignees if entry["role"] == "co"]}
     tag_ids = data.pop("tag_ids", None) if action == "edit" else None
     before_id = data.pop("before_id", None) if action == "move" else None
-    if ((action == "move" and (data.keys() != {"column_id"} or
+    if ((action in ("move", "advance") and (data.keys() != {"column_id"} or
             (before_id is not None and (type(before_id) is not int or not 0 < before_id < 2**63))))
             or (action == "archive" and data) or (action == "restore" and data.keys() - {"column_id"})):
         return jsonify(error="Invalid command"), 400
@@ -1298,11 +1502,16 @@ def api_update_task(task_id, action="edit"):
         current = get_task(task_id, user["id"])
         if current is None:
             return jsonify(error="Not found"), 404
-        return jsonify(error=str(error), current=task_dto(current)), 409
+        latest = task_dto(current)
+        if action == "advance" and current["can_transition"]:
+            latest["next_columns"] = next_task_columns(current, get_columns(current["board_id"]))
+        return jsonify(error=str(error), current=latest), 409
     except ValueError as error:
         return task_validation_error(error)
     if not task:
         return jsonify({"error": "Not found"}), 404
+    if action == "advance":
+        return jsonify(**task_dto(task), next_columns=next_task_columns(task, get_columns(task["board_id"])))
     return jsonify(assignees=task["assignees"], version=task["version"]) if action == "assign" else jsonify(task_dto(task))
 
 
@@ -1379,7 +1588,9 @@ def analytics(report=None):
                                        "weeks": [{"start": w["start"], "capacity_minutes": w["capacity_minutes"]} for w in e["weeks"]]} for e in data["employees"]]})
     if report:
         return jsonify(data)
-    return render_template("reports.html", data=data, filters=filters, is_analytics=request.path == "/analytics")
+    report_query = {"from": data["from"], "to": data["to"], "scope": data["scope"],
+                    **{key: value for key, value in filters.items() if key != "cursor"}}
+    return render_template("reports.html", data=data, filters=filters, report_query=report_query, is_analytics=request.path == "/analytics")
 
 
 @app.get("/work-calendars/<int:user_id>", defaults={"html": True}, endpoint="work_calendar_page")
@@ -1403,7 +1614,11 @@ def work_calendar(user_id, html=False):
     except ValueError as exc:
         return ("Некорректный период", 400) if html else task_validation_error(exc)
     if html:
-        return render_template("calendar.html", calendar=result, start=start.isoformat(), end=end.isoformat(), exceptions=EXCEPTIONS)
+        return_to = request.args.get("return_to", "")
+        if len(return_to) > 400 or return_to.partition("?")[0] not in ("/analytics", "/workload"):
+            return_to = ""
+        return render_template("calendar.html", calendar=result, start=start.isoformat(), end=end.isoformat(), exceptions=EXCEPTIONS,
+                               calendar_back=return_to, calendar_period=f"/workload?from={start}&to={end}")
     return jsonify(result)
 
 

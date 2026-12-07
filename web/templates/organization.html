@@ -1,3 +1,4 @@
+{% extends 'workspace.html' %}
 {% macro options(items, selected) %}
   <option value="">—</option>
   {% for item in items %}<option value="{{ item.id }}" {% if item.id == selected %}selected{% endif %}>{{ item.name }} (#{{ item.id }})</option>{% endfor %}
@@ -8,31 +9,30 @@
     <option value="{{ person.id }}" {% if person.id == selected %}selected{% endif %}>{{ person.full_name or person.username or 'Сотрудник' }} (#{{ person.id }})</option>
   {% endfor %}
 {% endmacro %}
-<!doctype html>
-<html lang="ru">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="csrf-token" content="{{ session.csrf }}">
-  <meta name="actor-id" content="{{ g.user.id }}">
-  <title>Сотрудники и доступ — ЦККО</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+{% block title %}{{ tr('Сотрудники и доступ', 'Employees and access') }} — ЦККО{% endblock %}
+{% block head %}
   <script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/organization.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/events.js') }}"></script>
-</head>
-<body class="organization-page">
-  <main>
-    <a class="btn-ghost" href="{{ url_for('board') }}">← К доскам</a>
-    <h1>Сотрудники и доступ</h1>
-    <p>Отделы определяют маршрутизацию и отчёты. Членство в отделе само по себе не открывает доску.</p>
-    {% with events_path=url_for('api_audit'), events_label='Административный аудит' %}{% include 'events.html' %}{% endwith %}
-    <section>
-      <h2>Сотрудники</h2>
+{% endblock %}
+{% block content %}
+  <main id="workspace-content" class="admin-page" tabindex="-1">
+    <h1>{{ tr('Сотрудники и доступ', 'Employees and access') }}</h1>
+    <p>{{ tr('Членство в отделе не открывает доступ к доскам. Управляйте доступом отдельно.', 'Department membership does not grant board access. Manage board access separately.') }}</p>
+    <nav class="workspace-views task-navigation" aria-label="{{ tr('Разделы управления', 'Administration sections') }}">
+      <a href="#employees">{{ tr('Сотрудники', 'Employees') }}</a><a href="#departments">{{ tr('Отделы', 'Departments') }}</a><a href="#projects">{{ tr('Проекты', 'Projects') }}</a><a href="#board-scopes">{{ tr('Доски', 'Boards') }}</a><a href="#admin-audit">{{ tr('Аудит', 'Audit') }}</a>
+    </nav>
+    <section id="employees">
       {% set roles = {'employee': 'Сотрудник', 'director': 'Руководитель центра', 'admin': 'Администратор'} %}
       {% set statuses = {'pending': 'Ожидает решения', 'active': 'Допущен', 'disabled': 'Доступ закрыт'} %}
-      {% for employee in directory.employees|sort(attribute='admission_status', reverse=true) %}
-      <details {% if employee.admission_status == 'pending' %}open{% endif %}>
+      <label>{{ tr('Имя или ID сотрудника', 'Employee name or ID') }} <input class="form-input" type="search" data-employee-search></label>
+      <p role="status" data-employee-matches hidden></p>
+      {% for state, heading in [('pending', 'Заявки на допуск'), ('active', 'Активные сотрудники'), ('disabled', 'Доступ закрыт')] %}
+      {% set employees = directory.employees|selectattr('admission_status', 'equalto', state)|list %}
+      {% if state == 'pending' %}<h2 id="admission-queue">{{ heading }} <span class="badge">{{ employees|length }}</span></h2>
+      {% else %}<details><summary>{{ heading }} · {{ employees|length }}</summary>{% endif %}
+      {% for employee in employees %}
+      <details data-employee-row data-search="{{ employee.full_name ~ ' @' ~ employee.username ~ ' #' ~ employee.id ~ ' ' ~ employee.telegram_id }}">
         <summary>{{ employee.full_name or employee.username or 'Новый сотрудник' }} · #{{ employee.id }} · {{ statuses[employee.admission_status] }}</summary>
         <p>Telegram ID: {{ employee.telegram_id }}{% if employee.username %} · @{{ employee.username }}{% endif %}</p>
         {% for department in directory.departments if department.id == employee.requested_department_id %}
@@ -50,10 +50,12 @@
           <button class="btn-primary">Сохранить сотрудника</button><p class="form-status" role="status"></p>
         </form>
       </details>
-      {% else %}<p>Заявок пока нет.</p>{% endfor %}
+      {% else %}<p>{{ 'Новых заявок нет.' if state == 'pending' else 'Сотрудников пока нет.' }}</p>{% endfor %}
+      {% if state != 'pending' %}</details>{% endif %}
+      {% endfor %}
     </section>
-    <section>
-      <h2>Отделы</h2>
+    <section id="departments">
+      <h2>{{ tr('Отделы', 'Departments') }}</h2>
       {% for department in directory.departments + [none] %}
       <details {% if department is none %}open{% endif %}>
         <summary>{{ department.name if department else 'Новый отдел' }}</summary>
@@ -66,8 +68,8 @@
       </details>
       {% endfor %}
     </section>
-    <section>
-      <h2>Проекты</h2>
+    <section id="projects">
+      <h2>{{ tr('Проекты', 'Projects') }}</h2>
       {% for project in directory.projects + [none] %}
       <details {% if project is none %}open{% endif %}>
         <summary>{{ project.name if project else 'Новый проект' }}</summary>
@@ -89,8 +91,8 @@
       </details>
       {% endfor %}
     </section>
-    <section>
-      <h2>Мои доски</h2>
+    <section id="board-scopes">
+      <h2>{{ tr('Мои доски', 'My boards') }}</h2>
       {% for board in directory.routing_boards %}
       <details>
         <summary>{{ board.name }}</summary>
@@ -117,6 +119,8 @@
       </details>
       {% else %}<p>Маршруты не найдены.</p>{% endfor %}
     </section>
+    <section id="admin-audit">
+      {% with events_path=url_for('api_audit'), events_label=tr('Административный аудит', 'Administration audit') %}{% include 'events.html' %}{% endwith %}
+    </section>
   </main>
-</body>
-</html>
+{% endblock %}

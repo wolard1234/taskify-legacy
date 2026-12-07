@@ -1,0 +1,123 @@
+{% macro board_items(items) %}
+  {% for board in items %}
+  <div class="nav-board">
+    <a class="board-nav-item{% if board.id == nav.active_id %} active{% endif %}" href="{{ url_for('board', board_id=board.id) }}" data-id="{{ board.id }}"{% if board.id == nav.active_id %} aria-current="page"{% endif %}>
+      <span class="board-nav-dot" style="background:{{ board.color }}"></span><span class="board-nav-name" title="{{ board.name }}">{{ board.name }}</span>
+    </a>
+    {% if board.user_id == g.user.id %}
+    <details class="nav-board-menu">
+      <summary aria-label="{{ tr('Действия с доской', 'Board actions') }}: {{ board.name }}">{{ icon('more') }}</summary>
+      <div class="nav-board-actions">
+        <a href="{{ url_for('board', board_id=board.id, board_action='edit') }}" class="{% if active_board is defined and active_board.id == board.id %}board-nav-edit{% endif %}" data-id="{{ board.id }}" data-name="{{ board.name }}" data-color="{{ board.color }}">{{ tr('Настройки и архив', 'Settings and archive') }}</a>
+        <a href="{{ url_for('board', board_id=board.id, board_action='access') }}"{% if active_board is defined and active_board.id == board.id %} data-board-access{% endif %}>{{ tr('Управление доступом', 'Manage access') }}</a>
+      </div>
+    </details>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% endmacro %}
+
+{% set person = profile_name %}
+{% set role = tr('Администратор', 'Administrator') if nav.role.role == 'admin' else tr('Руководитель ЦККО', 'Director') if nav.role.role == 'director' else tr('Лид отдела', 'Department lead') if nav.role.leads else tr('Сотрудник', 'Employee') %}
+<aside class="sidebar collapsed" id="sidebar" aria-label="{{ tr('Рабочее пространство', 'Workspace') }}">
+  <div class="sidebar-header">
+    <a href="{{ url_for('board') }}" class="sidebar-logo" aria-label="ЦККО">
+      {{ icon('logo') }} <span class="nav-full"><strong class="sidebar-brand">ЦККО</strong><small>{{ tr('Таск-трекер', 'Task tracker') }}</small></span>
+    </a>
+    <button class="sidebar-toggle-btn" type="button" id="sidebar-collapse" aria-controls="sidebar" aria-label="{{ tr('Свернуть меню', 'Collapse menu') }}" title="{{ tr('Свернуть меню', 'Collapse menu') }}">{{ icon('menu') }}</button>
+  </div>
+  <div class="sidebar-scroll">
+    <button type="button" class="sidebar-link sidebar-search" data-open-search aria-label="{{ tr('Поиск', 'Search') }}" title="{{ tr('Поиск', 'Search') }}">{{ icon('search') }} <span class="nav-full">{{ tr('Поиск', 'Search') }}</span><kbd class="nav-full">Ctrl K</kbd></button>
+    {% if nav.edit_board %}
+      {% if active_board is defined and not readonly %}
+      <button type="button" class="sidebar-link sidebar-create" data-create-task aria-label="{{ tr('Создать задачу', 'Create task') }}" title="{{ tr('Создать задачу', 'Create task') }}">{{ icon('plus') }} <span class="nav-full">{{ tr('Создать задачу', 'Create task') }}</span></button>
+      {% else %}
+      <a class="sidebar-link sidebar-create" href="{{ url_for('board', board_id=nav.edit_board, board_action='task') }}" aria-label="{{ tr('Создать задачу', 'Create task') }}" title="{{ tr('Создать задачу', 'Create task') }}">{{ icon('plus') }} <span class="nav-full">{{ tr('Создать задачу', 'Create task') }}</span></a>
+      {% endif %}
+    {% endif %}
+    <nav class="sidebar-sections" aria-label="{{ tr('Разделы', 'Sections') }}">
+      {% for endpoint, glyph, ru, en, total in [
+        ('notification_settings', 'bell', 'Уведомления', 'Notifications', none),
+        ('my_tasks_page', 'check', 'Мои задачи', 'My tasks', nav.counts.mine),
+        ('assigned_tasks_page', 'send', 'Поставленные мной', 'Assigned by me', nav.counts.assigned),
+        ('workload', 'people', 'Загрузка сотрудников', 'Workload', none),
+        ('analytics', 'chart', 'Аналитика', 'Analytics', none)] %}
+        {% set path = '/' ~ endpoint ~ ('?' ~ report_query|urlencode if report_query is defined else '') if endpoint in ['workload', 'analytics'] else url_for(endpoint) %}
+        {% set current = request.path == path.split('?')[0] or endpoint == 'workload' and request.endpoint == 'work_calendar_page' %}
+        <a class="sidebar-link" href="{{ calendar_period if endpoint == 'workload' and calendar_period is defined else path }}" title="{{ tr(ru, en) }}" aria-label="{{ tr(ru, en) }}{% if total is not none %}: {{ total }} {{ tr('активных', 'active') }}{% endif %}"{% if current %} aria-current="{{ 'location' if request.endpoint == 'work_calendar_page' else 'page' }}"{% endif %}>{{ icon(glyph) }}<span class="nav-full">{{ tr(ru, en) }}</span>{% if total %}<span class="nav-count nav-full">{{ total }}</span>{% endif %}</a>
+      {% endfor %}
+    </nav>
+    <nav id="boards-nav" class="nav-full" aria-label="{{ tr('Доски и проекты', 'Boards and projects') }}">
+      <div class="workspace-label">{{ tr('Рабочие пространства', 'Workspaces') }}</div>
+      {% for key, ru, en, groups in [('projects', 'Проекты', 'Projects', nav.projects), ('departments', 'Отделы ЦККО', 'Departments', nav.departments)] %}
+        {% if groups %}
+        <details class="nav-branch" data-branch="{{ key }}" open>
+          <summary>{{ icon('folder') }} {{ tr(ru, en) }}</summary>
+          {% for id, group in groups.items() %}
+            {% if group.boards %}
+            <details class="nav-branch" data-branch="{{ key }}-{{ id }}"{% if nav.active_id in group.boards|map(attribute='id')|list %} open{% endif %}>
+              <summary title="{{ group.name }}">{{ icon('folder') }} <span>{{ group.name }}</span></summary>
+              {{ board_items(group.boards) }}
+            </details>
+            {% elif key == 'projects' %}<a class="board-nav-item" href="{{ url_for('tasks_page', project_id=id) }}">{{ icon('folder') }}<span class="board-nav-name">{{ group.name }}</span></a>
+            {% else %}<span class="nav-empty-group" title="{{ tr('Нет доступных досок', 'No accessible boards') }}">{{ icon('folder') }} {{ group.name }}</span>{% endif %}
+          {% endfor %}
+        </details>
+        {% endif %}
+      {% endfor %}
+      {% if nav.shared %}
+      <details class="nav-branch" data-branch="shared" open><summary>{{ icon('folder') }} {{ tr('Общие доски', 'Shared boards') }}</summary>{{ board_items(nav.shared) }}</details>
+      {% endif %}
+      <details class="nav-branch" data-branch="personal" open>
+        <summary>{{ icon('board') }} {{ tr('Личные доски', 'Personal boards') }}</summary>
+        {{ board_items(nav.personal) }}
+        {% if active_board is defined %}
+        <button type="button" class="sidebar-link" id="btn-add-board">{{ icon('plus') }} {{ tr('Новая доска', 'New board') }}</button>
+        {% else %}
+        <a class="sidebar-link" href="{{ url_for('board', board_action='new') }}">{{ icon('plus') }} {{ tr('Новая доска', 'New board') }}</a>
+        {% endif %}
+      </details>
+      {% if active_board is defined %}
+      <details class="nav-branch" data-branch="tags">
+        <summary>{{ icon('settings') }} {{ tr('Метки доски', 'Board tags') }}</summary>
+        <div class="tags-list" id="sidebar-tags-list">
+          {% for tag in tags %}
+          <div class="tag-pill" data-id="{{ tag.id }}" style="--tc:{{ tag.color }}">
+            <a class="tag-filter-link" href="{{ workspace_view_url('board', active_board.id) }}" data-filter-tag="{{ tag.id }}"><span class="tag-dot" style="background:{{ tag.color }}"></span>{{ tag.name }}</a>
+            {% if is_owner %}<button type="button" class="tag-del-btn" data-id="{{ tag.id }}" aria-label="{{ tr('Удалить метку', 'Delete tag') }}: {{ tag.name }}">×</button>{% endif %}
+          </div>
+          {% else %}<p class="sidebar-empty" id="tags-empty">{{ tr('Нет меток', 'No tags') }}</p>{% endfor %}
+        </div>
+        {% if is_owner %}
+        <form class="tag-add-form" id="tag-add-form">
+          <input type="text" id="tag-name-input" class="sidebar-input" aria-label="{{ tr('Название метки', 'Tag name') }}" placeholder="{{ tr('Новая метка…', 'New tag…') }}" maxlength="30" required>
+          <input type="color" id="tag-color-input" value="#5b6af0" class="color-picker-sm" aria-label="{{ tr('Цвет метки', 'Tag color') }}">
+          <button type="submit" class="btn-icon-accent" aria-label="{{ tr('Добавить метку', 'Add tag') }}">{{ icon('plus') }}</button>
+          <p data-form-status role="status" class="form-status"></p>
+        </form>
+        {% endif %}
+      </details>
+      {% endif %}
+    </nav>
+    <nav class="sidebar-sections" aria-label="{{ tr('Управление', 'Management') }}">
+      <a class="sidebar-link" href="{{ url_for('archive_page') }}" title="{{ tr('Архив', 'Archive') }}" aria-label="{{ tr('Архив', 'Archive') }}"{% if request.endpoint == 'archive_page' %} aria-current="page"{% endif %}>{{ icon('archive') }} <span class="nav-full">{{ tr('Архив', 'Archive') }}</span></a>
+      {% if nav.role.role == 'admin' %}<a class="sidebar-link" href="{{ url_for('admin') }}" title="{{ tr('Сотрудники и доступ', 'Employees and access') }}" aria-label="{{ tr('Сотрудники и доступ', 'Employees and access') }}"{% if request.endpoint == 'admin' %} aria-current="page"{% endif %}>{{ icon('people') }} <span class="nav-full">{{ tr('Сотрудники и доступ', 'Employees and access') }}</span></a>{% endif %}
+    </nav>
+  </div>
+  <details class="profile-menu" id="profile-menu">
+    <summary aria-label="{{ tr('Профиль', 'Profile') }}: {{ person }}" title="{{ person }}">
+      {{ avatar_view(own_avatar, 'profile-avatar') }}<span class="nav-full"><strong>{{ person }}</strong><small>{{ role }}</small></span>
+    </summary>
+    <div class="profile-actions">
+      <p class="compact-profile">{{ person }} · {{ role }}</p>
+      <a href="{{ url_for('profile_page') }}"{% if request.endpoint == 'profile_page' %} aria-current="page"{% endif %}>{{ tr('Фото профиля', 'Profile photo') }}</a>
+      <a href="{{ url_for('notification_settings') }}">{{ tr('Настройки уведомлений', 'Notification settings') }}</a>
+      <div class="lang-toggle" aria-label="{{ tr('Язык интерфейса', 'Interface language') }}">
+        {% for code in ('ru', 'en') %}<a class="lang-btn{% if tr('ru', 'en') == code %} active{% endif %}" href="{{ url_for('set_lang', lang=code, next=request.full_path if request.query_string else request.path) }}" lang="{{ code }}">{{ code|upper }}</a>{% endfor %}
+      </div>
+      <form method="post" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf" value="{{ session.csrf }}"><button type="submit" class="btn-ghost">{{ tr('Выйти', 'Log out') }}</button>
+      </form>
+    </div>
+  </details>
+</aside>

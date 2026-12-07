@@ -3,8 +3,9 @@ const effortStatus = effortPanel.querySelector('[data-effort-status]');
 const estimateForm = effortPanel.querySelector('[data-estimates]');
 const allocationForm = effortPanel.querySelector('[data-allocation]');
 const timeForm = effortPanel.querySelector('[data-log]');
+const quickTimeButton = document.querySelector('[data-quick-time]');
 const effortPath = `${commentPath}/effort`;
-let effortData, timeEdit, timeKey = crypto.randomUUID(), effortBusy = false, effortRefresh = false, effortReauth = false;
+let effortData, timeEdit, timeKey = crypto.randomUUID(), effortBusy = false, effortRefresh = false, effortReauth = false, focusTime = false;
 
 function resetTimeEdit(entry) {
   if (!canDiscard(timeForm)) return;
@@ -40,7 +41,9 @@ async function loadEffort(cursor) {
         item.append(Object.assign(document.createElement('dt'), {textContent: label}), Object.assign(document.createElement('dd'), {textContent: value}));
         return item;
       }));
-      effortPanel.querySelector('[data-effort-summary]').textContent = `· план ${minutesText(data.rollup_planned_minutes)} · факт ${minutesText(data.rollup_fact_minutes)}`;
+      const summary = `${taskText('План', 'Plan')} ${minutesText(data.rollup_planned_minutes)} · ${taskText('факт', 'actual')} ${minutesText(data.rollup_fact_minutes)}`;
+      document.querySelector('[data-effort-summary]').textContent = summary;
+      quickTimeButton.hidden = !data.can_log;
       estimateForm.hidden = !data.can_plan;
       const people = data.people.length ? data.people : [{user_id: '', name: 'Общий план', planned_minutes: data.general_minutes, fact_minutes: data.fact_minutes, active: true}];
       const label = p => `План: ${minutesText(p.planned_minutes)} · факт: ${minutesText(p.fact_minutes)}${p.active ? '' : ' · допуск отозван'}`;
@@ -93,6 +96,8 @@ async function loadEffort(cursor) {
       }
       timeForm.hidden = !data.can_log && !timeEdit;
       if (!isDirty(timeForm)) watchForm(timeForm);
+      if (focusTime && !timeForm.hidden) timeForm.querySelector('[data-hours]').focus();
+      focusTime = false;
       rows.replaceChildren();
     }
     for (const entry of data.entries) {
@@ -115,7 +120,7 @@ async function loadEffort(cursor) {
   } catch (error) {
     if (error.status === 401) showReauth(effortStatus);
     else effortStatus.textContent = error.message;
-  } finally { effortBusy = false; }
+  } finally { effortBusy = false; focusTime = false; }
 }
 
 async function saveEffort(form, path, method, payload, key, keepDraft = false) {
@@ -126,6 +131,7 @@ async function saveEffort(form, path, method, payload, key, keepDraft = false) {
   try {
     if (effortReauth && !await refreshFormSession()) { showReauth(effortStatus); return; }
     await taskRequest(path, method, payload, key);
+    notifyTaskWorkspace('changed');
     effortReauth = false;
     if (!keepDraft) formBaselines.delete(form);
     setFormBusy(form, button, false);
@@ -169,6 +175,15 @@ timeForm.oninput = () => { timeKey = crypto.randomUUID(); };
 timeForm.querySelector('[data-cancel-edit]').onclick = () => resetTimeEdit(undefined);
 effortPanel.addEventListener('toggle', () => { if (effortPanel.open && !effortData) loadEffort(); });
 effortPanel.querySelector('[data-refresh]').onclick = () => loadEffort();
+quickTimeButton.addEventListener('click', () => {
+  history.replaceState(history.state, '', '#effort');
+  showTaskSection('effort');
+  if (effortData && !timeForm.hidden) timeForm.querySelector('[data-hours]').focus();
+  else if (!effortData) {
+    focusTime = true;
+    void loadEffort();
+  }
+});
 window.addEventListener('hashchange', () => { if (location.hash === '#effort') effortPanel.open = true; });
 if (location.hash === '#effort' || requestedSection === 'effort') effortPanel.open = true;
 else if (effortPanel.open) loadEffort();

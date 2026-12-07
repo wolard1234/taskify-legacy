@@ -65,6 +65,7 @@ function setupSubtasks(panel) {
     try {
       if (renew && !await refreshFormSession()) { showReauth(status); return; }
       const child = await taskRequest(path, 'POST', payload, key);
+      notifyTaskWorkspace('changed');
       renew = false;
       form.reset(); key = crypto.randomUUID(); watchForm(form);
       group.open = false;
@@ -190,6 +191,7 @@ function setupChecklists(panel) {
     try {
       if (renew && !await refreshFormSession()) { showReauth(status); return false; }
       await taskRequest(endpoint, method, {...fields, version});
+      notifyTaskWorkspace('changed');
       renew = false;
       closeEditor();
       await load();

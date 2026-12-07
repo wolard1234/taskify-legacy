@@ -1,0 +1,21 @@
+{% extends 'workspace.html' %}
+{% block title %}{{ tr('Доски', 'Boards') }} — ЦККО{% endblock %}
+{% block head %}<script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>{% endblock %}
+{% block content %}
+<main id="workspace-content" tabindex="-1">
+  <h1>{{ tr('Доски', 'Boards') }}</h1>
+  <section id="first-board">
+    <h2>{{ tr('У вас пока нет доступных досок', 'You don’t have access to any boards yet') }}</h2>
+    <p>{{ tr('Создайте личную доску или откройте назначенные вам задачи.', 'Create a personal board or open your assigned tasks.') }}</p>
+    <form data-first-board>
+      <label>{{ tr('Название доски', 'Board name') }} <input class="form-input" name="name" required maxlength="80"></label>
+      <label>{{ tr('Шаблон статусов', 'Status template') }} <select class="form-input" name="template_id">
+        <option value="">{{ tr('По умолчанию', 'Default') }}</option>
+        {% for id, template in column_templates.items() %}<option value="{{ id }}">{{ template.name }}</option>{% endfor %}
+      </select></label>
+      <button class="btn-primary" type="submit">{{ tr('Создать доску', 'Create board') }}</button>
+      <p class="form-status" role="status"></p>
+    </form>
+  </section>
+</main>
+{% endblock %}

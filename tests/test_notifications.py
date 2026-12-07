@@ -161,8 +161,9 @@ class NotificationTests(IsolatedAsyncioTestCase):
             ids = add_attachments(task["id"], self.owner, links=["https://docs.example.test/file"], draft=True, request_key="synthetic-link")
         comment = write_comment(self.owner, task_id=task["id"], body="Секретный текст", mentions=[self.worker, self.co], attachment_ids=ids)
         self.assertEqual(len(self.deliveries("comment.created")), 2)
-        for _ in range(2):
-            self.assertTrue(await deliver_notification(self.bot))
+        with patch("bot.scheduler.web_origin", return_value="https://web.example.test"):
+            for _ in range(2):
+                self.assertTrue(await deliver_notification(self.bot))
         self.assertFalse(await deliver_notification(self.bot))
 
         self.assertEqual({call.args[0] for call in self.bot.send_message.call_args_list}, {99101, 99102})
@@ -171,6 +172,8 @@ class NotificationTests(IsolatedAsyncioTestCase):
             self.assertIn("Готовых вложений: 1", call.args[1])
             self.assertNotIn("Секретный текст", call.args[1])
             self.assertNotIn("docs.example.test", call.args[1])
+            actions = next(row for row in call.kwargs["reply_markup"].inline_keyboard if row[0].text == "Ответить")
+            self.assertEqual(actions[1].url, f"https://web.example.test/tasks/{task['id']}?section=comments")
         write_comment(self.owner, comment_id=comment["id"], body="Правка", mentions=[self.worker, self.co], version=1)
         self.assertFalse(await deliver_notification(self.bot))
 

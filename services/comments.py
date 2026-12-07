@@ -7,13 +7,14 @@ from database.db import TaskConflict, get_connection
 from services.attachments import ATTACHMENT_ROWS, MAX_ITEMS
 from services.events import record_task_event
 from services.notifications import TASK_SCOPE
-from services.permissions import BOARD_EDIT, TASK_COLLAB, UNREAD_COMMENTS
+from services.permissions import BOARD_EDIT, COMMENT_COUNT, TASK_COLLAB, UNREAD_COMMENTS
 
 
 COMMENT_ROWS = """SELECT cm.id, cm.task_id, cm.author_id, cm.parent_id, cm.created_at, cm.edited_at, cm.deleted_at, cm.version,
         CASE WHEN cm.deleted_at IS NULL THEN cm.body END AS body,
         COALESCE(NULLIF(u.full_name,''), NULLIF(u.username,''), '#' || u.id) AS author,
         COALESCE(NULLIF(p.full_name,''), NULLIF(p.username,''), '#' || p.id) AS parent_author,
+        CASE WHEN parent.deleted_at IS NULL THEN substr(parent.body, 1, 120) END AS parent_excerpt,
         cm.deleted_at IS NULL AND cm.author_id!=? AND r.comment_id IS NULL AS unread,
         (SELECT json_group_array(json_object('id', m.id, 'name', COALESCE(NULLIF(m.full_name,''), NULLIF(m.username,''), '#' || m.id)))
             FROM comment_mentions x JOIN users m ON m.id=x.user_id WHERE x.comment_id=cm.id) AS mentions_json
@@ -24,7 +25,8 @@ COMMENT_ROWS = """SELECT cm.id, cm.task_id, cm.author_id, cm.parent_id, cm.creat
 def list_comments(task_id, actor_id, *, cursor=None, limit=20):
     with closing(get_connection()) as conn, conn:
         conn.execute("BEGIN")
-        scope = conn.execute(f"SELECT {TASK_COLLAB} AS can_comment, {UNREAD_COMMENTS} AS unread, {BOARD_EDIT} AS editor,t.archived_at " + TASK_SCOPE + " AND t.id=?", (actor_id, task_id)).fetchone()
+        scope = conn.execute(f"SELECT {TASK_COLLAB} AS can_comment, {COMMENT_COUNT} AS comment_count, {UNREAD_COMMENTS} AS unread, "
+                             f"{BOARD_EDIT} AS editor,t.archived_at " + TASK_SCOPE + " AND t.id=?", (actor_id, task_id)).fetchone()
         if scope is None:
             return None
         rows = conn.execute(COMMENT_ROWS + " WHERE cm.task_id=? AND (? IS NULL OR cm.id<?) ORDER BY cm.id DESC LIMIT ?",
@@ -33,7 +35,7 @@ def list_comments(task_id, actor_id, *, cursor=None, limit=20):
         for row in conn.execute(ATTACHMENT_ROWS + " WHERE a.comment_id IN (SELECT value FROM json_each(?)) AND a.status!='deleted' ORDER BY a.id",
                                 (actor_id, json.dumps([r["id"] for r in rows[:limit] if not r["deleted_at"]]))):
             attachments.setdefault(row["comment_id"], []).append({**row, "can_remove": not scope["archived_at"] and bool(row["own"] or scope["editor"])})
-        return {"can_comment": scope["can_comment"], "unread": scope["unread"], "comments": [
+        return {"can_comment": scope["can_comment"], "comment_count": scope["comment_count"], "unread": scope["unread"], "comments": [
                     {**{key: row[key] for key in row.keys() if key != "mentions_json"}, "attachments": attachments.get(row["id"], []),
                      "mentions": json.loads(row["mentions_json"]) if not row["deleted_at"] else []} for row in rows[:limit]],
                 "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None}

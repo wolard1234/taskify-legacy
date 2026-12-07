@@ -9,6 +9,7 @@ from unittest.mock import patch
 from database import db
 from database.access import issue_challenge, set_admission
 from database.migrations import migrate
+from services.avatars import thumbnail
 from services.capacity import calendar
 from services.deadlines import work_now
 from services.effort import change_plan, write_time
@@ -93,7 +94,7 @@ def seed():
 
 
 if __name__ == "__main__":
-    command, metadata = sys.argv[1:]
+    command, metadata, *args = sys.argv[1:]
     path = Path(metadata)
     if command == "seed":
         migrate()
@@ -101,6 +102,20 @@ if __name__ == "__main__":
     elif command == "login":
         ids = json.loads(path.read_text(encoding="utf-8"))
         print(json.dumps({**ids, "login": {name: issue_challenge(ids[name], f"/tasks/{ids['task']}")
-                                           for name in ("admin", "director", "lead", "employee")}}, ensure_ascii=False))
+                                            for name in ("admin", "director", "lead", "employee")}}, ensure_ascii=False))
+    elif command == "avatars":
+        portraits, = map(Path, args)
+        users = json.loads(path.read_text(encoding="utf-8"))["users"]
+        with closing(db.get_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            actual = sorted((row[0], row[1]) for row in conn.execute("SELECT id, telegram_id FROM users"))
+            if actual != list(zip(users, range(98700, 98730), strict=True)):
+                raise RuntimeError("Not the isolated synthetic fixture")
+            photos = []
+            for index, user in enumerate(users, 1):
+                with (portraits / f"{index:02}.jpg").open("rb") as file:
+                    photos.append((user, thumbnail(file)))
+            conn.executemany("INSERT OR IGNORE INTO profile_photos (user_id, source, remote_id, content) VALUES (?, 'telegram', 'synthetic', ?)", photos)
+        print(f"Synthetic portraits: {len(photos)}")
     else:
-        raise SystemExit("Use seed or login with a path to synthetic fixture metadata")
+        raise SystemExit("Use seed, login or avatars with a path to synthetic fixture metadata")

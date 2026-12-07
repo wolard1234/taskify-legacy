@@ -9,17 +9,28 @@ function apiFetch(path, options = {}) {
 const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 
 let syncing = false;
-const boardIdle = () => !movingCard && !draggedCard && !savingColumnOrder && !hasDirtyForms() && !$('dialog[open], [aria-busy="true"]') &&
+const boardSession = $('[data-board-session]');
+const boardIdle = () => !movingCard && !draggedCard && !savingColumnOrder && !hasDirtyForms() && !$('dialog[open], [aria-busy="true"], #task-workspace:not([hidden])') &&
   !$$('.modal-backdrop').some(modal => modal.style.display === 'flex') && !document.activeElement?.matches('input, textarea, select');
 async function syncBoard() {
   if (syncing || document.hidden || !boardIdle()) return;
   syncing = true;
   try {
     const response = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/sync${location.search}`);
-    if (response.status === 404 || response.status === 401) { if (boardIdle()) location.assign('/'); return; }
+    if (response.status === 401) {
+      if (boardSession.hidden) {
+        showReauth(boardSession, taskText(' под тем же аккаунтом, затем вернитесь на доску.', ' with the same account, then return to the board.'));
+        boardSession.hidden = false;
+      }
+      return;
+    }
+    if (response.status === 404) { if (boardIdle()) location.assign('/'); return; }
     if (!response.ok) return;
     const state = await response.json();
-    if ((state.signature !== BOARD_SIGNATURE || state.can_edit === READONLY) && boardIdle()) location.reload();
+    if ((!boardSession.hidden || state.signature !== BOARD_SIGNATURE || state.can_edit === READONLY) && boardIdle()) {
+      saveWorkspacePosition();
+      location.reload();
+    }
   } catch {
     // A disconnected board stays usable; the next poll retries.
   } finally {
@@ -98,36 +109,13 @@ function fmtDeadline(iso) {
   return `${m[3]}.${m[2]}.${m[1]} ${m[4] || '23:59'}`;
 }
 
-/* ── Sidebar collapse ──────────────────────────────────────────────────────── */
-const sidebar = $('#sidebar');
-const sidebarOpen = $('#sidebar-open');
-const sidebarCollapse = $('#sidebar-collapse');
-const drawerLayout = matchMedia('(max-width: 900px)');
-
-function setSidebar(open) {
-  sidebar.classList.toggle('collapsed', !open);
-  if (!open && sidebar.contains(document.activeElement)) {
-    sidebarOpen?.focus({preventScroll: true});
-  }
-  sidebar.inert = !open;
-  sidebarOpen?.setAttribute('aria-expanded', String(open));
-}
-
-sidebarCollapse?.addEventListener('click', () => setSidebar(false));
-sidebarOpen?.addEventListener('click', () => {
-  setSidebar(true);
-  sidebarCollapse.focus({preventScroll: true});
-});
-$('#sidebar-backdrop').addEventListener('click', () => setSidebar(false));
-
-setSidebar(!drawerLayout.matches);
-drawerLayout.addEventListener('change', event => setSidebar(!event.matches));
-
 /* ── Task Modal ────────────────────────────────────────────────────────────── */
 const taskModal    = $('#task-modal');
 const fId          = $('#modal-task-id');
 const fTitle       = $('#f-title');
 const fDesc        = $('#f-desc');
+const fBoard       = $('#f-board');
+const boardStatus  = $('#f-board-status');
 const fDepartment  = $('#f-department');
 const fAssignee    = $('#f-assignee');
 const fCoAssignees = $('#f-co-assignees');
@@ -142,6 +130,8 @@ const tagPickerSel = $('#tag-picker-selected');
 const modalTitleEl = $('#modal-title-text');
 const saveTaskBtn  = $('#modal-save');
 const taskError    = $('#task-error');
+const activeTaskFields = {columns: COLUMNS_DATA, assignees: ASSIGNEES, tags: TAGS, departments: DEPARTMENTS};
+let editorBoard = ACTIVE_BOARD_ID, taskFields = activeTaskFields, taskFieldsRequest;
 
 /* ── Tag picker state ─────────────────────────────────────────────────────── */
 let selectedTagIds = [];
@@ -149,18 +139,21 @@ let selectedTagIds = [];
 function renderSelectedTags() {
   tagPickerSel.innerHTML = '';
   selectedTagIds.forEach(id => {
-    const tag = TAGS.find(t => t.id === id);
+    const tag = taskFields.tags.find(t => t.id === id);
     if (!tag) return;
     const pill = document.createElement('span');
     pill.className = 'tag-picker-pill';
     pill.style.setProperty('--tc', tag.color);
-    pill.innerHTML = `${esc(tag.name)}<span class="tag-picker-pill-x" data-tag-id="${id}">✕</span>`;
+    const remove = Object.assign(document.createElement('button'), {type: 'button', className: 'tag-picker-pill-x', textContent: '×'});
+    remove.dataset.tagId = id;
+    remove.setAttribute('aria-label', `${taskText('Убрать метку', 'Remove tag')}: ${tag.name}`);
+    pill.append(tag.name, remove);
     tagPickerSel.appendChild(pill);
   });
   // hide already-selected tags from dropdown
   $$('#f-tag-select option').forEach(opt => {
     if (!opt.value) return; // placeholder
-    opt.style.display = selectedTagIds.includes(parseInt(opt.value)) ? 'none' : '';
+    opt.disabled = opt.hidden = selectedTagIds.includes(Number(opt.value));
   });
 }
 
@@ -170,6 +163,7 @@ tagPickerSel?.addEventListener('click', e => {
   const id = parseInt(x.dataset.tagId);
   selectedTagIds = selectedTagIds.filter(t => t !== id);
   renderSelectedTags();
+  fTagSelect.focus();
 });
 
 fTagSelect?.addEventListener('change', () => {
@@ -182,15 +176,12 @@ fTagSelect?.addEventListener('change', () => {
 
 function renderAssignees(existing = []) {
   const editing = Boolean(fId.value);
-  const department = editing ? undefined : DEPARTMENTS[fDepartment.value];
-  const assignees = department ? department.staff : ASSIGNEES;
-  const routed = !editing && !department
-    ? new Set(Object.values(DEPARTMENTS).flatMap(({staff}) => Object.keys(staff)))
-    : new Set();
+  const department = editing ? undefined : taskFields.departments[fDepartment.value];
+  const assignees = department ? department.staff : taskFields.assignees;
   fAssignee.replaceChildren(new Option(department ? T.assignToLead : T.unassigned, ''));
   if (Object.hasOwn(assignees, CURRENT_USER_ID)) fAssignee.add(new Option(T.me, CURRENT_USER_ID));
   for (const [id, label] of Object.entries(assignees).sort(([, a], [, b]) => a.localeCompare(b, LANG))) {
-    if (id !== String(CURRENT_USER_ID) && !routed.has(id)) fAssignee.add(new Option(label, id));
+    if (id !== String(CURRENT_USER_ID)) fAssignee.add(new Option(label, id));
   }
   const primary = existing.find(a => a.role === 'primary');
   if (primary) {
@@ -209,7 +200,7 @@ function renderAssignees(existing = []) {
 }
 
 function updateCoAssignees() {
-  const selected = Number(fAssignee.value) || DEPARTMENTS[fDepartment.value]?.lead_id;
+  const selected = Number(fAssignee.value) || taskFields.departments[fDepartment.value]?.lead_id;
   let count = 0;
   for (const input of fCoAssignees.querySelectorAll('input')) {
     input.disabled = Number(input.value) === selected;
@@ -220,7 +211,7 @@ function updateCoAssignees() {
   if (!fId.value) {
     const target = $('[data-estimate-people]', fNewPlan);
     const previous = new Map([...target.children].map(field => [field.dataset.user, field]));
-    const primaryName = fAssignee.value ? fAssignee.selectedOptions[0].text : DEPARTMENTS[fDepartment.value]?.staff[selected];
+    const primaryName = fAssignee.value ? fAssignee.selectedOptions[0].text : taskFields.departments[fDepartment.value]?.staff[selected];
     const people = selected ? [[selected, primaryName], ...[...fCoAssignees.querySelectorAll('input:checked')].map(field => [field.value, field.parentElement.textContent.trim()])] :
       [['', taskText('Общий план', 'General estimate')]];
     target.replaceChildren(...people.map(([id, name]) => {
@@ -232,9 +223,75 @@ function updateCoAssignees() {
   }
 }
 
+function renderTaskFields(columnId) {
+  const columns = taskFields.columns;
+  fColumn.replaceChildren(...columns.map(column => new Option(column.name, column.id)));
+  fColumn.value = columnId ?? (columns.find(column => column.key === 'todo') || columns[0])?.id ?? '';
+  fDepartment.replaceChildren(new Option(taskText('Без маршрутизации', 'No routing'), ''),
+    ...Object.entries(taskFields.departments).map(([id, department]) => new Option(department.name, id)));
+  fTagSelect.replaceChildren(new Option(taskText('Добавить метку', 'Add tag'), ''),
+    ...taskFields.tags.map(tag => new Option(tag.name, tag.id)));
+  fColumn.disabled = false;
+  $('#f-routed-status').hidden = true;
+}
+
+fBoard?.addEventListener('change', async () => {
+  const target = Number(fBoard.value);
+  const submitters = $$('button[type=submit]', taskModal);
+  const markPending = pending => {
+    for (const button of submitters) button.disabled = pending;
+    if (pending) fBoard.setAttribute('aria-busy', 'true');
+    else fBoard.removeAttribute('aria-busy');
+  };
+  taskFieldsRequest?.abort();
+  const controller = new AbortController();
+  taskFieldsRequest = controller;
+  if (target === editorBoard) { markPending(false); boardStatus.textContent = ''; return; }
+  const draft = taskDraft();
+  const children = $$('[data-draft-list="subtask"] [data-draft-row]', taskContents);
+  const columns = taskFields.columns;
+  if ((draft.department || draft.assignee_id || draft.co_assignee_ids.length || draft.tag_ids.length ||
+      draft.column_id !== (columns.find(column => column.key === 'todo') || columns[0])?.id ||
+      draft.estimates.general_minutes !== null || draft.estimates.people.some(person => person.planned_minutes !== null) ||
+      children.some(row => $('[name=assignee_id]', row).value || $('[name=column_id]', row).value)) && !window.confirm(taskText(
+    'Сменить доску и сбросить назначения, статусы, метки и план основной задачи? Остальные поля сохранятся.',
+    'Change board and reset assignments, statuses, tags and the main task estimate? Other fields stay.'))) {
+    fBoard.value = editorBoard;
+    markPending(false);
+    boardStatus.textContent = '';
+    return;
+  }
+  markPending(true);
+  boardStatus.textContent = taskText('Загружаем настройки доски…', 'Loading board fields…');
+  try {
+    const response = target === ACTIVE_BOARD_ID ? null : await fetch(`/api/boards/${target}/task-fields`, {signal: controller.signal});
+    if (response && !response.ok) throw new Error(response.status);
+    const fields = response ? await response.json() : activeTaskFields;
+    if (controller.signal.aborted) return;
+    taskFields = fields;
+    editorBoard = target;
+    renderTaskFields();
+    selectedTagIds = [];
+    renderSelectedTags();
+    $('[data-estimate-people]', fNewPlan).replaceChildren();
+    for (const row of children) {
+      $('[name=assignee_id]', row).value = '';
+      $('[name=column_id]', row).value = '';
+    }
+    renderAssignees();
+    syncChildAssignees();
+    boardStatus.textContent = '';
+  } catch {
+    if (controller.signal.aborted) return;
+    fBoard.value = editorBoard;
+    boardStatus.textContent = taskText('Не удалось открыть выбранную доску. Черновик сохранён.', 'Could not load the selected board. Your draft is still here.');
+  } finally { if (!controller.signal.aborted) markPending(false); }
+});
+
 fDepartment?.addEventListener('change', () => {
   renderAssignees();
-  $('#f-column-row').hidden = Boolean(fDepartment.value);
+  fColumn.disabled = Boolean(fDepartment.value);
+  $('#f-routed-status').hidden = !fColumn.disabled;
   syncChildAssignees();
 });
 fAssignee?.addEventListener('change', updateCoAssignees);
@@ -250,6 +307,14 @@ const createFileInput = taskContents?.querySelector('input[type=file]');
 const createDrop = createFileInput?.closest('.attachment-drop');
 let createFiles = [];
 
+function updateCreateCounts() {
+  const draft = taskContentsDraft();
+  for (const [name, count] of Object.entries({file: createFiles.length, link: draft.links.length, subtask: draft.subtasks.length,
+    checklist: draft.checklists.length, item: draft.checklists.reduce((total, list) => total + list.items.length, 0)})) {
+    $(`[data-${name}-count]`, taskContents).textContent = count;
+  }
+}
+
 function syncChildAssignees() {
   for (const row of taskContents.querySelectorAll('[data-draft-list="subtask"] > fieldset')) {
     const select = row.querySelector('[name=assignee_id]');
@@ -257,7 +322,12 @@ function syncChildAssignees() {
     select.replaceChildren(new Option(T.unassigned, ''), ...[...fAssignee.options].filter(option => option.value && !option.disabled)
       .map(option => option.cloneNode(true)));
     if ([...select.options].some(option => option.value === value)) select.value = value;
-    row.querySelector('[data-child-column]').hidden = Boolean(fDepartment.value);
+    const field = row.querySelector('[data-child-column]');
+    field.hidden = Boolean(fDepartment.value);
+    const column = field.querySelector('select');
+    const selected = column.value;
+    column.replaceChildren(new Option(taskText('По умолчанию', 'Default'), ''), ...taskFields.columns.map(item => new Option(item.name, item.id)));
+    if ([...column.options].some(option => option.value === selected)) column.value = selected;
   }
 }
 
@@ -278,6 +348,7 @@ function selectCreateFiles(files) {
     item.append(file.name, ' ', remove);
     return item;
   }));
+  updateCreateCounts();
 }
 
 createFileInput?.addEventListener('change', () => {
@@ -315,8 +386,18 @@ taskContents?.addEventListener('click', event => {
     if (kind === 'subtask') syncChildAssignees();
     $('input', list.lastElementChild).focus();
   }
+  updateCreateCounts();
 });
-taskContents?.addEventListener('invalid', event => { event.target.closest('details').open = true; }, true);
+taskContents?.addEventListener('input', event => {
+  if (event.target.matches('[data-links]')) {
+    event.target.removeAttribute('aria-invalid');
+    $('#task-link-error').textContent = '';
+  }
+  updateCreateCounts();
+});
+$('#task-form')?.addEventListener('invalid', event => {
+  for (let section = event.target.closest('details'); section; section = section.parentElement.closest('details')) section.open = true;
+}, true);
 
 function taskContentsDraft() {
   const lines = field => field.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
@@ -347,6 +428,7 @@ function taskDraft() {
     co_assignee_ids: [...fCoAssignees.querySelectorAll('input:checked')].map(input => Number(input.value)).sort((a, b) => a - b),
     column_id: fColumn.value ? Number(fColumn.value) : null,
     department: fDepartment.value,
+    ...(!fId.value && {board_id: editorBoard}),
     work_kind: fWorkKind.value,
     ...(!fId.value && {estimates: {people: [...fNewPlan.querySelector('[data-estimate-people]').children].filter(field => field.dataset.user)
       .map(field => ({user_id: Number(field.dataset.user), planned_minutes: durationValue(field)})),
@@ -356,8 +438,17 @@ function taskDraft() {
 
 function openTaskModal(data = {}) {
   const editing = Boolean(data.id);
+  taskFieldsRequest?.abort();
+  taskFields = activeTaskFields;
+  editorBoard = ACTIVE_BOARD_ID;
+  fBoard.value = editorBoard;
+  fBoard.removeAttribute('aria-busy');
+  $('#f-board-row').hidden = editing;
+  boardStatus.textContent = '';
+  saveTaskBtn.textContent = editing ? taskText('Сохранить', 'Save') : taskText('Создать задачу', 'Create task');
   modalTitleEl.textContent = editing ? data.title : T.newTask;
   taskModal.toggleAttribute('data-editing', editing);
+  for (const action of $$('[data-after-create]', taskModal)) { action.hidden = editing; action.disabled = false; }
   taskError.textContent = '';
   pendingConflict = null;
   taskConflict.hidden = true;
@@ -379,10 +470,9 @@ function openTaskModal(data = {}) {
   fTitle.classList.remove('input-error');
   fDesc.value      = data.description || '';
   $('#f-department-row').hidden = editing;
-  $('#f-column-row').hidden = false;
   $('#f-sender-row').hidden = !data.sender;
   $('#f-sender').textContent = data.sender ?? '';
-  fDepartment.value = '';
+  renderTaskFields(data.column_id);
   fNewPlan.hidden = editing;
   $('[data-estimate-people]', fNewPlan).replaceChildren();
   const effortLink = $('#f-edit-plan');
@@ -391,7 +481,6 @@ function openTaskModal(data = {}) {
   fWorkKind.value = data.work_kind || 'task';
   fCoAssignees.open = false;
   renderAssignees(data.assignees);
-  fColumn.value    = data.column_id || (COLUMNS_DATA.find(col => col.key === 'todo') || COLUMNS_DATA[0])?.id || '';
   fPriority.value  = data.priority  || 'medium';
   deadlineValue(fDeadline, data.deadline || null);
   fPlanned.value = data.planned_start || '';
@@ -401,19 +490,26 @@ function openTaskModal(data = {}) {
   renderSelectedTags();
 
   taskContents.hidden = editing;
+  $('#task-editor-extras').open = false;
   taskContents.querySelectorAll('details').forEach(section => { section.open = false; });
   taskContents.querySelectorAll('[data-draft-list]').forEach(list => list.replaceChildren());
   $('[data-links]', taskContents).value = '';
+  $('[data-links]', taskContents).removeAttribute('aria-invalid');
+  $('#task-link-error').textContent = '';
   createFiles = [];
   selectCreateFiles([]);
   originalDraft = taskDraft();
   watchForm(taskModal, () => JSON.stringify(editing ? taskDraft() : [taskDraft(), taskContentsDraft(), createFiles.length]));
   if (!taskModal.open) taskModal.showModal();
-  taskModal.scrollTop = 0;
+  $('.modal-bd', taskModal).scrollTop = 0;
   if (!editing) fTitle.focus();
 }
 
-function closeTaskModal() { if (canDiscard(taskModal)) taskModal.close(); }
+function closeTaskModal() {
+  if (!canDiscard(taskModal)) return;
+  taskFieldsRequest?.abort();
+  taskModal.close();
+}
 
 $('#modal-close')?.addEventListener('click', closeTaskModal);
 $('#modal-cancel')?.addEventListener('click', closeTaskModal);
@@ -446,6 +542,7 @@ $('#task-form')?.addEventListener('submit', async event => {
   fTitle.classList.remove('input-error');
 
   const editing = Boolean(fId.value);
+  const afterCreate = !editing && event.submitter?.dataset.afterCreate;
   const {department, ...draft} = taskDraft();
   let body;
   if (editing) {
@@ -453,14 +550,14 @@ $('#task-form')?.addEventListener('submit', async event => {
     if (!Object.keys(body).length) { formBaselines.delete(taskModal); taskModal.close(); return; }
     body.version = Number(taskModal.dataset.version);
   } else {
-    body = {...draft, ...taskContentsDraft(), title, description: draft.description.trim(), board_id: ACTIVE_BOARD_ID};
+    body = {...draft, ...taskContentsDraft(), title, description: draft.description.trim()};
     if (createFiles.length + body.links.length > 10) {
       taskError.textContent = taskText('Можно добавить до 10 файлов и ссылок всего.', 'You can add up to 10 files and links total.');
       return;
     }
     if (department) {
       delete body.column_id;
-      const route = DEPARTMENTS[department];
+      const route = taskFields.departments[department];
       const confirm = LANG === 'ru' ? `Направить задачу в «${route.name}»? Карточка появится на рабочей доске отдела, а доступ к остальным задачам не изменится.` :
         `Route the task to ${route.name}? It will appear on that department’s board; other tasks stay private.`;
       if (!window.confirm(confirm)) return;
@@ -470,6 +567,8 @@ $('#task-form')?.addEventListener('submit', async event => {
   }
 
   setFormBusy(taskModal, saveTaskBtn, true);
+  const extraActions = $$('[data-after-create]', taskModal);
+  for (const action of extraActions) action.disabled = true;
   try {
     if (resumeSession && !await refreshFormSession()) { showReauth(taskError); return; }
     resumeSession = false;
@@ -516,12 +615,40 @@ $('#task-form')?.addEventListener('submit', async event => {
       } else if (error.code === 'idempotency_conflict') {
         taskError.textContent = LANG === 'ru' ? 'Предыдущая отправка уже создала задачу. Верните первоначальные значения для безопасного повтора или проверьте доску перед новым созданием.' :
           'This request already created a task. Retry with the original values or check the board before creating another task.';
+      } else if (!editing && ['Invalid link', 'Use an allowed corporate HTTPS link'].includes(error.error)) {
+        const links = $('[data-links]', taskContents);
+        const reveal = Object.assign(document.createElement('button'), {type: 'button', className: 'btn-ghost',
+          textContent: taskText('К полю ссылки', 'Go to link field')});
+        const message = taskText('Укажите HTTPS-ссылку с разрешённого домена.', 'Use an allowed corporate HTTPS link.');
+        links.setAttribute('aria-invalid', 'true');
+        $('#task-link-error').textContent = message;
+        reveal.onclick = () => { links.closest('details').open = true; links.focus(); };
+        taskError.replaceChildren(message, reveal);
+        setFormBusy(taskModal, saveTaskBtn, false);
+        reveal.click();
       } else taskError.textContent = error.error || T.taskSaveError;
       return;
     }
     const task = await res.json();
     formBaselines.delete(taskModal);
     setFormBusy(taskModal, saveTaskBtn, false);
+    if (afterCreate) {
+      const currentBoard = task.board_id === ACTIVE_BOARD_ID;
+      if (currentBoard && !filteredBoard && !boundedBoard && !task.subtask_total) {
+        if (!$(`.card[data-id="${task.id}"]`)) prependCard(task);
+        updateCounts();
+      }
+      if (afterCreate === 'open') {
+        taskModal.close();
+        workspaceChanged = true;
+        const trigger = $(`.card[data-id="${task.id}"] .card-title`) || $('#btn-add-task-topbar');
+        openWorkspaceTask(new URL(`/tasks/${task.id}`, location.origin), trigger);
+      } else {
+        openTaskModal();
+        showToast(!currentBoard ? T.taskRouted : taskText('Задача создана', 'Task created'), 'success');
+      }
+      return;
+    }
     if (!editing && task.board_id !== ACTIVE_BOARD_ID) {
       if (task.can_open_board) location.href = `/?board_id=${task.board_id}`;
       else {
@@ -531,7 +658,11 @@ $('#task-form')?.addEventListener('submit', async event => {
       return;
     }
     taskModal.close();
-    if (filteredBoard || boundedBoard || (!editing && task.subtask_total)) { location.reload(); return; }
+    if (filteredBoard || boundedBoard || (!editing && task.subtask_total)) {
+      saveWorkspacePosition($(`.card[data-id="${task.id}"] .card-title`));
+      location.reload();
+      return;
+    }
     if (editing) {
       replaceCard(task)?.querySelector('.card-title').focus({preventScroll: true});
     } else {
@@ -544,12 +675,12 @@ $('#task-form')?.addEventListener('submit', async event => {
   } finally {
     setFormBusy(taskModal, saveTaskBtn, false);
     saveTaskBtn.disabled = Boolean(pendingConflict);
+    for (const action of extraActions) action.disabled = saveTaskBtn.disabled;
   }
 });
 
 /* ── Card actions ─────────────────────────────────────────────────────────── */
-const taskDetails = $('#task-details');
-const filteredBoard = [...new URLSearchParams(location.search)].some(([key, value]) => !['board_id', 'task_id'].includes(key) && value);
+const filteredBoard = [...new URLSearchParams(location.search)].some(([key, value]) => !['board_id', 'task_id', 'board_action'].includes(key) && value);
 const boundedBoard = Boolean($('.cards-list[data-next-task]'));
 document.addEventListener('click', async e => {
   const card = e.target.closest('.card');
@@ -572,6 +703,10 @@ document.addEventListener('click', async e => {
     return;
   }
 
+  if (!e.target.closest('.btn-edit')) {
+    if (!e.target.closest('button, input, select, textarea, label') && !window.getSelection().toString()) $('.card-title', card).click();
+    return;
+  }
   if (card.getAttribute('aria-busy') === 'true') return;
   card.setAttribute('aria-busy', 'true');
   let task;
@@ -585,39 +720,32 @@ document.addEventListener('click', async e => {
   } finally {
     card.setAttribute('aria-busy', 'false');
   }
-  if (!card.isConnected || $('dialog[open]') || task.archived_at) return;
-  $('.card-title', card).focus({preventScroll: true});
-  if (!READONLY && task.can_edit) {
+  if (card.isConnected && !$('dialog[open]') && !task.archived_at && !READONLY && task.can_edit) {
     openTaskModal({...task, sender: task.self_assigned ? '' : task.sender_name, tag_ids: task.tags.map(tag => tag.id)});
-    return;
   }
-  if (!taskDetails) { location.assign(`/tasks/${task.id}`); return; }
-  $('#task-details-title').textContent = task.title;
-  $('#task-details-description').innerHTML = task.description_html || T.noDescription;
-  $('#task-details-status').textContent = task.col_name || '—';
-  $('#task-details-priority').textContent = T.prio[task.priority];
-  $('#task-details-deadline').textContent = task.deadline ? fmtDeadline(task.deadline) : T.noDeadline;
-  const tags = task.tags.map(tag => Object.assign(document.createElement('span'), {className: 'tag-badge', textContent: tag.name}));
-  $('#task-details-tags-row').hidden = !tags.length;
-  $('#task-details-tags').replaceChildren(...tags);
-  const history = $('.event-log', taskDetails);
-  history.open = false;
-  history.hidden = false;
-  history.dataset.events = `/api/tasks/${task.id}/events`;
-  $('[data-copy-task]', taskDetails).dataset.copyTask = task.id;
-  $('[data-task-discussion]', taskDetails).href = `/tasks/${task.id}`;
-  taskDetails.showModal();
-  taskDetails.scrollTop = 0;
 });
 
-const linkedTask = new URLSearchParams(location.search).get('task_id');
-if (linkedTask && /^[1-9]\d{0,18}$/.test(linkedTask)) {
-  const card = $(`.card[data-id="${linkedTask}"]`);
-  if (card) $('.card-title', card).click();
-  else location.replace(`/tasks/${linkedTask}`);
+/* ── Build card HTML ───────────────────────────────────────────────────────── */
+function columnAgeText(enteredAt, now) {
+  const minutes = Math.max(0, Math.floor((now / 1000 - enteredAt) / 60));
+  if (minutes < 1) return taskText('< 1 мин', '< 1 min');
+  if (minutes < 1440) return minutesText(minutes);
+  const hours = Math.floor(minutes % 1440 / 60);
+  return `${Math.floor(minutes / 1440)} ${taskText('д', 'd')}${hours ? ` ${hours} ${taskText('ч', 'h')}` : ''}`;
 }
 
-/* ── Build card HTML ───────────────────────────────────────────────────────── */
+function refreshColumnAges() {
+  const now = Date.now();
+  for (const clock of $$('.card-status-age [data-column-entered]')) {
+    const text = columnAgeText(Number(clock.dataset.columnEntered), now);
+    if (clock.textContent !== text) clock.textContent = text;
+  }
+}
+
+refreshColumnAges();
+setInterval(refreshColumnAges, 15_000);
+window.addEventListener('focus', refreshColumnAges);
+
 function buildCardHTML(task) {
   const taskTags = (task.tags || []).map(t => {
     if (typeof t === 'object') return t;
@@ -630,8 +758,13 @@ function buildCardHTML(task) {
   const dl = task.deadline ? task.deadline.replace('T', ' ') : null;
   const dueClass = `due-${esc(task.deadline_status)}`;
   const dlDisplay = dl ? fmtDeadline(dl) : '';
-  const assignee = ASSIGNEES[task.assignee_id] ?? task.assignees[0]?.name;
-  const coworkers = task.assignees.filter(person => person.role === 'co');
+  const [assignee, ...coworkers] = task.assignees;
+  const personHTML = person => {
+    const role = person.role === 'primary' ? T.taskAssignee : taskText('Соисполнитель', 'Co-assignee');
+    const name = esc(ASSIGNEES[person.user_id] ?? person.name);
+    const {color, initials, url} = person.avatar;
+    return `<span class="card-person" title="${role}: ${name}"><span class="avatar card-avatar" style="--ring:${esc(color)}" aria-hidden="true">${esc(initials)}${url ? `<img src="${esc(url)}" alt="" decoding="async" loading="lazy">` : ''}</span><span class="card-person-name"><span class="sr-only">${role}: </span>${name}</span></span>`;
+  };
 
   const tagsHTML = taskTags.length
     ? `<div class="card-tags-row">${taskTags.slice(0, 4).map(t =>
@@ -645,22 +778,27 @@ function buildCardHTML(task) {
       <div class="card-inner">
         ${tagsHTML}
         <a class="card-number" href="/tasks/${task.id}">${esc(task.number)}</a>
-        <button type="button" class="card-title" aria-haspopup="dialog">${task.is_subtask ? '↳ ' : ''}${esc(task.title)}</button>
+        <a class="card-title" href="/tasks/${task.id}" title="${esc(task.title)}">${task.is_subtask ? '↳ ' : ''}${esc(task.title)}</a>
         ${task.description ? `<p class="card-desc">${esc(task.description)}</p>` : ''}
-        ${task.sender_name ? `<p class="card-sender"${task.self_assigned ? ' hidden' : ''}>${esc(T.taskFrom)} <strong>${esc(task.sender_name)}</strong></p>` : ''}
         <div class="card-meta-row">
-          <a class="card-effort" href="/tasks/${task.id}#effort">${taskText('План', 'Plan')} ${minutesText(task.rollup_planned_minutes)} · ${taskText('факт', 'actual')} ${minutesText(task.rollup_fact_minutes)}${task.estimate_state === 'partial' ? ` · ${taskText('частично', 'partial')}` : ''}</a>
-          ${assignee ? `<div class="card-assignee" title="${esc(T.taskAssignee)}: ${esc(assignee)}"><svg width="13" height="13" role="img" aria-label="${esc(T.taskAssignee)}"><use href="#person-icon"/></svg><span>${esc(assignee)}</span>${coworkers.length ? `<details class="assignee-summary"><summary>+${coworkers.length} · ${taskText('соисполнители', 'co-assignees')}</summary><ul>${coworkers.map(person => `<li>${esc(person.name)}</li>`).join('')}</ul></details>` : ''}</div>` : ''}
+          ${coworkers.length ? `<details class="card-people"><summary>${personHTML(assignee)}<span class="card-people-count" title="${taskText('Соисполнители', 'Co-assignees')}">+${coworkers.length}<span class="sr-only"> ${taskText('соисполнители', 'co-assignees')}</span></span></summary><ul>${coworkers.map(person => `<li>${personHTML(person)}</li>`).join('')}</ul></details>` : assignee ? personHTML(assignee) : ''}
+          ${task.sender_name ? `<p class="card-sender"${task.self_assigned ? ' hidden' : ` title="${esc(T.taskFrom)} ${esc(task.sender_name)}"`}>${esc(T.taskFrom)} <strong>${esc(task.sender_name)}</strong></p>` : ''}
           ${dl ? `<span class="card-deadline ${dueClass}">${esc(dlDisplay)} · ${esc(DUE_LABELS[task.deadline_status])}</span>` : ''}
-          <span class="prio-badge prio-badge-${esc(prio)}">${esc(prioLabel)}</span>
+          ${task.rollup_planned_minutes !== null || task.rollup_fact_minutes ? `<a class="card-effort" href="/tasks/${task.id}#effort">${taskText('План', 'Plan')} ${minutesText(task.rollup_planned_minutes)} · ${taskText('факт', 'actual')} ${minutesText(task.rollup_fact_minutes)}${task.estimate_state === 'partial' ? ` · ${taskText('частично', 'partial')}` : ''}</a>` : ''}
           ${task.comment_count ? `<a class="card-comments" href="/tasks/${task.id}#comments">${task.comment_count} ${taskText('комм.', 'comments')}${task.unread_comments ? ` · ${task.unread_comments} ${taskText('новых', 'new')}` : ''}</a>` : ''}
-          ${task.checklist_total ? `<a href="/tasks/${task.id}#checklists">${taskText('Чек-листы', 'Checklists')} ${task.checklist_done}/${task.checklist_total}</a>` : ''}
-          ${task.subtask_total ? `<a href="/tasks/${task.id}#subtasks">${taskText('Подзадачи', 'Subtasks')} ${task.subtask_done}/${task.subtask_total}</a>` : ''}
+          ${task.attachment_count ? `<a href="/tasks/${task.id}#attachments">${taskText('Вложения', 'Attachments')} ${task.attachment_count}</a>` : ''}
+          ${[['checklists', taskText('Чек-листы', 'Checklists'), task.checklist_done, task.checklist_total], ['subtasks', taskText('Подзадачи', 'Subtasks'), task.subtask_done, task.subtask_total]]
+            .filter(([, , , total]) => total).map(([section, label, done, total]) => `<a href="/tasks/${task.id}#${section}">${label} ${done}/${total}</a>`).join('')}
+        </div>
+        <div class="card-footer">
+          <span class="card-status-age">${taskText('В статусе:', 'In status:')} <span data-column-entered="${task.column_entered_at}">${esc(columnAgeText(task.column_entered_at, Date.now()))}</span></span>
+          <span class="prio-badge prio-badge-${esc(prio)}">${esc(prioLabel)}</span>
         </div>
       </div>
       <details class="card-menu"><summary aria-label="${taskText('Действия с задачей', 'Task actions')}">⋯</summary><div class="card-menu-items">
+        <a class="btn-ghost" href="/tasks/${task.id}#status">${taskText('Статус', 'Status')}</a>
         ${[['deadline', 'Срок', 'Deadline'], ['assignee', 'Исполнитель', 'Assignee'], ['priority', 'Приоритет', 'Priority']].map(([key, ru, en]) => `<button type="button" class="btn-ghost" data-task-command="${key}" data-id="${task.id}">${taskText(ru, en)}</button>`).join('')}
-        <a class="btn-ghost" href="/tasks/${task.id}">${taskText('Все действия', 'All actions')}</a>
+        <a class="btn-ghost" href="/tasks/${task.id}#properties">${taskText('Все действия', 'All actions')}</a>
       </div></details>
       <div class="card-actions">
         <button class="card-action-btn btn-edit" aria-label="${taskText('Редактировать', 'Edit')}"><svg width="13" height="13" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4z"/></svg></button>
@@ -739,6 +877,7 @@ function initCardDrop(list) {
     e.preventDefault();
     list.classList.remove('drag-over');
     const card = draggedCard;
+    const active = card.contains(document.activeElement) ? document.activeElement : null;
     const originalList = card.parentElement;
     const originalNext = card.nextElementSibling === placeholder ? placeholder.nextElementSibling : card.nextElementSibling;
     const previousColumn = card.dataset.colId;
@@ -758,11 +897,17 @@ function initCardDrop(list) {
         throw new Error(error.error || T.taskSaveError);
       }
       const task = await response.json();
-      if (boundedBoard) location.reload();
-      else replaceCard(task);
+      if (boundedBoard) {
+        saveWorkspacePosition(card.querySelector('.card-title'));
+        location.reload();
+      } else {
+        const updated = replaceCard(task);
+        if (active) updated?.querySelector('.card-title').focus({preventScroll: true});
+      }
     } catch (error) {
       originalList.insertBefore(card, originalNext?.parentElement === originalList ? originalNext : null);
       card.dataset.colId = previousColumn;
+      active?.focus({preventScroll: true});
       showToast(error.message || T.taskSaveError, 'error');
     } finally {
       movingCard = false;
@@ -1051,6 +1196,7 @@ function buildColumnHTML(col) {
 $('#btn-add-column')?.addEventListener('click', showAddColumnUI);
 $('#btn-add-column-inline')?.addEventListener('click', showAddColumnUI);
 $('#btn-add-task-topbar')?.addEventListener('click', () => openTaskModal());
+$('[data-create-task]')?.addEventListener('click', () => openTaskModal());
 
 /* ── Column templates ─────────────────────────────────────────────────────── */
 const templateModal = $('#column-template-modal');
@@ -1162,13 +1308,20 @@ $('#btn-add-board')?.addEventListener('click', () => openBoardModal('new'));
 
 document.addEventListener('click', e => {
   const editBtn = e.target.closest('.board-nav-edit');
-  if (editBtn) {
+  if (editBtn && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
     e.preventDefault();
+    editBtn.closest('details').open = false;
     openBoardModal('edit', {
       id:    editBtn.dataset.id,
       name:  editBtn.dataset.name,
       color: editBtn.dataset.color,
     });
+  }
+  const access = e.target.closest('[data-board-access]');
+  if (access && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    access.closest('details').open = false;
+    $('#btn-share')?.click();
   }
 });
 
@@ -1217,7 +1370,21 @@ $('#tag-add-form')?.addEventListener('submit', e => {
     row.className = 'tag-pill';
     row.style.setProperty('--tc', tag.color);
     row.dataset.id = tag.id;
-    row.innerHTML = `<span class="tag-dot" style="background:${tag.color}"></span><span>${esc(tag.name)}</span><button class="tag-del-btn" data-id="${tag.id}">✕</button>`;
+    const filterUrl = new URL(location.href);
+    filterUrl.searchParams.delete('task_id');
+    filterUrl.searchParams.set('tag_id', tag.id);
+    const filter = document.createElement('a');
+    filter.className = 'tag-filter-link';
+    filter.href = filterUrl;
+    filter.dataset.filterTag = tag.id;
+    filter.innerHTML = `<span class="tag-dot" style="background:${tag.color}"></span>${esc(tag.name)}`;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'tag-del-btn';
+    remove.dataset.id = tag.id;
+    remove.setAttribute('aria-label', `${LANG === 'ru' ? 'Удалить метку' : 'Delete tag'}: ${tag.name}`);
+    remove.textContent = '×';
+    row.append(filter, remove);
     $('#sidebar-tags-list').appendChild(row);
     const opt = new Option(tag.name, tag.id);
     opt.dataset.color = tag.color;
@@ -1247,9 +1414,11 @@ $('#sidebar-tags-list')?.addEventListener('click', async e => {
     return;
   }
 
-  // Tag filter — click on the pill itself
-  const pill = e.target.closest('.tag-pill');
-  if (pill) setTagFilter(Number(pill.dataset.id) === activeFilterTagId ? null : pill.dataset.id);
+  const filter = e.target.closest('[data-filter-tag]');
+  if (filter && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    setTagFilter(Number(filter.dataset.filterTag) === activeFilterTagId ? null : filter.dataset.filterTag);
+  }
 });
 
 /* ── Tag filter logic ──────────────────────────────────────────────────────── */
@@ -1272,8 +1441,7 @@ $('#filter-chip-clear')?.addEventListener('click', () => setTagFilter(null));
 
 /* ── ESC ───────────────────────────────────────────────────────────────────── */
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && !taskModal?.open && !taskDetails?.open) {
-    if (drawerLayout.matches && !sidebar.inert) setSidebar(false);
+  if (e.key === 'Escape' && !e.defaultPrevented && !document.querySelector('dialog[open]')) {
     closeBoardModal();
     closeColModal();
     closeAddColModal();
@@ -1371,4 +1539,15 @@ if (typeof IS_OWNER !== 'undefined' && IS_OWNER && !READONLY) {
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && shareModal?.style.display === 'flex') closeShareModal();
   });
+}
+
+const boardActionUrl = new URL(location.href);
+const boardAction = boardActionUrl.searchParams.get('board_action');
+if (boardAction) {
+  boardActionUrl.searchParams.delete('board_action');
+  history.replaceState(history.state, '', boardActionUrl);
+  if (boardAction === 'new') openBoardModal('new');
+  else if (boardAction === 'edit' && IS_OWNER) $('.board-nav-edit')?.click();
+  else if (boardAction === 'access' && IS_OWNER) $('#btn-share')?.click();
+  else if (boardAction === 'task' && !READONLY) openTaskModal();
 }

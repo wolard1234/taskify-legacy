@@ -1,3 +1,4 @@
+{% from 'workspace_icons.html' import icon, symbols %}
 <!DOCTYPE html>
 <html lang="{{ lang }}">
 <head>
@@ -5,12 +6,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>ЦККО — {{ 'Вход' if lang == 'ru' else 'Sign in' }}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}"/>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/workspace.css') }}"/>
 </head>
 <body class="auth-page">
-  <div class="auth-card">
+  {{ symbols() }}
+  <main class="auth-card">
 
     <div class="auth-logo">
-      <span class="auth-logo-text">ЦККО</span>
+      {{ icon('logo') }} <span class="auth-logo-text">ЦККО</span>
     </div>
 
     <h1 class="auth-title">{{ 'Войдите через Telegram' if lang == 'ru' else 'Sign in via Telegram' }}</h1>
@@ -23,9 +26,9 @@
       {% endif %}
     </p>
 
-    <div class="auth-steps">
-      <div class="auth-step">
-        <span class="auth-step-num">1</span>
+    <ol class="auth-steps">
+      <li class="auth-step">
+        <span class="auth-step-num" aria-hidden="true">1</span>
         <div>
           {% if lang == 'ru' %}
             Откройте рабочий бот в Telegram
@@ -33,9 +36,9 @@
             Open your work bot in Telegram
           {% endif %}
         </div>
-      </div>
-      <div class="auth-step">
-        <span class="auth-step-num">2</span>
+      </li>
+      <li class="auth-step">
+        <span class="auth-step-num" aria-hidden="true">2</span>
         <div>
           {% if lang == 'ru' %}
             {{ 'Бот выдаст ссылку именно на запрошенную задачу.' if next_path.startswith('/tasks/') else 'Нажмите кнопку «Веб-панель».' }}
@@ -43,9 +46,9 @@
             {{ 'The bot will give you a link to the requested task.' if next_path.startswith('/tasks/') else 'Tap Web panel.' }}
           {% endif %}
         </div>
-      </div>
-      <div class="auth-step">
-        <span class="auth-step-num">3</span>
+      </li>
+      <li class="auth-step">
+        <span class="auth-step-num" aria-hidden="true">3</span>
         <div>
           {% if lang == 'ru' %}
             Откройте ссылку и подтвердите вход. Ссылка действует 5 минут.
@@ -53,18 +56,18 @@
             Open the link and confirm. The link expires in 5 minutes.
           {% endif %}
         </div>
-      </div>
-    </div>
+      </li>
+    </ol>
 
     {% if invalid %}
     <div class="auth-error" role="alert">{{ 'Ссылка недействительна. Запросите новую в боте.' if lang == 'ru' else 'This link is invalid. Request a new one in the bot.' }}</div>
     {% endif %}
 
-    {% if bot_link %}<a class="btn-ghost auth-telegram" href="{{ bot_link }}">{{ 'Открыть Telegram' if lang == 'ru' else 'Open Telegram' }}</a>{% endif %}
+    {% if bot_link %}<a class="btn-primary auth-telegram" href="{{ bot_link }}">{{ 'Открыть Telegram' if lang == 'ru' else 'Open Telegram' }}</a>{% endif %}
 
     <div class="auth-lang">
-      <a href="{{ url_for('set_lang', lang='ru', next='/login', return_to=next_path) }}" class="lang-btn {% if lang == 'ru' %}active{% endif %}">RU</a>
-      <a href="{{ url_for('set_lang', lang='en', next='/login', return_to=next_path) }}" class="lang-btn {% if lang == 'en' %}active{% endif %}">EN</a>
+      <a href="{{ url_for('set_lang', lang='ru', next='/login', return_to=next_path) }}" class="lang-btn{% if lang == 'ru' %} active{% endif %}" lang="ru" aria-label="Русский"{% if lang == 'ru' %} aria-current="true"{% endif %}>RU</a>
+      <a href="{{ url_for('set_lang', lang='en', next='/login', return_to=next_path) }}" class="lang-btn{% if lang == 'en' %} active{% endif %}" lang="en" aria-label="English"{% if lang == 'en' %} aria-current="true"{% endif %}>EN</a>
     </div>
     </div>
 
@@ -78,6 +81,6 @@
     <noscript>{{ 'Для подтверждения входа включите JavaScript.' if lang == 'ru' else 'Enable JavaScript to confirm sign-in.' }}</noscript>
     <script src="{{ url_for('static', filename='js/login.js') }}" defer></script>
 
-  </div>
+  </main>
 </body>
 </html>

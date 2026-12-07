@@ -3,6 +3,7 @@ from contextlib import closing
 from pathlib import Path
 from sqlite3 import IntegrityError
 from tempfile import TemporaryDirectory
+from time import sleep
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -50,6 +51,25 @@ class TaskCommandsTests(TestCase):
         sign_in(self.client, self.other)
         self.assertEqual(self.client.get(sync).status_code, 404)
         self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_column_timer_tracks_entry_not_other_edits(self):
+        task = db.add_task(self.owner, self.board, self.todo, "Таймер статуса")
+        url = f"/api/tasks/{task['id']}"
+        with closing(db.get_connection()) as conn, conn:
+            conn.execute("UPDATE tasks SET created_at='2025-01-01 10:00:00' WHERE id=?", (task["id"],))
+        initial = self.client.get(url).json["column_entered_at"]
+        moved = self.client.post(url + "/move", json={"version": 1, "column_id": self.doing}).json
+        self.assertGreater(moved["column_entered_at"], initial)
+        self.assertEqual(self.client.get(url).json["column_entered_at"], moved["column_entered_at"])
+        entered = moved["column_entered_at"]
+        sleep(1)
+        edited = self.client.patch(url, json={"version": 2, "title": "Без сброса"}).json
+        self.assertEqual(edited["column_entered_at"], entered)
+        reordered = self.client.post(url + "/move", json={"version": 3, "column_id": self.doing}).json
+        self.assertEqual(reordered["column_entered_at"], entered)
+        returned = self.client.post(url + "/move", json={"version": 4, "column_id": self.todo}).json
+        self.assertGreater(returned["column_entered_at"], entered)
+        self.assertEqual(self.client.get(url).json["column_entered_at"], returned["column_entered_at"])
 
     def test_persistent_order_archive_and_protected_delete(self):
         first = db.add_task(self.owner, self.board, self.todo, "Первая")
@@ -150,7 +170,9 @@ class TaskCommandsTests(TestCase):
         comment_id = first.json["id"]
         reader = app.test_client()
         sign_in(reader, self.worker)
-        self.assertEqual(reader.get(path + "/comments").json["comments"][0]["body"], body["body"])
+        discussion = reader.get(path + "/comments").json
+        self.assertEqual(discussion["comments"][0]["body"], body["body"])
+        self.assertEqual(discussion["comment_count"], 1)
         second = self.client.post(path + "/comments", json={"body": "Новый после открытия"})
         self.assertEqual(reader.post(path + "/comments/read", json={"ids": [comment_id]}).json["unread"], 1)
         self.assertEqual(reader.get(path).json["unread_comments"], 1)
@@ -162,7 +184,9 @@ class TaskCommandsTests(TestCase):
         self.assertEqual(self.client.patch(comment_url, json={"version": 1, **body, "body": "Правка"}).json["version"], 2)
         self.assertEqual(self.client.delete(comment_url, json={"version": 1}).status_code, 409)
         self.assertEqual(self.client.delete(comment_url, json={"version": 2}).status_code, 200)
-        comments = {c["id"]: c for c in reader.get(path + "/comments").json["comments"]}
+        discussion = reader.get(path + "/comments").json
+        self.assertEqual(discussion["comment_count"], 2)
+        comments = {c["id"]: c for c in discussion["comments"]}
         self.assertIsNone(comments[comment_id]["body"])
         self.assertEqual(comments[reply.json["id"]]["parent_id"], comment_id)
         self.assertTrue(comments[second.json["id"]]["unread"])

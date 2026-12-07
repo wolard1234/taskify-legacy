@@ -203,10 +203,15 @@ def notification_message(conn, row, reasons):
     if ready_files:
         text += f"\nГотовых вложений: {ready_files}"
     buttons = [[InlineKeyboardButton(text="Открыть задачу", callback_data=f"task:view:{task['id']}")]]
+    origin = web_origin()
     if comment_id is not None:
         buttons.append([InlineKeyboardButton(text="Комментарии", callback_data=f"comments:l:{task['id']:x}")])
         parent = comment["parent_id"] or comment_id
         buttons.append([InlineKeyboardButton(text="Ответить", callback_data=f"comments:r:{task['id']:x}:{parent:x}")])
+        if origin.startswith("https://"):
+            buttons[-1].append(InlineKeyboardButton(text="Обсуждение в вебе", url=f"{origin}/tasks/{task['id']}?section=comments"))
+    elif ready_files and origin.startswith("https://"):
+        buttons.append([InlineKeyboardButton(text="Вложения в вебе", url=f"{origin}/tasks/{task['id']}?section=attachments")])
     return text, buttons
 
 

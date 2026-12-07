@@ -42,6 +42,27 @@ class TaskRoutingTests(TestCase):
     def sign_in(self, name):
         sign_in(self.client, self.users[name])
 
+    def test_task_fields_are_limited_to_editable_boards(self):
+        owner, worker = self.users["outsider"], self.users["worker"]
+        other = db.add_board(owner, "Shared editor board")["id"]
+        db.add_board_member(other, user_id=self.users["sender"], role="editor")
+        db.add_board_member(other, user_id=worker, role="viewer")
+        tag = db.add_tag(owner, "Other board owner tag")
+        db.add_tag(self.users["owner"], "Source tag")
+        self.client.get(f"/?board_id={self.source}")
+        path = f"/api/boards/{other}/task-fields"
+        response = self.client.get(path)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["columns"], db.get_columns(other))
+        self.assertEqual(response.json["tags"], [tag])
+        self.assertEqual(set(response.json["assignees"]), {str(self.users[name]) for name in ("outsider", "sender", "worker")})
+        with self.client.session_transaction() as state:
+            self.assertEqual(state["active_board_id"], self.source)
+        self.sign_in("worker")
+        self.assertEqual(self.client.get(path).status_code, 404)
+        self.sign_in("guest")
+        self.assertEqual(self.client.get(path).status_code, 404)
+
     def test_disabled_member_keeps_existing_assignment_without_new_assignments_or_deliveries(self):
         owner, worker = self.users["owner"], self.users["worker"]
         deadline = (datetime.now() + timedelta(hours=3)).strftime("%Y-%m-%d %H:%M")
@@ -98,7 +119,7 @@ class TaskRoutingTests(TestCase):
         page = self.client.get(f"/?board_id={self.source}").get_data(as_text=True)
         self.assertIn('<p class="card-sender" hidden>От <strong>@sender</strong></p>', page)
         self.assertIn('title="Исполнитель: @sender"', page)
-        self.assertIn('aria-label="Исполнитель"><use href="#person-icon"', page)
+        self.assertIn('aria-hidden="true">S</span><span class="card-person-name"><span class="sr-only">Исполнитель: </span>@sender', page)
         self.assertEqual(self.queued_assignments(), [(self.users["sender"], self.users["worker"])])
 
     def test_department_permissions(self):
@@ -162,7 +183,7 @@ class TaskRoutingTests(TestCase):
         self.assertEqual(response.json["assignee_id"], no_username)
         page = self.client.get(f"/?board_id={self.target}").get_data(as_text=True)
         self.assertIn('title="Исполнитель: Петров Пётр"', page)
-        self.assertIn('<p class="card-sender">От <strong>@lead</strong></p>', page)
+        self.assertIn('<p class="card-sender" title="От @lead">От <strong>@lead</strong></p>', page)
 
     def test_removing_lead_disables_route(self):
         self.sign_in("owner")

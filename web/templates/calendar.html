@@ -1,22 +1,17 @@
+{% extends 'workspace.html' %}
 {% from 'duration_fields.html' import duration_fields %}
-<!doctype html>
-<html lang="{{ tr('ru', 'en') }}">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="csrf-token" content="{{ session.csrf }}">
-  <meta name="actor-id" content="{{ g.user.id }}">
-  <title>Рабочий календарь — ЦККО</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+{% block title %}{{ tr('Рабочий календарь', 'Work calendar') }} — ЦККО{% endblock %}
+{% block head %}
   <script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/calendar.js') }}"></script>
-</head>
-<body class="organization-page">
-<main class="task-list-page report-page" data-calendar="{{ url_for('work_calendar', user_id=calendar.user.id, **{'from': start, 'to': end}) }}" data-version="{{ calendar.version }}">
-  {% include 'task_navigation.html' %}
-  <h1>Рабочий календарь</h1>
+{% endblock %}
+{% block content %}
+<main class="task-list-page report-page" id="workspace-content" tabindex="-1" data-calendar="{{ url_for('work_calendar', user_id=calendar.user.id, **{'from': start, 'to': end}) }}" data-version="{{ calendar.version }}">
+  <a class="btn-ghost" href="{{ calendar_back or calendar_period }}">← {{ tr('К отчёту', 'Back to report') }}</a>
+  <h1>{{ tr('Рабочий календарь', 'Work calendar') }}</h1>
   <p>{{ calendar.user.name }} · {{ work_zone }}. По умолчанию: 8 ч понедельник–пятница. Исключения заменяют ёмкость одного дня.</p>
   <form method="get" class="task-filters"><div class="task-filter-row">
+    {% if calendar_back %}<input type="hidden" name="return_to" value="{{ calendar_back }}">{% endif %}
     <label>С <input class="form-input" type="date" name="from" required value="{{ start }}"></label>
     <label>По <input class="form-input" type="date" name="to" required value="{{ end }}"></label>
     <button type="submit" class="btn-primary">Применить</button>
@@ -54,5 +49,4 @@
     {% for day, minutes in calendar.days.items() %}<div{% if not minutes %} class="calendar-off"{% endif %}><time datetime="{{ day }}">{{ day }}</time><strong>{{ minutes|minutes }}</strong></div>{% endfor %}
   </div></section>
 </main>
-</body>
-</html>
+{% endblock %}

@@ -1,137 +1,41 @@
+{% extends 'workspace.html' %}
 {% from 'deadline_fields.html' import deadline_fields %}
-<!DOCTYPE html>
-<html lang="{{ lang }}">
-<head>
-  <meta charset="UTF-8"/>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content"/>
-  <meta name="csrf-token" content="{{ session.csrf }}"/>
-  <meta name="actor-id" content="{{ user.id }}"/>
-  <title>ЦККО — {{ active_board.name }}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}"/>
-</head>
-<body class="app-layout">
-<svg width="0" height="0" aria-hidden="true" style="position:absolute">
-  <symbol id="person-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-    <circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/>
-  </symbol>
-</svg>
-
-<!-- ── Sidebar ──────────────────────────────────────────────────────────────── -->
-<aside class="sidebar" id="sidebar">
-  <div class="sidebar-header">
-    <div class="sidebar-logo">
-      <span class="sidebar-brand">ЦККО</span>
-    </div>
-    <button class="sidebar-toggle-btn" id="sidebar-collapse" title="{{ 'Свернуть' if lang == 'ru' else 'Collapse' }}">
-      <svg width="16" height="16" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M15 19l-7-7 7-7"/></svg>
-    </button>
-  </div>
-
-  <div class="sidebar-section-label">{{ 'Доски' if lang == 'ru' else 'Boards' }}</div>
-
-  <nav class="boards-nav" id="boards-nav">
-    {% for b in boards %}
-    <a href="{{ url_for('board', board_id=b.id) }}"
-       class="board-nav-item {% if b.id == active_board.id %}active{% endif %}"
-       data-id="{{ b.id }}">
-      <span class="board-nav-dot" style="background:{{ b.color }}"></span>
-      <span class="board-nav-name">{{ b.name }}</span>
-      {% if b.id == active_board.id %}
-      <button class="board-nav-edit" data-id="{{ b.id }}" data-name="{{ b.name }}" data-color="{{ b.color }}" title="{{ 'Редактировать' if lang == 'ru' else 'Edit' }}">
-        <svg width="12" height="12" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4z"/></svg>
-      </button>
-      {% endif %}
-    </a>
-    {% endfor %}
-  </nav>
-
-  <button class="btn-add-board" id="btn-add-board">
-    <svg width="14" height="14" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2.5" stroke-linecap="round" d="M12 5v14M5 12h14"/></svg>
-    {{ 'Новая доска' if lang == 'ru' else 'New board' }}
+{% from 'workspace_icons.html' import icon %}
+{% from 'avatar.html' import avatar_view %}
+{% macro card_person(person) %}
+  {% set avatar = assignee_avatar(person) %}
+  {% set name = assignees.get(person.user_id, person.name) %}
+  {% set role = tr('Исполнитель', 'Assignee') if person.role == 'primary' else tr('Соисполнитель', 'Co-assignee') %}
+  <span class="card-person" title="{{ role }}: {{ name }}">{{ avatar_view(avatar, 'card-avatar', lazy=true) }}<span class="card-person-name"><span class="sr-only">{{ role }}: </span>{{ name }}</span></span>
+{% endmacro %}
+{% set column_move_handle %}
+  <button type="button" class="icon-btn column-move-handle" aria-keyshortcuts="ArrowLeft ArrowRight"
+          aria-label="{{ tr('Переместить столбец', 'Move column') }}"
+          title="{{ tr('Перетащите столбец или используйте стрелки ← →', 'Drag the column or use the ← → keys') }}">
+    <svg width="12" height="16" viewBox="0 0 12 16" fill="currentColor" aria-hidden="true">
+      <circle cx="3.5" cy="3" r="1.4"/><circle cx="8.5" cy="3" r="1.4"/>
+      <circle cx="3.5" cy="8" r="1.4"/><circle cx="8.5" cy="8" r="1.4"/>
+      <circle cx="3.5" cy="13" r="1.4"/><circle cx="8.5" cy="13" r="1.4"/>
+    </svg>
   </button>
-
-  {% if shared_boards %}
-  <div class="sidebar-divider"></div>
-  <a class="btn-ghost" href="{{ url_for('archive_page') }}">{{ 'Архив задач' if lang == 'ru' else 'Task archive' }}</a>
-  <a class="btn-ghost" href="{{ url_for('notification_settings') }}">{{ 'Уведомления' if lang == 'ru' else 'Notifications' }}</a>
-  <div class="sidebar-section-label">{{ 'Общие доски' if lang == 'ru' else 'Shared with me' }}</div>
-  <nav class="boards-nav">
-    {% for b in shared_boards %}
-    <a href="{{ url_for('board', board_id=b.id) }}"
-       class="board-nav-item {% if b.id == active_board.id %}active{% endif %}">
-      <span class="board-nav-dot" style="background:{{ b.color }}"></span>
-      <span class="board-nav-name">{{ b.name }}</span>
-    </a>
-    {% endfor %}
-  </nav>
-  {% endif %}
-
-  {% if is_admin %}
-  <div class="sidebar-divider"></div>
-  <a class="board-nav-item" href="{{ url_for('admin') }}">{{ 'Сотрудники и доступ' if lang == 'ru' else 'Employees and access' }}</a>
-  {% endif %}
-  <div class="sidebar-divider"></div>
-  <div class="sidebar-section-label">{{ 'Теги' if lang == 'ru' else 'Tags' }}</div>
-
-  <div class="tags-list" id="sidebar-tags-list">
-    {% for t in tags %}
-    <div class="tag-pill" data-id="{{ t.id }}" style="--tc:{{ t.color }}">
-      <span class="tag-dot" style="background:{{ t.color }}"></span>
-      <span>{{ t.name }}</span>
-      <button class="tag-del-btn" data-id="{{ t.id }}">✕</button>
-    </div>
-    {% endfor %}
-    {% if not tags %}
-    <p class="sidebar-empty" id="tags-empty">{{ 'Нет тегов' if lang == 'ru' else 'No tags' }}</p>
-    {% endif %}
-  </div>
-
-  <form class="tag-add-form" id="tag-add-form">
-    <input type="text" id="tag-name-input" class="sidebar-input" placeholder="{{ 'Новый тег...' if lang == 'ru' else 'New tag...' }}" maxlength="30"/>
-    <input type="color" id="tag-color-input" value="#5b6af0" class="color-picker-sm"/>
-    <button type="submit" class="btn-icon-accent">
-      <svg width="14" height="14" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2.5" stroke-linecap="round" d="M12 5v14M5 12h14"/></svg>
-    </button>
-    <p data-form-status role="status" class="form-status"></p>
-  </form>
-
-  <div class="sidebar-footer">
-    <span class="sidebar-user">
-      <svg width="14" height="14" aria-hidden="true"><use href="#person-icon"/></svg>
-      {{ user.username or 'User' }}
-    </span>
-    <div class="lang-toggle">
-      <a href="{{ url_for('set_lang', lang='ru', next=url_for('board', board_id=active_board.id)) }}" class="lang-btn {% if lang == 'ru' %}active{% endif %}">RU</a>
-      <a href="{{ url_for('set_lang', lang='en', next=url_for('board', board_id=active_board.id)) }}" class="lang-btn {% if lang == 'en' %}active{% endif %}">EN</a>
-    </div>
-    <form method="post" action="{{ url_for('logout') }}">
-    <input type="hidden" name="csrf" value="{{ session.csrf }}"/>
-    <button type="submit" class="btn-icon-muted" aria-label="{{ 'Выйти' if lang == 'ru' else 'Log out' }}" title="{{ 'Выйти' if lang == 'ru' else 'Log out' }}">
-      <svg width="16" height="16" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a2 2 0 01-2 2H5a2 2 0 01-2-2V7a2 2 0 012-2h6a2 2 0 012 2v1"/></svg>
-    </button>
-    </form>
-  </div>
-</aside>
-<div class="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true"></div>
-
+{% endset %}
+{% block title %}ЦККО — {{ active_board.name }}{% endblock %}
+{% block body_class %}app-layout{% endblock %}
+{% block content %}
 <!-- ── Main ──────────────────────────────────────────────────────────────────── -->
-<div class="main-area" data-current-board="{{ active_board.id }}">
+<main class="main-area" id="workspace-content" tabindex="-1" data-current-board="{{ active_board.id }}">
 
   <!-- Topbar -->
   <header class="topbar">
-    <button class="topbar-menu-btn" id="sidebar-open" aria-controls="sidebar" aria-expanded="false"
-            title="{{ 'Меню досок' if lang == 'ru' else 'Board menu' }}">
-      <svg width="20" height="20" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 6h16M4 12h16M4 18h16"/></svg>
-    </button>
     <div class="topbar-board-info">
       <span class="topbar-board-dot" style="background:{{ active_board.color }}"></span>
-      <h1 class="topbar-board-name">{{ active_board.name }}</h1>
+      <h1 class="topbar-board-name">{% include 'workspace_breadcrumb.html' %}</h1>
     </div>
     <div class="topbar-stats">
       <span class="filter-chip" id="filter-chip" hidden>
         <span class="filter-chip-dot" id="filter-chip-dot"></span>
         <span id="filter-chip-name"></span>
-        <button class="filter-chip-x" id="filter-chip-clear" title="{{ 'Сбросить фильтр' if lang == 'ru' else 'Clear filter' }}">✕</button>
+        <button class="filter-chip-x" id="filter-chip-clear" aria-label="{{ tr('Сбросить фильтр', 'Clear filter') }}" title="{{ tr('Сбросить фильтр', 'Clear filter') }}">✕</button>
       </span>
       <span class="stat-chip stat-todo" title="{{ 'К выполнению' if lang == 'ru' else 'To Do' }}">{{ stats.todo }}</span>
       <span class="stat-chip stat-wip"  title="{{ 'В процессе' if lang == 'ru' else 'In Progress' }}">{{ stats.in_progress }}</span>
@@ -143,7 +47,7 @@
       <span>{{ 'Поделиться' if lang == 'ru' else 'Share' }}</span>
     </button>
     {% endif %}
-    <button class="btn-topbar btn-topbar-accent" id="btn-add-task-topbar" {% if readonly|default(false) %}style="display:none"{% endif %}>
+    <button class="btn-topbar btn-topbar-accent" id="btn-add-task-topbar" aria-label="{{ tr('Создать задачу', 'Create task') }}" {% if readonly|default(false) %}style="display:none"{% endif %}>
       <svg width="14" height="14" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2.5" stroke-linecap="round" d="M12 5v14M5 12h14"/></svg>
       {{ 'Задача' if lang == 'ru' else 'Task' }}
     </button>
@@ -153,27 +57,17 @@
       <span>{{ 'Столбец' if lang == 'ru' else 'Column' }}</span>
     </button>
   </header>
+  <p class="board-session" data-board-session role="status" hidden></p>
+  {% include 'workspace_views.html' %}
   <div class="board-filters">
-    {% include 'task_navigation.html' %}
     {% include 'task_filters.html' %}
   </div>
 
   <!-- Board -->
-  {% set column_move_handle %}
-    <button type="button" class="icon-btn column-move-handle" aria-keyshortcuts="ArrowLeft ArrowRight"
-            aria-label="{{ 'Переместить столбец' if lang == 'ru' else 'Move column' }}"
-            title="{{ 'Перетащите столбец или используйте стрелки ← →' if lang == 'ru' else 'Drag the column or use the ← → keys' }}">
-      <svg width="12" height="16" viewBox="0 0 12 16" fill="currentColor" aria-hidden="true">
-        <circle cx="3.5" cy="3" r="1.4"/><circle cx="8.5" cy="3" r="1.4"/>
-        <circle cx="3.5" cy="8" r="1.4"/><circle cx="8.5" cy="8" r="1.4"/>
-        <circle cx="3.5" cy="13" r="1.4"/><circle cx="8.5" cy="13" r="1.4"/>
-      </svg>
-    </button>
-  {% endset %}
   <div class="board-scroll">
     <div class="board" id="board">
       {% for col in columns %}
-      <div class="column" data-col-id="{{ col.id }}" id="column-{{ col.id }}">
+      <div class="column" data-col-id="{{ col.id }}" data-status="{{ 'done' if col.is_done else col.key or 'custom' }}" id="column-{{ col.id }}">
         <div class="column-header">
           <div class="column-header-left">
             {% if not readonly|default(false) %}
@@ -209,31 +103,41 @@
               </div>
               {% endif %}
                <a class="card-number" href="{{ url_for('task_page', task_id=task.id) }}">CKKO-{{ task.id }}</a>
-               <button type="button" class="card-title" aria-haspopup="dialog">{% if task.parent_task_id %}↳ {% endif %}{{ task.title }}</button>
+                <a class="card-title" href="{{ url_for('task_page', task_id=task.id) }}" title="{{ task.title }}">{% if task.parent_task_id %}↳ {% endif %}{{ task.title }}</a>
               {% if task.description %}
               <p class="card-desc">{{ task.description }}</p>
               {% endif %}
-              {% if task.sender_name %}
-              <p class="card-sender"{% if task.self_assigned %} hidden{% endif %}>{{ 'От' if lang == 'ru' else 'From' }} <strong>{{ task.sender_name }}</strong></p>
-              {% endif %}
               <div class="card-meta-row">
-                 {% if task.assignees %}
-                 {% set assignee = assignees.get(task.assignee_id, task.assignees[0].name) %}
-                {% set assignee_label = 'Исполнитель' if lang == 'ru' else 'Assignee' %}
-                 <div class="card-assignee" title="{{ assignee_label }}: {{ assignee }}"><svg width="13" height="13" role="img" aria-label="{{ assignee_label }}"><use href="#person-icon"/></svg>{% include 'task_assignees.html' %}</div>
-                {% endif %}
+                 {% if task.assignees|length > 1 %}
+                   <details class="card-people">
+                     <summary>{{ card_person(task.assignees[0]) }}<span class="card-people-count" title="{{ tr('Соисполнители', 'Co-assignees') }}">+{{ task.assignees|length - 1 }}<span class="sr-only"> {{ tr('соисполнители', 'co-assignees') }}</span></span></summary>
+                     <ul>{% for person in task.assignees[1:] %}<li>{{ card_person(person) }}</li>{% endfor %}</ul>
+                   </details>
+                 {% elif task.assignees %}
+                   {{ card_person(task.assignees[0]) }}
+                 {% endif %}
+                  {% if task.sender_name %}
+                    <p class="card-sender"{% if task.self_assigned %} hidden{% else %} title="{{ tr('От', 'From') }} {{ task.sender_name }}"{% endif %}>{{ tr('От', 'From') }} <strong>{{ task.sender_name }}</strong></p>
+                 {% endif %}
                  {% if task.deadline %}
                   <span class="card-deadline due-{{ task.deadline_status }}">
-                   <svg width="11" height="11" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
                     {{ task.deadline | fmt_deadline }} · {{ due_labels[task.deadline_status] }}
                  </span>
                 {% endif %}
-                 <span class="prio-badge prio-badge-{{ task.priority }}">{{ priority_labels[task.priority][lang] }}</span>
+                 {% if task.rollup_planned_minutes is not none or task.rollup_fact_minutes %}
                    <a class="card-effort" href="{{ url_for('task_page', task_id=task.id) }}#effort">{{ tr('План', 'Plan') }} {{ task.rollup_planned_minutes|minutes }} · {{ tr('факт', 'actual') }} {{ task.rollup_fact_minutes|minutes }}{% if task.estimate_state == 'partial' %} · {{ tr('частично', 'partial') }}{% endif %}</a>
+                 {% endif %}
                    {% if task.comment_count %}<a class="card-comments" href="{{ url_for('task_page', task_id=task.id) }}#comments">{{ task.comment_count }} {{ tr('комм.', 'comments') }}{% if task.unread_comments %} · {{ task.unread_comments }} {{ tr('новых', 'new') }}{% endif %}</a>{% endif %}
-                   {% if task.checklist_total %}<a href="{{ url_for('task_page', task_id=task.id) }}#checklists">{{ tr('Чек-листы', 'Checklists') }} {{ task.checklist_done }}/{{ task.checklist_total }}</a>{% endif %}
-                   {% if task.subtask_total %}<a href="{{ url_for('task_page', task_id=task.id) }}#subtasks">{{ tr('Подзадачи', 'Subtasks') }} {{ task.subtask_done }}/{{ task.subtask_total }}</a>{% endif %}
+                    {% if task.attachment_count %}<a href="{{ url_for('task_page', task_id=task.id) }}#attachments">{{ tr('Вложения', 'Attachments') }} {{ task.attachment_count }}</a>{% endif %}
+                    {% for section, label, done, total in [('checklists', tr('Чек-листы', 'Checklists'), task.checklist_done, task.checklist_total), ('subtasks', tr('Подзадачи', 'Subtasks'), task.subtask_done, task.subtask_total)] if total %}
+                     <a href="{{ url_for('task_page', task_id=task.id) }}#{{ section }}">{{ label }} {{ done }}/{{ total }}</a>
+                    {% endfor %}
+                    {% if readonly and task.can_transition and col.id != columns[-1].id %}<a class="card-status" href="{{ url_for('task_page', task_id=task.id) }}#status">{{ tr('Следующий статус', 'Next status') }}</a>{% endif %}
               </div>
+               <div class="card-footer">
+                 <span class="card-status-age">{{ tr('В статусе:', 'In status:') }} <span data-column-entered="{{ task.column_entered_at }}">—</span></span>
+                 <span class="prio-badge prio-badge-{{ task.priority }}">{{ priority_labels[task.priority][lang] }}</span>
+               </div>
             </div>
             {% if not readonly|default(false) %}
             <div class="card-actions">
@@ -246,11 +150,12 @@
             </div>
             <details class="card-menu">
               <summary aria-label="{{ tr('Действия с задачей', 'Task actions') }}" title="{{ tr('Действия с задачей', 'Task actions') }}">⋯</summary>
-              <div class="card-menu-items">
+               <div class="card-menu-items">
+                 <a class="btn-ghost" href="{{ url_for('task_page', task_id=task.id) }}#status">{{ tr('Статус', 'Status') }}</a>
                 {% for command, ru, en in [('deadline', 'Срок', 'Deadline'), ('assignee', 'Исполнитель', 'Assignee'), ('priority', 'Приоритет', 'Priority')] %}
                 <button type="button" class="btn-ghost" data-task-command="{{ command }}" data-id="{{ task.id }}">{{ tr(ru, en) }}</button>
                 {% endfor %}
-                <a class="btn-ghost" href="{{ url_for('task_page', task_id=task.id) }}">{{ tr('Все действия', 'All actions') }}</a>
+                <a class="btn-ghost" href="{{ url_for('task_page', task_id=task.id) }}#properties">{{ tr('Все действия', 'All actions') }}</a>
               </div>
             </details>
             {% endif %}
@@ -273,81 +178,38 @@
       {% endif %}
     </div>
   </div>
-</div>
+</main>
+{% endblock %}
 
-{% if readonly|default(false) %}
-<dialog class="modal task-dialog" id="task-details" aria-labelledby="task-details-title" closedby="any">
-  <div class="modal-hd">
-    <h2 id="task-details-title"></h2>
-    <button type="submit" form="task-details-close" class="modal-close-btn" autofocus aria-label="{{ 'Закрыть' if lang == 'ru' else 'Close' }}">
-      <svg width="18" height="18" fill="none" viewBox="0 0 24 24" aria-hidden="true"><path stroke="currentColor" stroke-width="2.5" stroke-linecap="round" d="M18 6 6 18M6 6l12 12"/></svg>
-    </button>
-  </div>
-  <div class="modal-bd">
-    <div class="form-group">
-      <h3 class="form-label">{{ 'Описание' if lang == 'ru' else 'Description' }}</h3>
-      <p id="task-details-description"></p>
-    </div>
-    <dl class="form-row-2">
-      <div class="form-group">
-        <dt class="form-label">{{ 'Статус' if lang == 'ru' else 'Status' }}</dt>
-        <dd id="task-details-status"></dd>
-      </div>
-      <div class="form-group">
-        <dt class="form-label">{{ 'Приоритет' if lang == 'ru' else 'Priority' }}</dt>
-        <dd id="task-details-priority"></dd>
-      </div>
-      <div class="form-group">
-        <dt class="form-label">{{ 'Дедлайн' if lang == 'ru' else 'Deadline' }}</dt>
-        <dd id="task-details-deadline"></dd>
-      </div>
-      <div class="form-group" id="task-details-tags-row" hidden>
-        <dt class="form-label">{{ 'Теги' if lang == 'ru' else 'Tags' }}</dt>
-        <dd class="card-tags-row" id="task-details-tags"></dd>
-      </div>
-    </dl>
-  </div>
-  {% include 'events.html' %}
-  <form method="dialog" class="modal-ft" id="task-details-close">
-    <button type="button" class="btn-ghost" data-copy-task="">{{ 'Копировать ссылку' if lang == 'ru' else 'Copy link' }}</button>
-    <a class="btn-ghost" data-task-discussion>{{ 'Карточка задачи' if lang == 'ru' else 'Task page' }}</a>
-    <button class="btn-ghost">{{ 'Закрыть' if lang == 'ru' else 'Close' }}</button>
-  </form>
-</dialog>
-
-{% else %}
+{% block overlays %}
+{% if not readonly|default(false) %}
 <!-- ── Task Modal ─────────────────────────────────────────────────────────────── -->
 <dialog class="modal task-dialog" id="task-modal" aria-labelledby="modal-title-text">
   <form method="dialog" id="task-form" data-mutation>
     <div class="modal-hd">
       <h2 id="modal-title-text">{{ 'Новая задача' if lang == 'ru' else 'New task' }}</h2>
-      <button type="button" class="modal-close-btn" id="modal-close" autofocus aria-label="{{ 'Закрыть' if lang == 'ru' else 'Close' }}">
-        <svg width="18" height="18" fill="none" viewBox="0 0 24 24" aria-hidden="true"><path stroke="currentColor" stroke-width="2.5" stroke-linecap="round" d="M18 6 6 18M6 6l12 12"/></svg>
-      </button>
+      <button type="button" class="modal-close-btn" id="modal-close" autofocus aria-label="{{ tr('Закрыть', 'Close') }}">{{ icon('close') }}</button>
     </div>
     <div class="modal-bd">
       <input type="hidden" id="modal-task-id"/>
 
       <div class="form-group">
         <label class="form-label" for="f-title">{{ 'Название' if lang == 'ru' else 'Title' }} <span class="req">*</span></label>
-        <input type="text" id="f-title" class="form-input" maxlength="200" placeholder="{{ 'Что нужно сделать?' if lang == 'ru' else 'What needs to be done?' }}"/>
+        <input type="text" id="f-title" class="form-input" maxlength="200" required placeholder="{{ 'Что нужно сделать?' if lang == 'ru' else 'What needs to be done?' }}"/>
       </div>
 
       <div class="form-group">
         <label class="form-label" for="f-desc">{{ 'Описание' if lang == 'ru' else 'Description' }}</label>
-        <textarea id="f-desc" class="form-input form-textarea" rows="3" maxlength="20000" placeholder="{{ 'Детали, заметки...' if lang == 'ru' else 'Details, notes...' }}"></textarea>
-        <small>Markdown: **полужирный**, *курсив*, список с «-» или «1.», [ссылка](https://...).</small>
+        <textarea id="f-desc" class="form-input form-textarea" rows="2" maxlength="20000" placeholder="{{ tr('Добавьте детали…', 'Add details…') }}"></textarea>
       </div>
 
-      <div class="form-group" id="f-department-row">
-        <label class="form-label" for="f-department">{{ 'Отдел' if lang == 'ru' else 'Department' }}</label>
-        <select id="f-department" class="form-input form-select">
-          <option value="">{{ 'Без отдела · текущая доска' if lang == 'ru' else 'No department · current board' }}</option>
-          {% for id, department in departments.items() %}
-          <option value="{{ id }}">{{ department.name }}</option>
-          {% endfor %}
+      <div class="task-editor-fields">
+      <label class="form-group" id="f-board-row">{{ tr('Доска', 'Board') }}
+        <select id="f-board" class="form-input form-select" aria-describedby="f-board-status">
+          {% for destination in destinations %}<option value="{{ destination.id }}"{% if destination.id == active_board.id %} selected{% endif %}>{{ destination.name }}</option>{% endfor %}
         </select>
-      </div>
+      </label>
+      <p id="f-board-status" role="status"></p>
       <div class="form-group">
         <label class="form-label" for="f-assignee">{{ 'Основной исполнитель' if lang == 'ru' else 'Primary assignee' }}</label>
         <select id="f-assignee" class="form-input form-select"></select>
@@ -357,24 +219,14 @@
         </details>
       </div>
 
-      {% from 'duration_fields.html' import duration_fields %}
-      <fieldset class="effort-fields" id="f-new-plan">
-        <legend>{{ tr('План трудозатрат', 'Effort estimate') }}</legend>
-        <small>{{ tr('Пусто — без оценки. Ноль — явная оценка.', 'Blank means unknown. Zero is an explicit estimate.') }}</small>
-        <div data-estimate-people></div>
-        <template><fieldset><legend></legend>{{ duration_fields() }}</fieldset></template>
-      </fieldset>
-      <a class="btn-ghost" id="f-edit-plan" hidden>{{ tr('Изменить трудозатраты', 'Edit effort') }}</a>
-      <label class="form-group">{{ tr('Вид работы', 'Work type') }} <select class="form-input" id="f-work-kind">{% for kind, name in work_kinds.items() %}<option value="{{ kind }}">{{ name }}</option>{% endfor %}</select></label>
-
-      <div class="form-row-2">
-        <div class="form-group" id="f-column-row" hidden>
+        <div class="form-group" id="f-column-row">
           <label for="f-column" class="form-label">{{ 'Статус' if lang == 'ru' else 'Status' }}</label>
           <select id="f-column" class="form-input form-select">
             {% for col in columns %}
             <option value="{{ col.id }}">{{ col.name }}</option>
             {% endfor %}
           </select>
+          <small id="f-routed-status" hidden>{{ tr('Будет выбран начальный статус отдела.', 'The department’s initial status will be used.') }}</small>
         </div>
         <div class="form-group">
           <label class="form-label" for="f-priority">{{ 'Приоритет' if lang == 'ru' else 'Priority' }}</label>
@@ -384,12 +236,7 @@
             <option value="high">{{ 'Высокий' if lang == 'ru' else 'High' }}</option>
           </select>
         </div>
-      </div>
-
-      <div class="form-row-2">
-        <label class="form-group">{{ tr('Плановое начало', 'Planned start') }} <input class="form-input" type="date" id="f-planned-start"></label>
-        {{ deadline_fields(tr('Дедлайн', 'Deadline')) }}
-        <div class="form-group">
+        <div class="form-group task-editor-tags">
           <label class="form-label" for="f-tag-select">{{ 'Теги' if lang == 'ru' else 'Tags' }}</label>
           <div class="tag-picker" id="tag-picker">
             <div class="tag-picker-selected" id="tag-picker-selected"></div>
@@ -403,10 +250,33 @@
             </div>
           </div>
         </div>
+      {{ deadline_fields(tr('Дедлайн', 'Deadline')) }}
       </div>
+      <details class="form-group task-editor-extras" id="task-editor-extras">
+        <summary>{{ tr('Дополнительно', 'More options') }}</summary>
+        <small>{{ tr('Описание поддерживает Markdown: списки, выделение и ссылки.', 'The description supports Markdown lists, emphasis and links.') }}</small>
+        <div class="form-row-2">
+          <label class="form-group" id="f-department-row">{{ tr('Поручение в отдел', 'Route to department') }}
+            <select id="f-department" class="form-input form-select">
+              <option value="">{{ tr('Без маршрутизации', 'No routing') }}</option>
+              {% for id, department in departments.items() %}<option value="{{ id }}">{{ department.name }}</option>{% endfor %}
+            </select>
+          </label>
+          <label class="form-group">{{ tr('Плановое начало', 'Planned start') }} <input class="form-input" type="date" id="f-planned-start"></label>
+          <label class="form-group">{{ tr('Вид работы', 'Work type') }} <select class="form-input" id="f-work-kind">{% for kind, name in work_kinds.items() %}<option value="{{ kind }}">{{ name }}</option>{% endfor %}</select></label>
+        </div>
+        {% from 'duration_fields.html' import duration_fields %}
+        <fieldset class="effort-fields" id="f-new-plan">
+          <legend>{{ tr('План трудозатрат', 'Effort estimate') }}</legend>
+          <small>{{ tr('Пусто — без оценки. Ноль — явная оценка.', 'Blank means unknown. Zero is an explicit estimate.') }}</small>
+          <div data-estimate-people></div>
+          <template><fieldset><legend></legend>{{ duration_fields() }}</fieldset></template>
+        </fieldset>
+        <a class="btn-ghost" id="f-edit-plan" hidden>{{ tr('Изменить трудозатраты', 'Edit effort') }}</a>
+      </details>
       <div id="task-contents">
         <details class="form-group">
-          <summary>{{ tr('Файлы и ссылки', 'Files and links') }}</summary>
+          <summary>{{ tr('Файлы', 'Files') }} <span data-file-count>0</span> · {{ tr('ссылки', 'links') }} <span data-link-count>0</span></summary>
           <label class="attachment-drop">
             {{ tr('Выберите файлы или перетащите их сюда', 'Choose files or drop them here') }}
             <input type="file" multiple accept=".pdf,.docx,.xlsx,.pptx,.txt,.csv,.png,.jpg,.jpeg,.webp">
@@ -415,11 +285,12 @@
           <ul data-create-files></ul>
           <p data-file-status role="status"></p>
           <label>{{ tr('Корпоративные HTTPS-ссылки, по одной на строку', 'Corporate HTTPS links, one per line') }}
-            <textarea class="form-input" rows="2" data-links></textarea>
+            <textarea class="form-input" rows="2" data-links aria-describedby="task-link-error"></textarea>
           </label>
+          <p id="task-link-error" role="alert"></p>
         </details>
         <details class="form-group">
-          <summary>{{ tr('Чек-листы', 'Checklists') }}</summary>
+          <summary>{{ tr('Чек-листы', 'Checklists') }} <span data-checklist-count>0</span> · {{ tr('пункты', 'items') }} <span data-item-count>0</span></summary>
           <div data-draft-list="checklist"></div>
           <button type="button" class="btn-ghost" data-add-draft="checklist">{{ tr('Добавить чек-лист', 'Add checklist') }}</button>
           <template data-draft-template="checklist">
@@ -432,7 +303,7 @@
           </template>
         </details>
         <details class="form-group">
-          <summary>{{ tr('Подзадачи', 'Subtasks') }}</summary>
+          <summary>{{ tr('Подзадачи', 'Subtasks') }} <span data-subtask-count>0</span></summary>
           <div data-draft-list="subtask"></div>
           <button type="button" class="btn-ghost" data-add-draft="subtask">{{ tr('Добавить подзадачу', 'Add subtask') }}</button>
           <template data-draft-template="subtask">
@@ -469,13 +340,15 @@
         <button type="button" class="btn-ghost" id="task-conflict-keep">{{ 'Оставить черновик и принять новую версию' if lang == 'ru' else 'Keep draft and accept new version' }}</button>
         <button type="button" class="btn-ghost" id="task-conflict-load">{{ 'Открыть актуальную версию' if lang == 'ru' else 'Load current version' }}</button>
       </section>
-    </div>
     {% include 'events.html' %}
+    </div>
     <div class="modal-ft">
       <button type="button" class="btn-ghost" data-copy-task="" hidden>{{ 'Копировать ссылку' if lang == 'ru' else 'Copy link' }}</button>
       <a class="btn-ghost" data-task-discussion hidden>{{ 'Карточка задачи' if lang == 'ru' else 'Task page' }}</a>
       <button type="button" class="btn-ghost" id="modal-cancel">{{ 'Отмена' if lang == 'ru' else 'Cancel' }}</button>
-      <button type="submit" class="btn-primary" id="modal-save">{{ 'Сохранить' if lang == 'ru' else 'Save' }}</button>
+      <button type="submit" class="btn-primary" id="modal-save">{{ tr('Создать задачу', 'Create task') }}</button>
+      <button type="submit" class="btn-ghost" data-after-create="open" hidden>{{ tr('Создать и открыть', 'Create and open') }}</button>
+      <button type="submit" class="btn-ghost" data-after-create="another" hidden>{{ tr('Создать ещё одну', 'Create another') }}</button>
     </div>
   </form>
 </dialog>
@@ -759,5 +632,4 @@
 <script src="{{ url_for('static', filename='js/task_operations.js') }}"></script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 <script src="{{ url_for('static', filename='js/events.js') }}"></script>
-</body>
-</html>
+{% endblock %}

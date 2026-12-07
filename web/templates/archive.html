@@ -1,24 +1,26 @@
-<!doctype html>
-<html lang="{{ tr('ru', 'en') }}">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{ title }}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+{% extends 'workspace.html' %}
+{% block title %}{{ listed_board.name if listed_board else title }} — ЦККО{% endblock %}
+{% block head %}
   <script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>
-</head>
-<body class="organization-page">
-  <main class="task-list-page">
-    {% include 'task_navigation.html' %}
+{% endblock %}
+{% block content %}
+  <main class="task-list-page" id="workspace-content" tabindex="-1">
+    {% if listed_board %}
+    <h1>{% include 'workspace_breadcrumb.html' %}</h1>
+    {% include 'workspace_views.html' %}
+    {% else %}
     <h1>{{ title }}</h1>
+    {% endif %}
     {% include 'task_filters.html' %}
     <p>{{ tr('Найдено', 'Found') }}: {{ total }}</p>
     {% if tasks %}
     <table class="task-table">
       {% set headings = [tr('Задача', 'Task'), tr('Доска / проект / отдел', 'Board / Project / Department'), tr('Исполнители', 'Assignees'), tr('Статус / приоритет', 'Status / Priority'), tr('Срок', 'Deadline'), tr('Метки', 'Tags'), tr('План / факт', 'Plan / actual')] + ([tr('Архив', 'Archive')] if archived else []) %}
       <thead><tr>{% for heading in headings %}<th scope="col">{{ heading }}</th>{% endfor %}</tr></thead>
+      {% for group, items in task_groups.items() if items %}
       <tbody>
-      {% for task in tasks %}
+      {% if group %}<tr class="task-group"><th colspan="{{ headings|length }}" scope="rowgroup">{{ group }} <small>{{ items|length }}</small></th></tr>{% endif %}
+      {% for task in items %}
       <tr>
         <td data-label="{{ headings[0] }}"><div><a href="{{ url_for('task_page', task_id=task.id) }}">CKKO-{{ task.id }} · {{ task.title }}</a>{% if task.comment_count %}<small>{{ task.comment_count }} {{ tr('комм.', 'comments') }}{% if task.unread_comments %} · {{ task.unread_comments }} {{ tr('новых', 'new') }}{% endif %}</small>{% endif %}</div></td>
         <td data-label="{{ headings[1] }}"><div>{{ task.board_name or '—' }}{% if task.project_name %}<small>{{ task.project_name }}</small>{% endif %}{% if task.department_name %}<small>{{ task.department_name }}</small>{% endif %}</div></td>
@@ -39,8 +41,19 @@
       </tr>
       {% endfor %}
       </tbody>
+      {% endfor %}
     </table>
-    {% else %}<p role="status">{{ tr('Задач по этим условиям нет.', 'No tasks match these filters.') }}</p>{% endif %}
+    {% else %}
+    <section class="task-section">
+      {% if request.args.items()|rejectattr('0', 'in', ['cursor', 'offset'] + (['board_id'] if listed_board else []))|selectattr('1')|list %}
+      <p role="status">{{ tr('Задач по этим условиям нет.', 'No tasks match these filters.') }}</p>
+      <a class="btn-ghost" href="{{ filter_reset }}">{{ tr('Сбросить фильтры', 'Reset filters') }}</a>
+      {% elif request.endpoint == 'my_tasks_page' %}
+      <p role="status">{{ tr('Вам пока не назначили задач. Здесь появятся задачи, где вы исполнитель или соисполнитель.', 'Nothing is assigned to you yet. This list includes tasks where you are a primary or co-assignee.') }}</p>
+      <a class="btn-ghost" href="{{ url_for('board') }}">{{ tr('Перейти на канбан', 'Go to board') }}</a>
+      {% else %}<p role="status">{{ tr('В этом разделе пока нет задач.', 'No tasks in this section yet.') }}</p>{% endif %}
+    </section>
+    {% endif %}
     <nav class="task-navigation" aria-label="{{ tr('Страницы задач', 'Task pages') }}">
       {% if previous %}<a href="{{ previous }}">← {{ tr('Назад', 'Previous') }}</a>{% endif %}
       {% if following %}<a href="{{ following }}">{{ tr('Следующая', 'Next') }} →</a>{% endif %}
@@ -56,5 +69,4 @@
     </section>
     {% endif %}
   </main>
-</body>
-</html>
+{% endblock %}

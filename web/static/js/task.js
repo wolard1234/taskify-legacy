@@ -11,6 +11,7 @@ const commentSend = commentForm.querySelector('[type="submit"]');
 const commentError = commentForm.querySelector('[role="alert"]');
 const commentTarget = commentForm.querySelector('[data-comment-target]');
 const mentionOptions = commentForm.querySelector('[data-mention-options]');
+const mentionStatus = commentForm.querySelector('[data-mention-status]');
 const mentionChips = commentForm.querySelector('[data-selected-mentions]');
 const commentMore = commentsPanel.querySelector('[data-more]');
 const commentCancel = commentForm.querySelector('[data-comment-cancel]');
@@ -62,16 +63,34 @@ async function loadComments(cursor = null) {
     const data = await taskRequest(`${commentPath}/comments${cursor ? `?cursor=${cursor}` : ''}`);
     if (seq !== commentRequest || !commentsPanel.open) return;
     canComment = Boolean(data.can_comment);
+    document.querySelectorAll('[data-comment-count]').forEach(label => { label.textContent = data.comment_count; });
     if (canComment) commentForm.hidden = false;
     else if (!isDirty(commentForm)) commentForm.hidden = true;
     if (!cursor) commentItems.replaceChildren();
     for (const comment of data.comments) {
       const item = document.createElement('li');
+      item.id = `comment-${comment.id}`;
+      item.tabIndex = -1;
       const heading = document.createElement('strong');
       const time = new Date(comment.created_at).toLocaleString('ru-RU');
-      heading.textContent = `${comment.parent_id ? `↳ #${comment.parent_id} · ` : ''}${comment.author} · ${time}${comment.edited_at ? ' · изменён' : ''}${comment.unread ? ' · новый' : ''}`;
+      heading.textContent = `${comment.author} · ${time}${comment.edited_at ? ' · изменён' : ''}${comment.unread ? ' · новый' : ''}`;
       const text = Object.assign(document.createElement('p'), {textContent: comment.body ?? 'Комментарий удалён.'});
       item.append(heading, text);
+      if (comment.parent_id) {
+        const quote = document.createElement('blockquote');
+        const label = `↳ ${comment.parent_author || `#${comment.parent_id}`}`;
+        const parent = Object.assign(document.createElement('button'), {type: 'button', className: 'btn-ghost', textContent: label});
+        parent.onclick = async () => {
+          const id = `comment-${comment.parent_id}`;
+          if (!document.getElementById(id) && !commentMore.hidden && !commentMore.disabled) await loadComments(nextComment);
+          const target = document.getElementById(id);
+          if (target) target.focus();
+          else if (!commentMore.hidden) commentMore.focus();
+          else parent.focus();
+        };
+        quote.append(parent, ` ${comment.parent_excerpt ?? taskText('Исходный комментарий удалён.', 'Original comment was deleted.')}`);
+        item.insertBefore(quote, text);
+      }
       if (comment.mentions.length) item.append(Object.assign(document.createElement('span'), {textContent: comment.mentions.map(person => `@${person.name}`).join(' · ')}));
       if (comment.attachments.length) {
         const list = Object.assign(document.createElement('ul'), {className: 'attachment-list'});
@@ -87,6 +106,7 @@ async function loadComments(cursor = null) {
             if (!window.confirm('Удалить комментарий? Ответы останутся.')) return;
             try {
               await taskRequest(`/api/comments/${comment.id}`, 'DELETE', {version: comment.version});
+              notifyTaskWorkspace('changed');
               await loadComments();
             } catch (error) { commentStatus.textContent = error.status === 409 ? 'Комментарий изменился. Обновите список.' : 'Не удалось удалить комментарий.'; }
           }]] : []),
@@ -144,7 +164,8 @@ subscription.onclick = async () => {
 
 commentText.addEventListener('input', async () => {
   const seq = ++mentionRequest;
-  mentionOptions.hidden = true;
+        mentionOptions.hidden = true;
+        mentionStatus.textContent = '';
   const cursor = commentText.selectionStart;
   const fragment = commentText.value.slice(0, cursor).match(/(?:^|\s)@([^@\n]{0,60})$/u);
   if (!fragment) return;
@@ -159,14 +180,35 @@ commentText.addEventListener('input', async () => {
       button.onclick = () => {
         if (!selectedMentions.some(entry => entry.id === person.id)) selectedMentions.push(person);
         commentText.setRangeText(`@${person.name} `, cursor - fragment[1].length - 1, cursor, 'end');
-        mentionOptions.hidden = true;
+         mentionOptions.hidden = true;
+         mentionStatus.textContent = '';
         renderMentions();
         commentText.focus();
       };
       return button;
     }));
     mentionOptions.hidden = !people.length;
+    mentionStatus.textContent = people.length ? taskText(`Вариантов: ${people.length}. Нажмите стрелку вниз или Tab.`, `${people.length} suggestions. Press Down or Tab.`) : taskText('Совпадений нет.', 'No matches.');
   } catch { mentionOptions.hidden = true; }
+});
+
+commentForm.addEventListener('keydown', event => {
+  if (mentionOptions.hidden || (event.target !== commentText && !mentionOptions.contains(event.target))) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    mentionOptions.hidden = true;
+    mentionStatus.textContent = '';
+    commentText.focus();
+  } else if (event.key === 'Enter' && mentionOptions.contains(event.target)) {
+    event.preventDefault();
+    event.target.click();
+  } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    const options = [...mentionOptions.querySelectorAll('button')];
+    const index = options.indexOf(event.target);
+    const next = event.key === 'ArrowDown' ? (index + 1) % options.length : (index > 0 ? index - 1 : options.length - 1);
+    options[next].focus();
+  }
 });
 
 commentForm.addEventListener('submit', async event => {
@@ -186,6 +228,7 @@ commentForm.addEventListener('submit', async event => {
     renewCommentSession = false;
     await taskRequest(editingComment ? `/api/comments/${editingComment.id}` : `${commentPath}/comments`,
       editingComment ? 'PATCH' : 'POST', body, editingComment ? null : commentKey);
+    notifyTaskWorkspace('changed');
     draftPicker.publish();
     setFormBusy(commentForm, commentSend, false);
     resetComment();
@@ -200,7 +243,7 @@ commentForm.addEventListener('submit', async event => {
 });
 
 resetComment();
-const requestedSection = new URLSearchParams(location.search).get('section') || location.hash.slice(1);
+const requestedSection = location.hash.slice(1) || new URLSearchParams(location.search).get('section');
 if (requestedSection === 'comments') commentsPanel.open = true;
 
 const attachmentPanel = document.querySelector('#attachments');

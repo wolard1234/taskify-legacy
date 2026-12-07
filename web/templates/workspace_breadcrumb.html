@@ -1,0 +1,12 @@
+{% set project = nav.projects.get(nav_board.project_id) %}
+{% set department = nav.departments.get(nav_board.department_id) %}
+{% if (department and department.name != nav_board.name) or (project and project.name != nav_board.name) %}
+  <span class="crumb">
+    {% if department and department.name != nav_board.name %}{{ department.name }}{% endif %}
+    {% if project and project.name != nav_board.name %}
+      {% if department and department.name != nav_board.name %}<span aria-hidden="true"> / </span>{% endif %}
+      <a href="{{ url_for('tasks_page', project_id=nav_board.project_id) }}">{{ project.name }}</a>
+    {% endif %}
+  </span>
+{% endif %}
+<span class="board-heading">{{ nav_board.name }}</span>

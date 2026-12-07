@@ -231,8 +231,10 @@ if (operationDialog) {
       formBaselines.delete(form);
       setFormBusy(form, button, false);
       operationDialog.close();
+      if (window.parent !== window) notifyTaskWorkspace('changed');
       if (command === 'duplicate') {
-        if (!hasDirtyForms()) location.assign(`/tasks/${result.id}`);
+        if (!hasDirtyForms() && window.parent !== window) notifyTaskWorkspace('navigate', `/tasks/${result.id}`);
+        else if (!hasDirtyForms()) location.assign(`/tasks/${result.id}`);
         else {
           const link = document.createElement('a');
           link.href = `/tasks/${result.id}`;

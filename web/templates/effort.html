@@ -1,8 +1,23 @@
 {% from 'duration_fields.html' import duration_fields %}
-<details class="task-section" id="effort" data-today="{{ today }}">
-  <summary>Трудозатраты <span data-effort-summary>· план {{ task.rollup_planned_minutes|minutes }} · факт {{ task.rollup_fact_minutes|minutes }}</span></summary>
+{% if summary_only %}
+{% set can_log = not task.archived_at and g.user.id in task.assignees|map(attribute='user_id')|list %}
+<div class="task-effort-head">
+  <strong data-effort-summary>{{ tr('План', 'Plan') }} {{ task.rollup_planned_minutes|minutes }} · {{ tr('факт', 'actual') }} {{ task.rollup_fact_minutes|minutes }}</strong>
+  <button type="button" class="btn-primary" data-quick-time{% if not can_log %} hidden{% endif %}>{{ tr('+ Записать время', '+ Log time') }}</button>
+</div>
+{% else %}
+<details class="task-section" id="effort" data-task-view="effort" data-today="{{ today }}">
+  <summary>{{ tr('Трудозатраты', 'Effort') }}</summary>
   <p role="status" data-effort-status></p>
-  <button class="btn-ghost" type="button" data-refresh>Сверить с сервером</button>
+  <form data-log hidden>
+    <p data-log-label>{{ tr('Новая запись времени', 'New time entry') }}</p>
+    {{ duration_fields(24) }}
+    <label>{{ tr('Дата работы', 'Work date') }} <input class="form-input" type="date" name="work_date" required value="{{ today }}" max="{{ today }}"></label>
+    <label>{{ tr('Примечание', 'Note') }} <input class="form-input" name="note" maxlength="500"></label>
+    <button type="submit" class="btn-primary">{{ tr('Записать время', 'Log time') }}</button>
+    <button type="button" class="btn-ghost" data-cancel-edit hidden>{{ tr('Отменить правку', 'Cancel edit') }}</button>
+  </form>
+  <button class="btn-ghost" type="button" data-refresh>{{ tr('Сверить с сервером', 'Refresh from server') }}</button>
   <dl class="task-dates" data-effort-values></dl>
   <p>Оценка не задаёт даты. Фактическое время не ограничено планом.</p>
   <ul class="work-list" data-effort-people hidden></ul>
@@ -27,15 +42,8 @@
   </section>
   <section>
     <h3>Фактические записи</h3>
-    <form data-log hidden>
-      <p data-log-label>Новая запись времени</p>
-      <label>Дата работы <input class="form-input" type="date" name="work_date" required value="{{ today }}" max="{{ today }}"></label>
-      {{ duration_fields(24) }}
-      <label>Примечание <input class="form-input" name="note" maxlength="500"></label>
-      <button type="submit" class="btn-primary">Записать время</button>
-      <button type="button" class="btn-ghost" data-cancel-edit hidden>Отменить правку</button>
-    </form>
     <ul class="work-list" data-entries></ul>
     <button class="btn-ghost" type="button" data-more hidden>Ещё записи</button>
   </section>
 </details>
+{% endif %}
