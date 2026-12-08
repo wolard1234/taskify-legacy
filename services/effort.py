@@ -11,11 +11,12 @@ WORK_KINDS = {"task": "Задача", "meeting": "Встреча", "recurring": 
 EFFORT_FIELDS = ("planned_minutes", "fact_minutes", "rollup_planned_minutes", "rollup_fact_minutes", "estimate_state")
 
 
-def minutes_label(value):
+def minutes_label(value, *, english=False):
     if value is None:
-        return "Не задано"
+        return "Not set" if english else "Не задано"
     hours, minutes = divmod(abs(value), 60)
-    return ("−" if value < 0 else "") + " ".join(part for part in (f"{hours} ч" if hours else "", f"{minutes} мин" if minutes or not hours else "") if part)
+    hour_unit, minute_unit = ("h", "min") if english else ("ч", "мин")
+    return ("−" if value < 0 else "") + " ".join(part for part in (f"{hours} {hour_unit}" if hours else "", f"{minutes} {minute_unit}" if minutes or not hours else "") if part)
 
 
 def work_date(value):

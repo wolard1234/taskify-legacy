@@ -767,7 +767,7 @@ def add_task(
                          **{key: task[key] for key in TASK_PROGRESS_FIELDS + EFFORT_FIELDS + ("work_kind", "planned_start", "created_at")},
                         "assignees": json.loads(task["assignees_json"]), "assignee_id": task["assignee_id"],
                          **{key: task[key] for key in ("can_open_board", "can_edit", "can_transition", "can_archive",
-                            "unread_comments", "visible_parent_id", "is_subtask")}}
+                            "unread_comments", "visible_parent_id", "is_subtask", "sender_id", "sender_name", "self_assigned")}}
         routed_child = False
         if parent_task_id is not None:
             parent = conn.execute(SCOPED_TASKS + " AND t.id=?", (user_id, parent_task_id)).fetchone()
@@ -897,8 +897,8 @@ SCOPED_TASKS = f"""SELECT t.*, {UNREAD_COMMENTS} AS unread_comments, {TASK_COLLA
                    CASE WHEN EXISTS (SELECT 1 FROM tasks p LEFT JOIN boards parent_board ON parent_board.id=p.board_id
                        WHERE p.id=t.parent_task_id AND {PARENT_READ}) THEN t.parent_task_id END AS visible_parent_id,
                   COALESCE(sender.id = t.assignee_id, 0) AS self_assigned,
-                  CASE WHEN sender.username IS NULL OR sender.username = '' THEN '#' || sender.id
-                       ELSE '@' || sender.username END AS sender_name,
+                  sender.id AS sender_id,
+                  COALESCE(NULLIF(TRIM(sender.full_name), ''), '@' || NULLIF(sender.username, ''), '#' || sender.id) AS sender_name,
                    scoped_board.project_id, {BOARD_READ} AS can_open_board, {BOARD_EDIT} AS can_edit,
                    (t.origin_board_id IS NOT NULL AND EXISTS (SELECT 1 FROM departments route
                        WHERE route.id=t.department_id AND route.routing_board_id=t.board_id)) AS routed_assignments,

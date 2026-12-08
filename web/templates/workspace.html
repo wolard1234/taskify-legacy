@@ -25,7 +25,7 @@
   <div class="work-area">
     <header class="global-bar">
       <button type="button" class="global-icon" id="sidebar-open" aria-controls="sidebar" aria-expanded="false" aria-label="{{ tr('Открыть меню', 'Open menu') }}">{{ icon('menu') }}</button>
-      <form method="get" action="{{ url_for('tasks_page') }}" id="workspace-search" class="global-search" role="search"
+       <form method="get" action="{{ url_for('tasks_page') }}" id="workspace-search" class="global-search" role="search" aria-label="{{ tr('Поиск по рабочему пространству', 'Search workspace') }}"
         data-board="{{ nav.active_id or nav.edit_board or '' }}" data-empty="{{ tr('Совпадений нет.', 'No matches.') }}"
         data-error="{{ tr('Не удалось выполнить поиск. Попробуйте ещё раз.', 'Could not search. Try again.') }}"
         data-loading="{{ tr('Ищем…', 'Searching…') }}" data-session="{{ tr('Сессия истекла. Войдите в новой вкладке.', 'Session expired. Sign in in a new tab.') }}">

@@ -1,6 +1,7 @@
 const formBaselines = new Map();
 const busyLabels = new WeakMap();
 const busyFields = new WeakMap();
+const taskText = (ru, en) => document.documentElement.lang === 'en' ? en : ru;
 const discardMessage = document.documentElement.lang === 'en'
   ? 'Discard unsaved changes?' : 'Отбросить несохранённые изменения?';
 
@@ -28,7 +29,7 @@ async function taskRequest(url, method = 'GET', body, key) {
     ...(body && {'Content-Type': 'application/json'}), ...(key && {'Idempotency-Key': key}),
   }, body: body ? JSON.stringify(body) : undefined});
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw Object.assign(new Error(data.error || 'Запрос не выполнен.'), {status: response.status, data});
+  if (!response.ok) throw Object.assign(new Error(data.error || taskText('Запрос не выполнен.', 'Request failed.')), {status: response.status, data});
   return data;
 }
 
@@ -97,11 +98,11 @@ document.querySelectorAll('form[data-native-save]').forEach(form => {
   form.addEventListener('submit', event => {
     if (button.disabled) { event.preventDefault(); return; }
     button.disabled = true;
-    button.textContent = 'Сохранение…';
+    button.textContent = taskText('Сохранение…', 'Saving…');
   });
   window.addEventListener('pageshow', () => {
     button.disabled = false;
-    button.textContent = 'Восстановить';
+    button.textContent = taskText('Восстановить', 'Restore');
   });
 });
 window.addEventListener('beforeunload', event => {

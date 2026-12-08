@@ -66,8 +66,8 @@
     {% if bot_link %}<a class="btn-primary auth-telegram" href="{{ bot_link }}">{{ 'Открыть Telegram' if lang == 'ru' else 'Open Telegram' }}</a>{% endif %}
 
     <div class="auth-lang">
-      <a href="{{ url_for('set_lang', lang='ru', next='/login', return_to=next_path) }}" class="lang-btn{% if lang == 'ru' %} active{% endif %}" lang="ru" aria-label="Русский"{% if lang == 'ru' %} aria-current="true"{% endif %}>RU</a>
-      <a href="{{ url_for('set_lang', lang='en', next='/login', return_to=next_path) }}" class="lang-btn{% if lang == 'en' %} active{% endif %}" lang="en" aria-label="English"{% if lang == 'en' %} aria-current="true"{% endif %}>EN</a>
+      <a href="{{ url_for('set_lang', lang='ru', next='/login', return_to=next_path) }}" class="lang-btn{% if lang == 'ru' %} active{% endif %}" lang="ru" aria-label="RU — Русский"{% if lang == 'ru' %} aria-current="true"{% endif %}>RU</a>
+      <a href="{{ url_for('set_lang', lang='en', next='/login', return_to=next_path) }}" class="lang-btn{% if lang == 'en' %} active{% endif %}" lang="en" aria-label="EN — English"{% if lang == 'en' %} aria-current="true"{% endif %}>EN</a>
     </div>
     </div>
 

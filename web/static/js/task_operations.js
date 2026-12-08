@@ -1,6 +1,5 @@
 const operationDialog = document.querySelector('#task-operation');
 const operationZone = operationDialog?.dataset.zone;
-const taskText = (ru, en) => document.documentElement.lang === 'en' ? en : ru;
 
 function deadlineValue(fields, value) {
   const date = fields.querySelector('[name=deadline_date]');

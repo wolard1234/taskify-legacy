@@ -9,43 +9,43 @@
 <main class="task-list-page report-page" id="workspace-content" tabindex="-1" data-calendar="{{ url_for('work_calendar', user_id=calendar.user.id, **{'from': start, 'to': end}) }}" data-version="{{ calendar.version }}">
   <a class="btn-ghost" href="{{ calendar_back or calendar_period }}">← {{ tr('К отчёту', 'Back to report') }}</a>
   <h1>{{ tr('Рабочий календарь', 'Work calendar') }}</h1>
-  <p>{{ calendar.user.name }} · {{ work_zone }}. По умолчанию: 8 ч понедельник–пятница. Исключения заменяют ёмкость одного дня.</p>
+  <p>{{ calendar.user.name }} · {{ work_zone }}. {{ tr('По умолчанию: 8 ч понедельник–пятница. Исключения заменяют ёмкость одного дня.', 'Default: 8 h Monday to Friday. An exception replaces the capacity for one day.') }}</p>
   <form method="get" class="task-filters"><div class="task-filter-row">
     {% if calendar_back %}<input type="hidden" name="return_to" value="{{ calendar_back }}">{% endif %}
-    <label>С <input class="form-input" type="date" name="from" required value="{{ start }}"></label>
-    <label>По <input class="form-input" type="date" name="to" required value="{{ end }}"></label>
-    <button type="submit" class="btn-primary">Применить</button>
+    <label>{{ tr('С', 'From') }} <input class="form-input" type="date" name="from" required value="{{ start }}"></label>
+    <label>{{ tr('По', 'To') }} <input class="form-input" type="date" name="to" required value="{{ end }}"></label>
+    <button type="submit" class="btn-primary">{{ tr('Применить', 'Apply') }}</button>
   </div></form>
   <p role="status" data-calendar-status></p>
-  <section><h2>Индивидуальный график</h2>
+  <section><h2>{{ tr('Индивидуальный график', 'Custom schedule') }}</h2>
     <ul class="work-list">
-      {% for day, week in calendar.patterns.items() %}<li>С {{ day }}: {{ week|map('minutes')|join(' / ') }}
-        {% if calendar.can_manage %}<button type="button" class="btn-ghost" data-calendar-edit="pattern" data-date="{{ day }}" data-values='{{ week|tojson }}'>Изменить</button>
-        <button type="button" class="btn-ghost" data-calendar-delete="pattern" data-date="{{ day }}">Удалить</button>{% endif %}
-      </li>{% else %}<li>Действует график по умолчанию.</li>{% endfor %}
+      {% for day, week in calendar.patterns.items() %}<li>{{ tr('С', 'From') }} {{ day }}: {{ week|map('minutes')|join(' / ') }}
+        {% if calendar.can_manage %}<button type="button" class="btn-ghost" data-calendar-edit="pattern" data-date="{{ day }}" data-values='{{ week|tojson }}'>{{ tr('Изменить', 'Edit') }}</button>
+        <button type="button" class="btn-ghost" data-calendar-delete="pattern" data-date="{{ day }}">{{ tr('Удалить', 'Delete') }}</button>{% endif %}
+      </li>{% else %}<li>{{ tr('Действует график по умолчанию.', 'The default schedule applies.') }}</li>{% endfor %}
     </ul>
-    {% if calendar.can_manage %}<details class="task-section" id="pattern"><summary>Добавить или изменить график</summary>
-      <form data-calendar-form="pattern"><label>Действует с <input class="form-input" type="date" name="day" required value="{{ start }}"></label>
-        <div class="calendar-weekdays">{% for label in ('Пн','Вт','Ср','Чт','Пт','Сб','Вс') %}<fieldset><legend>{{ label }}</legend>{{ duration_fields(24) }}</fieldset>{% endfor %}</div>
-        <button type="submit" class="btn-primary">Сохранить график</button>
+    {% if calendar.can_manage %}<details class="task-section" id="pattern"><summary>{{ tr('Добавить или изменить график', 'Add or edit schedule') }}</summary>
+      <form data-calendar-form="pattern"><label>{{ tr('Действует с', 'Effective from') }} <input class="form-input" type="date" name="day" required value="{{ start }}"></label>
+        <div class="calendar-weekdays">{% for label in tr(('Пн','Вт','Ср','Чт','Пт','Сб','Вс'), ('Mon','Tue','Wed','Thu','Fri','Sat','Sun')) %}<fieldset><legend>{{ label }}</legend>{{ duration_fields(24) }}</fieldset>{% endfor %}</div>
+        <button type="submit" class="btn-primary">{{ tr('Сохранить график', 'Save schedule') }}</button>
       </form></details>{% endif %}
   </section>
-  <section><h2>Исключения в периоде</h2>
+  <section><h2>{{ tr('Исключения в периоде', 'Exceptions in this period') }}</h2>
     <ul class="work-list">
       {% for e in calendar.exceptions %}<li>{{ e.work_date }} · {{ exceptions[e.kind] }} · {{ e.minutes|minutes }}
-        {% if calendar.can_manage %}<button type="button" class="btn-ghost" data-calendar-edit="exception" data-date="{{ e.work_date }}" data-values='{{ [e.kind,e.minutes]|tojson }}'>Изменить</button>
-        <button type="button" class="btn-ghost" data-calendar-delete="exception" data-date="{{ e.work_date }}">Удалить</button>{% endif %}
-      </li>{% else %}<li>Нет исключений.</li>{% endfor %}
+        {% if calendar.can_manage %}<button type="button" class="btn-ghost" data-calendar-edit="exception" data-date="{{ e.work_date }}" data-values='{{ [e.kind,e.minutes]|tojson }}'>{{ tr('Изменить', 'Edit') }}</button>
+        <button type="button" class="btn-ghost" data-calendar-delete="exception" data-date="{{ e.work_date }}">{{ tr('Удалить', 'Delete') }}</button>{% endif %}
+      </li>{% else %}<li>{{ tr('Нет исключений.', 'No exceptions.') }}</li>{% endfor %}
     </ul>
-    {% if calendar.can_manage %}<details class="task-section" id="exception"><summary>Добавить или изменить исключение</summary>
+    {% if calendar.can_manage %}<details class="task-section" id="exception"><summary>{{ tr('Добавить или изменить исключение', 'Add or edit exception') }}</summary>
       <form data-calendar-form="exception">
-        <div class="form-row-2"><label>Дата <input class="form-input" type="date" name="day" required value="{{ start }}"></label>
-        <label>Тип <select class="form-input" name="kind">{% for key, label in exceptions.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></label></div>
+        <div class="form-row-2"><label>{{ tr('Дата', 'Date') }} <input class="form-input" type="date" name="day" required value="{{ start }}"></label>
+        <label>{{ tr('Тип', 'Type') }} <select class="form-input" name="kind">{% for key, label in exceptions.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></label></div>
         {{ duration_fields(24) }}
-        <button type="submit" class="btn-primary">Сохранить исключение</button>
+        <button type="submit" class="btn-primary">{{ tr('Сохранить исключение', 'Save exception') }}</button>
       </form></details>{% endif %}
   </section>
-  <section><h2>Ёмкость по дням</h2><div class="calendar-days">
+  <section><h2>{{ tr('Ёмкость по дням', 'Daily capacity') }}</h2><div class="calendar-days">
     {% for day, minutes in calendar.days.items() %}<div{% if not minutes %} class="calendar-off"{% endif %}><time datetime="{{ day }}">{{ day }}</time><strong>{{ minutes|minutes }}</strong></div>{% endfor %}
   </div></section>
 </main>

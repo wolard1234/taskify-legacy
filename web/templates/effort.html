@@ -19,31 +19,31 @@
   </form>
   <button class="btn-ghost" type="button" data-refresh>{{ tr('Сверить с сервером', 'Refresh from server') }}</button>
   <dl class="task-dates" data-effort-values></dl>
-  <p>Оценка не задаёт даты. Фактическое время не ограничено планом.</p>
+   <p>{{ tr('Оценка не задаёт даты. Фактическое время не ограничено планом.', 'Estimates do not set dates. Actual time can exceed the plan.') }}</p>
   <ul class="work-list" data-effort-people hidden></ul>
   <form data-estimates hidden>
-    <fieldset><legend>Оценки исполнителей</legend><p>Пусто — не оценено; 0 — явная нулевая оценка.</p>
+     <fieldset><legend>{{ tr('Оценки исполнителей', 'Assignee estimates') }}</legend><p>{{ tr('Пусто — не оценено; 0 — явная нулевая оценка.', 'Leave blank if not estimated. Enter 0 for an estimate of zero.') }}</p>
       <div data-people></div>
       <template><fieldset data-person><legend></legend><small data-current></small>{{ duration_fields() }}</fieldset></template>
-      <fieldset data-transfer hidden><legend>Перенести минуты из пула в увеличенные оценки</legend>{{ duration_fields(884760) }}</fieldset>
+       <fieldset data-transfer hidden><legend>{{ tr('Перенести минуты из пула в увеличенные оценки', 'Transfer minutes from the pool to increased estimates') }}</legend>{{ duration_fields(884760) }}</fieldset>
     </fieldset>
-    <button type="submit" class="btn-primary">Сохранить оценки</button>
+     <button type="submit" class="btn-primary">{{ tr('Сохранить оценки', 'Save estimates') }}</button>
   </form>
   <section>
-    <h3>Распределение по рабочим датам</h3>
+     <h3>{{ tr('Распределение по рабочим датам', 'Allocation by work date') }}</h3>
     <ul class="work-list" data-allocations></ul>
     <form data-allocation hidden>
-      <div class="form-row-2"><label>Исполнитель <select class="form-input" name="user_id" required></select></label>
-      <label>Рабочая дата <input class="form-input" type="date" name="work_date" required value="{{ today }}"></label></div>
+       <div class="form-row-2"><label>{{ tr('Исполнитель', 'Assignee') }} <select class="form-input" name="user_id" required></select></label>
+       <label>{{ tr('Рабочая дата', 'Work date') }} <input class="form-input" type="date" name="work_date" required value="{{ today }}"></label></div>
       {{ duration_fields(24) }}
-      <small>0 удаляет распределение на выбранную дату.</small>
-      <button type="submit" class="btn-primary">Сохранить распределение</button>
+       <small>{{ tr('0 удаляет распределение на выбранную дату.', 'Enter 0 to remove the allocation for this date.') }}</small>
+       <button type="submit" class="btn-primary">{{ tr('Сохранить распределение', 'Save allocation') }}</button>
     </form>
   </section>
   <section>
-    <h3>Фактические записи</h3>
+     <h3>{{ tr('Фактические записи', 'Time entries') }}</h3>
     <ul class="work-list" data-entries></ul>
-    <button class="btn-ghost" type="button" data-more hidden>Ещё записи</button>
+     <button class="btn-ghost" type="button" data-more hidden>{{ tr('Ещё записи', 'More entries') }}</button>
   </section>
 </details>
 {% endif %}

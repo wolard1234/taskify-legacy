@@ -32,8 +32,8 @@ function resetComment(reply, original) {
   editingComment = original;
   commentText.value = original?.body ?? '';
   selectedMentions = original?.mentions ?? [];
-  commentTarget.textContent = original ? `Редактирование #${original.id}` : reply ? `Ответ на комментарий #${reply.id} · ${reply.author}` : '';
-  commentSend.textContent = original ? 'Сохранить' : 'Отправить';
+  commentTarget.textContent = original ? `${taskText('Редактирование', 'Editing')} #${original.id}` : reply ? `${taskText('Ответ на комментарий', 'Replying to comment')} #${reply.id} · ${reply.author}` : '';
+  commentSend.textContent = original ? taskText('Сохранить', 'Save') : taskText('Отправить', 'Send');
   commentCancel.hidden = !original && !reply;
   commentError.textContent = '';
   commentKey = crypto.randomUUID();
@@ -58,7 +58,7 @@ function renderMentions() {
 async function loadComments(cursor = null) {
   const seq = ++commentRequest;
   commentMore.disabled = true;
-  commentStatus.textContent = 'Загрузка…';
+  commentStatus.textContent = taskText('Загрузка…', 'Loading…');
   try {
     const data = await taskRequest(`${commentPath}/comments${cursor ? `?cursor=${cursor}` : ''}`);
     if (seq !== commentRequest || !commentsPanel.open) return;
@@ -72,10 +72,21 @@ async function loadComments(cursor = null) {
       item.id = `comment-${comment.id}`;
       item.tabIndex = -1;
       const heading = document.createElement('strong');
-      const time = new Date(comment.created_at).toLocaleString('ru-RU');
-      heading.textContent = `${comment.author} · ${time}${comment.edited_at ? ' · изменён' : ''}${comment.unread ? ' · новый' : ''}`;
-      const text = Object.assign(document.createElement('p'), {textContent: comment.body ?? 'Комментарий удалён.'});
+      const time = new Date(comment.created_at).toLocaleString(taskText('ru-RU', 'en-GB'));
+      heading.textContent = `${comment.author} · ${time}${comment.edited_at ? taskText(' · изменён', ' · edited') : ''}${comment.unread ? taskText(' · новый', ' · unread') : ''}`;
+      const text = Object.assign(document.createElement('p'), {textContent: comment.body ?? taskText('Комментарий удалён.', 'Comment deleted.')});
       item.append(heading, text);
+      if (text.textContent.length > 420) {
+        text.classList.add('long-text');
+        const toggle = Object.assign(document.createElement('details'), {className: 'long-text-toggle'});
+        const summary = document.createElement('summary');
+        summary.append(
+          Object.assign(document.createElement('span'), {className: 'when-closed', textContent: taskText('Весь комментарий', 'Read full comment')}),
+          Object.assign(document.createElement('span'), {className: 'when-open', textContent: taskText('Свернуть комментарий', 'Collapse comment')}),
+        );
+        toggle.append(summary);
+        item.append(toggle);
+      }
       if (comment.parent_id) {
         const quote = document.createElement('blockquote');
         const label = `↳ ${comment.parent_author || `#${comment.parent_id}`}`;
@@ -100,24 +111,24 @@ async function loadComments(cursor = null) {
       const actions = document.createElement('div');
       item.append(actions);
       if (canComment && !comment.deleted_at) {
-        for (const [label, action] of [
-          ...(!comment.parent_id ? [['Ответить', () => resetComment(comment)]] : []),
-          ...(comment.author_id === taskActor ? [['Изменить', () => resetComment(null, comment)], ['Удалить', async () => {
-            if (!window.confirm('Удалить комментарий? Ответы останутся.')) return;
+        for (const [label, action, deleting] of [
+          ...(!comment.parent_id ? [[taskText('Ответить', 'Reply'), () => resetComment(comment)]] : []),
+          ...(comment.author_id === taskActor ? [[taskText('Изменить', 'Edit'), () => resetComment(null, comment)], [taskText('Удалить', 'Delete'), async () => {
+            if (!window.confirm(taskText('Удалить комментарий? Ответы останутся.', 'Delete this comment? Replies will be kept.'))) return;
             try {
               await taskRequest(`/api/comments/${comment.id}`, 'DELETE', {version: comment.version});
               notifyTaskWorkspace('changed');
               await loadComments();
-            } catch (error) { commentStatus.textContent = error.status === 409 ? 'Комментарий изменился. Обновите список.' : 'Не удалось удалить комментарий.'; }
-          }]] : []),
+            } catch (error) { commentStatus.textContent = error.status === 409 ? taskText('Комментарий изменился. Обновите список.', 'The comment changed. Refresh the list.') : taskText('Не удалось удалить комментарий.', 'Could not delete the comment.'); }
+          }, true]] : []),
         ]) {
           const button = Object.assign(document.createElement('button'), {type: 'button', textContent: label, className: 'btn-ghost'});
           button.onclick = () => {
             if (draftPicker.uploading()) return;
-            if (label !== 'Удалить' && !canDiscard(commentForm)) return;
-            if (label === 'Удалить') button.disabled = true;
+            if (!deleting && !canDiscard(commentForm)) return;
+            if (deleting) button.disabled = true;
             Promise.resolve(action()).finally(() => { button.disabled = false; });
-            if (label !== 'Удалить') commentText.focus();
+            if (!deleting) commentText.focus();
           };
           actions.append(button);
         }
@@ -126,13 +137,13 @@ async function loadComments(cursor = null) {
     }
     nextComment = data.next_cursor;
     commentMore.hidden = nextComment === null;
-    commentStatus.textContent = !commentItems.children.length ? 'Комментариев пока нет.' : '';
+    commentStatus.textContent = !commentItems.children.length ? taskText('Комментариев пока нет.', 'No comments yet.') : '';
     const ids = data.comments.filter(comment => comment.unread).map(comment => comment.id);
     const unread = ids.length && document.visibilityState === 'visible'
       ? (await taskRequest(`${commentPath}/comments/read`, 'POST', {ids})).unread : data.unread;
-    if (seq === commentRequest) commentsPanel.querySelector('[data-unread]').textContent = unread ? `(${unread} новых)` : '';
+    if (seq === commentRequest) commentsPanel.querySelector('[data-unread]').textContent = unread ? `(${unread} ${taskText('новых', 'unread')})` : '';
   } catch (error) {
-    if (seq === commentRequest) commentStatus.textContent = error.status === 401 ? 'Войдите, чтобы открыть комментарии.' : 'Не удалось загрузить комментарии. Нажмите «Обновить».';
+    if (seq === commentRequest) commentStatus.textContent = error.status === 401 ? taskText('Войдите, чтобы открыть комментарии.', 'Sign in to view comments.') : taskText('Не удалось загрузить комментарии. Нажмите «Обновить».', 'Could not load comments. Select “Refresh” to retry.');
   } finally {
     if (seq === commentRequest) commentMore.disabled = false;
   }
@@ -144,7 +155,7 @@ commentsPanel.addEventListener('toggle', async () => {
   try {
     const result = await taskRequest(`${commentPath}/subscription`);
     subscription.dataset.subscribed = String(result.subscribed);
-    subscription.textContent = result.subscribed ? 'Отписаться' : 'Подписаться';
+    subscription.textContent = result.subscribed ? taskText('Отписаться', 'Unsubscribe') : taskText('Подписаться', 'Subscribe');
     subscription.hidden = false;
   } catch { subscription.hidden = true; }
 });
@@ -157,8 +168,8 @@ subscription.onclick = async () => {
   try {
     const result = await taskRequest(`${commentPath}/subscription`, 'PUT', {subscribed: subscription.dataset.subscribed !== 'true'});
     subscription.dataset.subscribed = String(result.subscribed);
-    subscription.textContent = result.subscribed ? 'Отписаться' : 'Подписаться';
-  } catch { commentStatus.textContent = 'Не удалось изменить подписку.'; }
+    subscription.textContent = result.subscribed ? taskText('Отписаться', 'Unsubscribe') : taskText('Подписаться', 'Subscribe');
+  } catch { commentStatus.textContent = taskText('Не удалось изменить подписку.', 'Could not update the subscription.'); }
   finally { subscription.disabled = false; }
 };
 
@@ -215,10 +226,10 @@ commentForm.addEventListener('submit', async event => {
   event.preventDefault();
   if (commentSend.disabled) return;
   commentError.textContent = '';
-  if (draftPicker.pending()) { commentError.textContent = 'Завершите загрузку или уберите выбранные файлы и ссылки.'; return; }
+  if (draftPicker.pending()) { commentError.textContent = taskText('Завершите загрузку или уберите выбранные файлы и ссылки.', 'Finish uploading or clear the selected files and links.'); return; }
   const body = {body: commentText.value, mentions: selectedMentions.map(person => person.id), attachment_ids: draftPicker.ids()};
   if (!body.body.trim() && !body.attachment_ids.length && !editingComment?.attachments.length) {
-    commentError.textContent = 'Введите текст или прикрепите вложение.'; return;
+    commentError.textContent = taskText('Введите текст или прикрепите вложение.', 'Write a comment or add an attachment.'); return;
   }
   if (editingComment) body.version = editingComment.version;
   if (replyTo) body.parent_id = replyTo.id;
@@ -237,8 +248,8 @@ commentForm.addEventListener('submit', async event => {
     if (error.status === 401 || error.message === 'Invalid CSRF token') {
       renewCommentSession = true;
       showReauth(commentError);
-    } else commentError.textContent = error.status === 409 ? 'Конфликт. Черновик не потерян; скопируйте текст и откройте актуальный комментарий.'
-      : error.status === 400 ? 'Проверьте текст, получателей упоминаний и исходный комментарий.' : 'Не удалось сохранить. Повторите попытку.';
+    } else commentError.textContent = error.status === 409 ? taskText('Конфликт. Черновик не потерян; скопируйте текст и откройте актуальный комментарий.', 'The comment changed. Copy your draft and reopen the latest comment.')
+      : error.status === 400 ? taskText('Проверьте текст, получателей упоминаний и исходный комментарий.', 'Check the text, mentions and comment you are replying to.') : taskText('Не удалось сохранить. Повторите попытку.', 'Could not save. Try again.');
   } finally { setFormBusy(commentForm, commentSend, false); }
 });
 
@@ -257,9 +268,9 @@ async function loadAttachments() {
     const {attachments} = await taskRequest(`${commentPath}/attachments`);
     if (seq !== attachmentRequest) return;
     renderAttachments(attachmentList, attachments, loadAttachments);
-    attachmentStatus.textContent = attachments.length ? '' : 'Вложений пока нет.';
+    attachmentStatus.textContent = attachments.length ? '' : taskText('Вложений пока нет.', 'No attachments yet.');
   } catch {
-    if (seq === attachmentRequest) attachmentStatus.textContent = 'Не удалось загрузить вложения. Нажмите «Обновить».';
+    if (seq === attachmentRequest) attachmentStatus.textContent = taskText('Не удалось загрузить вложения. Нажмите «Обновить».', 'Could not load attachments. Select “Refresh” to retry.');
   }
 }
 attachmentPanel.addEventListener('toggle', () => { if (attachmentPanel.open) loadAttachments(); });
@@ -268,21 +279,21 @@ if (taskPicker) setupAttachmentPicker(taskPicker, false, loadAttachments);
 if (requestedSection === 'attachments') attachmentPanel.open = true;
 
 function renderAttachments(list, attachments, refresh) {
-  const labels = {ready: 'Готово', pending_scan: 'В карантине · ожидает проверки', rejected: 'Не прошло проверку'};
+  const labels = {ready: taskText('Готово', 'Ready'), pending_scan: taskText('В карантине · ожидает проверки', 'Quarantined · awaiting scan'), rejected: taskText('Не прошло проверку', 'Failed the scan')};
   list.replaceChildren(...attachments.map(item => {
     const entry = document.createElement('li');
     const path = `/api/attachments/${item.id}`;
     const metadata = `${item.original_filename} · ${item.author} · ${new Date(item.created_at).toLocaleDateString('ru-RU')}` +
-      (item.size_bytes ? ` · ${Math.ceil(item.size_bytes / 1024)} КиБ · ${item.mime}` : ' · HTTPS');
+      (item.size_bytes ? ` · ${Math.ceil(item.size_bytes / 1024)} ${taskText('КиБ', 'KiB')} · ${item.mime}` : ' · HTTPS');
     entry.append(document.createTextNode(`${metadata} · ${labels[item.status]} `));
     if (item.status === 'ready') {
       const link = Object.assign(document.createElement('a'), {className: 'btn-ghost',
-        href: item.kind === 'link' ? item.url : `${path}/download`, textContent: item.kind === 'link' ? 'Открыть' : 'Скачать'});
+        href: item.kind === 'link' ? item.url : `${path}/download`, textContent: item.kind === 'link' ? taskText('Открыть', 'Open') : taskText('Скачать', 'Download')});
       if (item.kind === 'link') { link.target = '_blank'; link.rel = 'noopener noreferrer'; }
       entry.append(link);
       if (['image/png', 'image/jpeg', 'image/webp'].includes(item.mime)) {
         const preview = document.createElement('details');
-        preview.append(Object.assign(document.createElement('summary'), {textContent: 'Просмотр изображения'}));
+        preview.append(Object.assign(document.createElement('summary'), {textContent: taskText('Просмотр изображения', 'Preview image')}));
         preview.addEventListener('toggle', () => {
           if (preview.open && !preview.querySelector('img')) {
             preview.append(Object.assign(document.createElement('img'), {src: `${path}/preview`, alt: item.original_filename}));
@@ -292,12 +303,12 @@ function renderAttachments(list, attachments, refresh) {
       }
     }
     if (item.can_remove) {
-      const remove = Object.assign(document.createElement('button'), {type: 'button', className: 'btn-ghost', textContent: 'Удалить'});
+      const remove = Object.assign(document.createElement('button'), {type: 'button', className: 'btn-ghost', textContent: taskText('Удалить', 'Delete')});
       remove.onclick = async () => {
-        if (!window.confirm('Удалить вложение?')) return;
+        if (!window.confirm(taskText('Удалить вложение?', 'Delete this attachment?'))) return;
         remove.disabled = true;
         try { await taskRequest(path, 'DELETE'); await refresh(); }
-        catch { remove.textContent = 'Повторить удаление'; }
+        catch { remove.textContent = taskText('Повторить удаление', 'Retry deletion'); }
         finally { remove.disabled = false; }
       };
       entry.append(remove);
@@ -332,7 +343,7 @@ function setupAttachmentPicker(panel, draft, refresh) {
     progress.hidden = !xhr;
     staged.replaceChildren(...entries.map(entry => {
       const row = document.createElement('li');
-      const remove = Object.assign(document.createElement('button'), {type: 'button', textContent: '×', className: 'btn-ghost', ariaLabel: `Убрать ${entry.name}`});
+      const remove = Object.assign(document.createElement('button'), {type: 'button', textContent: '×', className: 'btn-ghost', ariaLabel: `${taskText('Убрать', 'Remove')} ${entry.name}`});
       remove.onclick = () => {
         if (busy()) return;
         entries = entries.filter(item => item.id !== entry.id);
@@ -347,13 +358,13 @@ function setupAttachmentPicker(panel, draft, refresh) {
     if (busy()) return;
     if (selection.length + entries.length > 10 || selection.some(file => !file.size || file.size > 20 * 1024 * 1024)) {
       input.value = '';
-      status.textContent = 'До 10 вложений за операцию, до 20 МиБ на файл.';
+      status.textContent = taskText('До 10 вложений за операцию, до 20 МиБ на файл.', 'Up to 10 attachments at a time, 20 MiB per file.');
       return;
     }
     files = selection;
     fileKey = files.length ? crypto.randomUUID() : undefined;
     status.textContent = '';
-    start.textContent = 'Загрузить файлы';
+    start.textContent = taskText('Загрузить файлы', 'Upload files');
     paint();
   };
   input.onchange = () => choose([...input.files]);
@@ -377,40 +388,40 @@ function setupAttachmentPicker(panel, draft, refresh) {
     progress.value = 0;
     xhr.upload.onprogress = event => {
       if (event.lengthComputable) progress.value = Math.round(event.loaded * 100 / event.total);
-      if (progress.value === 100) status.textContent = 'Проверяем формат и сохраняем…';
+      if (progress.value === 100) status.textContent = taskText('Проверяем формат и сохраняем…', 'Checking file format and saving…');
     };
-    const failure = message => { status.textContent = message; start.textContent = 'Повторить загрузку'; };
+    const failure = message => { status.textContent = message; start.textContent = taskText('Повторить загрузку', 'Retry upload'); };
     xhr.onload = () => {
       if (xhr.status !== 201) {
-        failure(xhr.status === 429 ? 'Загрузка занята. Повторите попытку.' : xhr.response?.error || 'Не удалось загрузить файлы.');
+        failure(xhr.status === 429 ? taskText('Загрузка занята. Повторите попытку.', 'Uploads are busy. Try again.') : taskText(xhr.response?.error || 'Не удалось загрузить файлы.', 'Could not upload the files. Check the file types and sizes.'));
         return;
       }
       if (draft) entries.push(...xhr.response.ids.map((id, index) => ({id, name: files[index].name})));
       files = []; fileKey = undefined; input.value = '';
-      start.textContent = 'Загрузить файлы';
-      status.textContent = draft ? 'Файлы будут прикреплены при отправке.' : 'Файлы в карантине до проверки.';
+      start.textContent = taskText('Загрузить файлы', 'Upload files');
+      status.textContent = draft ? taskText('Файлы будут прикреплены при отправке.', 'Files will be attached when you send the comment.') : taskText('Файлы в карантине до проверки.', 'Files are quarantined until scanned.');
       refresh();
     };
-    xhr.onabort = () => failure('Загрузка отменена. Можно повторить.');
-    xhr.onerror = xhr.ontimeout = () => failure('Нет ответа. Повторите загрузку.');
+    xhr.onabort = () => failure(taskText('Загрузка отменена. Можно повторить.', 'Upload canceled. You can try again.'));
+    xhr.onerror = xhr.ontimeout = () => failure(taskText('Нет ответа. Повторите загрузку.', 'No response. Retry the upload.'));
     xhr.onloadend = () => { xhr = null; running = false; paint(); };
     running = true;
-    status.textContent = 'Загрузка…';
+    status.textContent = taskText('Загрузка…', 'Uploading…');
     paint();
     xhr.send(body);
   };
   addLinks.onclick = async () => {
     const values = links.value.split('\n').map(line => line.trim()).filter(Boolean);
     if (busy() || !values.length) return;
-    if (values.length + entries.length > 10) { status.textContent = 'До 10 вложений за операцию.'; return; }
+    if (values.length + entries.length > 10) { status.textContent = taskText('До 10 вложений за операцию.', 'Up to 10 attachments at a time.'); return; }
     running = true; paint();
     try {
       const {ids} = await taskRequest(`${commentPath}/attachments`, 'POST', {links: values, draft}, linkKey ||= crypto.randomUUID());
       if (draft) entries.push(...ids.map((id, index) => ({id, name: new URL(values[index]).hostname})));
       links.value = ''; linkKey = undefined;
-      status.textContent = draft ? 'Ссылки будут прикреплены при отправке.' : 'Ссылки прикреплены.';
+      status.textContent = draft ? taskText('Ссылки будут прикреплены при отправке.', 'Links will be attached when you send the comment.') : taskText('Ссылки прикреплены.', 'Links attached.');
       refresh();
-    } catch (error) { status.textContent = error.message || 'Не удалось прикрепить ссылки.'; }
+    } catch (error) { status.textContent = taskText(error.message || 'Не удалось прикрепить ссылки.', 'Could not attach the links. Check that they use approved HTTPS domains.'); }
     finally { running = false; paint(); }
   };
   return {

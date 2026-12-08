@@ -117,9 +117,10 @@ class TaskRoutingTests(TestCase):
         self.assertTrue(own.json["self_assigned"])
         self.assertFalse(direct.json["self_assigned"])
         page = self.client.get(f"/?board_id={self.source}").get_data(as_text=True)
-        self.assertIn('<p class="card-sender" hidden>От <strong>@sender</strong></p>', page)
+        self.assertIsNone(own.json["sender_avatar"])
+        self.assertNotIn('class="card-person card-sender"', page)
         self.assertIn('title="Исполнитель: @sender"', page)
-        self.assertIn('aria-hidden="true">S</span><span class="card-person-name"><span class="sr-only">Исполнитель: </span>@sender', page)
+        self.assertIn('aria-hidden="true" data-initials="S"></span><span class="card-person-name"><span class="sr-only">Исполнитель: </span>@sender', page)
         self.assertEqual(self.queued_assignments(), [(self.users["sender"], self.users["worker"])])
 
     def test_department_permissions(self):
@@ -183,7 +184,7 @@ class TaskRoutingTests(TestCase):
         self.assertEqual(response.json["assignee_id"], no_username)
         page = self.client.get(f"/?board_id={self.target}").get_data(as_text=True)
         self.assertIn('title="Исполнитель: Петров Пётр"', page)
-        self.assertIn('<p class="card-sender" title="От @lead">От <strong>@lead</strong></p>', page)
+        self.assertIn('class="card-person card-sender" title="От: @lead"', page)
 
     def test_removing_lead_disables_route(self):
         self.sign_in("owner")

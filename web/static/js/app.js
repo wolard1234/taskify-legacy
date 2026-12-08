@@ -10,8 +10,8 @@ const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').repl
 
 let syncing = false;
 const boardSession = $('[data-board-session]');
-const boardIdle = () => !movingCard && !draggedCard && !savingColumnOrder && !hasDirtyForms() && !$('dialog[open], [aria-busy="true"], #task-workspace:not([hidden])') &&
-  !$$('.modal-backdrop').some(modal => modal.style.display === 'flex') && !document.activeElement?.matches('input, textarea, select');
+const boardIdle = () => !movingCard && !draggedCard && !savingColumnOrder && !hasDirtyForms() && !$('dialog[open], [aria-busy="true"], #task-workspace:not([hidden]), #board-filters:not([hidden])') &&
+  !document.activeElement?.matches('input, textarea, select');
 async function syncBoard() {
   if (syncing || document.hidden || !boardIdle()) return;
   syncing = true;
@@ -41,23 +41,57 @@ setInterval(syncBoard, 20000);
 window.addEventListener('focus', syncBoard);
 document.addEventListener('visibilitychange', syncBoard);
 
+const filterToggle = $('#board-filter-toggle');
+const filterPanel = $('#board-filters');
+filterToggle.addEventListener('click', () => {
+  const open = filterPanel.hidden;
+  filterToggle.setAttribute('aria-expanded', String(open));
+  filterPanel.hidden = !open;
+});
+for (const element of [filterToggle, filterPanel]) {
+  element.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || event.defaultPrevented || filterPanel.hidden) return;
+    event.preventDefault();
+    filterToggle.click();
+    filterToggle.focus();
+  });
+}
+$('.board-people-links a[aria-current]:not(:first-child)')?.scrollIntoView({block: 'nearest', inline: 'nearest', container: 'nearest'});
+
 /* ── Custom confirm dialog ─────────────────────────────────────────────────── */
+function bindBoardDialog(dialog, ...buttons) {
+  const dismiss = () => {
+    if (!dialog.open || !canDiscard(dialog)) return false;
+    dialog.close();
+    return true;
+  };
+  for (const button of buttons) button.addEventListener('click', dismiss);
+  dialog.addEventListener('cancel', event => { event.preventDefault(); dismiss(); });
+  dialog.addEventListener('click', event => {
+    if (event.target !== dialog) return;
+    const {left, right, top, bottom} = dialog.getBoundingClientRect();
+    if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) dismiss();
+  });
+  return dismiss;
+}
+
 const confirmDialog  = document.getElementById('confirm-dialog');
 const confirmMsg     = document.getElementById('confirm-msg');
 const confirmOkBtn   = document.getElementById('confirm-ok');
 const confirmCancel  = document.getElementById('confirm-cancel');
 let _confirmResolve  = null;
 
-function showConfirm(message, onOk, label = T.delete || 'Delete') {
+function showConfirm(trigger, title, message, onOk, label = T.delete || 'Delete') {
+  $('#confirm-title').textContent = title;
   confirmMsg.textContent = message;
   confirmOkBtn.textContent = label;
-  confirmDialog.style.display = 'flex';
   _confirmResolve = onOk;
+  trigger.focus({preventScroll: true});
+  confirmDialog.showModal();
 }
-function closeConfirm() { confirmDialog.style.display = 'none'; _confirmResolve = null; }
+const closeConfirm = bindBoardDialog(confirmDialog, confirmCancel);
 confirmOkBtn.addEventListener('click', () => { const fn = _confirmResolve; closeConfirm(); fn?.(); });
-confirmCancel.addEventListener('click', closeConfirm);
-confirmDialog.addEventListener('click', e => { if (e.target === confirmDialog) closeConfirm(); });
+confirmDialog.addEventListener('close', () => { if (!confirmDialog.open) _confirmResolve = null; });
 
 /* ── Toast notification ────────────────────────────────────────────────────── */
 function showToast(msg, type = 'info') {
@@ -75,26 +109,30 @@ function showToast(msg, type = 'info') {
 
 async function boardMutation(container, button, path, options, saved) {
   if (container.getAttribute('aria-busy') === 'true' || button.disabled) return;
+  const status = $('[data-form-status]', container);
+  const reportError = message => {
+    if (container instanceof HTMLDialogElement && status) status.textContent = message;
+    else showToast(message, 'error');
+  };
   setFormBusy(container, button, true);
   try {
-    if (container.dataset.reauth && !await refreshFormSession()) { showReauth($('[data-form-status]', container)); return; }
+    if (container.dataset.reauth && !await refreshFormSession()) { showReauth(status); return; }
     delete container.dataset.reauth;
     const response = await apiFetch(path, options);
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
-      if ((response.status === 401 || error.error === 'Invalid CSRF token') && $('[data-form-status]', container)) {
+      if ((response.status === 401 || error.error === 'Invalid CSRF token') && status) {
         container.dataset.reauth = '1';
-        showReauth($('[data-form-status]', container));
-      } else showToast({invalid_template: T.templateInvalid, template_name_taken: T.templateNameTaken}[error.error] || error.error || T.taskSaveError, 'error');
+        showReauth(status);
+      } else reportError({invalid_template: T.templateInvalid, template_name_taken: T.templateNameTaken}[error.error] || error.error || T.taskSaveError);
       return;
     }
     const data = await response.json();
-    const status = $('[data-form-status]', container);
     if (status) status.textContent = '';
     setFormBusy(container, button, false);
     saved(data);
   } catch {
-    showToast(T.taskSaveError, 'error');
+    reportError(T.taskSaveError);
   } finally {
     setFormBusy(container, button, false);
   }
@@ -470,8 +508,8 @@ function openTaskModal(data = {}) {
   fTitle.classList.remove('input-error');
   fDesc.value      = data.description || '';
   $('#f-department-row').hidden = editing;
-  $('#f-sender-row').hidden = !data.sender;
-  $('#f-sender').textContent = data.sender ?? '';
+  $('#f-sender-row').hidden = !data.sender_avatar;
+  $('#f-sender').innerHTML = data.sender_avatar ? personHTML(data.sender_name, data.sender_avatar, T.taskFrom, true) : '';
   renderTaskFields(data.column_id);
   fNewPlan.hidden = editing;
   $('[data-estimate-people]', fNewPlan).replaceChildren();
@@ -530,7 +568,7 @@ $('#task-conflict-load')?.addEventListener('click', () => {
     return;
   }
   const task = pendingConflict;
-  openTaskModal({...task, sender: task.self_assigned ? '' : task.sender_name, tag_ids: task.tags.map(tag => tag.id)});
+  openTaskModal({...task, tag_ids: task.tags.map(tag => tag.id)});
 });
 
 $('#task-form')?.addEventListener('submit', async event => {
@@ -684,19 +722,23 @@ const filteredBoard = [...new URLSearchParams(location.search)].some(([key, valu
 const boundedBoard = Boolean($('.cards-list[data-next-task]'));
 document.addEventListener('click', async e => {
   const card = e.target.closest('.card');
-  if (!card || e.target.closest('a, details')) return;
+  if (!card || e.target.closest('a')) return;
 
   if (e.target.closest('.btn-delete')) {
     const button = e.target.closest('.btn-delete');
     if (card.getAttribute('aria-busy') === 'true' || button.disabled) return;
     const label = LANG === 'ru' ? 'В архив' : 'Archive';
-    showConfirm(LANG === 'ru' ? 'Перенести задачу в архив? Её можно восстановить. Подзадачи останутся без изменений.' :
-      'Archive this task? It can be restored. Subtasks will not change.', () => {
+    showConfirm(button, taskText('Архивировать задачу?', 'Archive this task?'),
+      taskText('Задачу можно восстановить. Подзадачи останутся без изменений.', 'The task can be restored. Subtasks will not change.'), () => {
       boardMutation(card, button, `/api/tasks/${card.dataset.id}/archive`, {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({version: Number(card.dataset.version)}),
       }, () => {
         if (boundedBoard || filteredBoard) { void syncBoard(); return; }
+        if (document.activeElement === document.body || card.contains(document.activeElement)) {
+          const next = card.nextElementSibling || card.previousElementSibling;
+          (next?.querySelector('.card-title') || $('.column-create', card.closest('.column')) || $('#workspace-content')).focus({preventScroll: true});
+        }
         card.remove(); updateCounts(); showToast(label, 'success');
       });
     }, label);
@@ -704,7 +746,7 @@ document.addEventListener('click', async e => {
   }
 
   if (!e.target.closest('.btn-edit')) {
-    if (!e.target.closest('button, input, select, textarea, label') && !window.getSelection().toString()) $('.card-title', card).click();
+    if (!e.target.closest('details, button, input, select, textarea, label') && !window.getSelection().toString()) $('.card-title', card).click();
     return;
   }
   if (card.getAttribute('aria-busy') === 'true') return;
@@ -721,7 +763,7 @@ document.addEventListener('click', async e => {
     card.setAttribute('aria-busy', 'false');
   }
   if (card.isConnected && !$('dialog[open]') && !task.archived_at && !READONLY && task.can_edit) {
-    openTaskModal({...task, sender: task.self_assigned ? '' : task.sender_name, tag_ids: task.tags.map(tag => tag.id)});
+    openTaskModal({...task, tag_ids: task.tags.map(tag => tag.id)});
   }
 });
 
@@ -746,6 +788,10 @@ refreshColumnAges();
 setInterval(refreshColumnAges, 15_000);
 window.addEventListener('focus', refreshColumnAges);
 
+function personHTML(name, {color, initials, url}, role, sender = false) {
+  return `<span class="card-person${sender ? ' card-sender' : ''}" title="${esc(role)}: ${esc(name)}"><span class="avatar card-avatar" style="--ring:${esc(color)}" aria-hidden="true" data-initials="${esc(initials)}">${url ? `<img src="${esc(url)}" alt="" decoding="async" loading="lazy">` : ''}</span><span class="card-person-name">${sender ? `${esc(role)} ` : `<span class="sr-only">${esc(role)}: </span>`}${esc(name)}</span></span>`;
+}
+
 function buildCardHTML(task) {
   const taskTags = (task.tags || []).map(t => {
     if (typeof t === 'object') return t;
@@ -759,12 +805,8 @@ function buildCardHTML(task) {
   const dueClass = `due-${esc(task.deadline_status)}`;
   const dlDisplay = dl ? fmtDeadline(dl) : '';
   const [assignee, ...coworkers] = task.assignees;
-  const personHTML = person => {
-    const role = person.role === 'primary' ? T.taskAssignee : taskText('Соисполнитель', 'Co-assignee');
-    const name = esc(ASSIGNEES[person.user_id] ?? person.name);
-    const {color, initials, url} = person.avatar;
-    return `<span class="card-person" title="${role}: ${name}"><span class="avatar card-avatar" style="--ring:${esc(color)}" aria-hidden="true">${esc(initials)}${url ? `<img src="${esc(url)}" alt="" decoding="async" loading="lazy">` : ''}</span><span class="card-person-name"><span class="sr-only">${role}: </span>${name}</span></span>`;
-  };
+  const assigneeHTML = person => personHTML(ASSIGNEES[person.user_id] ?? person.name, person.avatar,
+    person.role === 'primary' ? T.taskAssignee : taskText('Соисполнитель', 'Co-assignee'));
 
   const tagsHTML = taskTags.length
     ? `<div class="card-tags-row">${taskTags.slice(0, 4).map(t =>
@@ -777,12 +819,11 @@ function buildCardHTML(task) {
       <div class="card-prio-bar prio-${esc(prio)}"></div>
       <div class="card-inner">
         ${tagsHTML}
-        <a class="card-number" href="/tasks/${task.id}">${esc(task.number)}</a>
         <a class="card-title" href="/tasks/${task.id}" title="${esc(task.title)}">${task.is_subtask ? '↳ ' : ''}${esc(task.title)}</a>
-        ${task.description ? `<p class="card-desc">${esc(task.description)}</p>` : ''}
+        ${task.description_preview ? `<p class="card-desc">${esc(task.description_preview)}</p>` : ''}
         <div class="card-meta-row">
-          ${coworkers.length ? `<details class="card-people"><summary>${personHTML(assignee)}<span class="card-people-count" title="${taskText('Соисполнители', 'Co-assignees')}">+${coworkers.length}<span class="sr-only"> ${taskText('соисполнители', 'co-assignees')}</span></span></summary><ul>${coworkers.map(person => `<li>${personHTML(person)}</li>`).join('')}</ul></details>` : assignee ? personHTML(assignee) : ''}
-          ${task.sender_name ? `<p class="card-sender"${task.self_assigned ? ' hidden' : ` title="${esc(T.taskFrom)} ${esc(task.sender_name)}"`}>${esc(T.taskFrom)} <strong>${esc(task.sender_name)}</strong></p>` : ''}
+          ${coworkers.length ? `<details class="card-people"><summary>${assigneeHTML(assignee)}<span class="card-people-count" title="${taskText('Соисполнители', 'Co-assignees')}">+${coworkers.length}<span class="sr-only"> ${taskText('соисполнители', 'co-assignees')}</span></span></summary><ul>${coworkers.map(person => `<li>${assigneeHTML(person)}</li>`).join('')}</ul></details>` : assignee ? assigneeHTML(assignee) : ''}
+          ${task.sender_avatar ? personHTML(task.sender_name, task.sender_avatar, T.taskFrom, true) : ''}
           ${dl ? `<span class="card-deadline ${dueClass}">${esc(dlDisplay)} · ${esc(DUE_LABELS[task.deadline_status])}</span>` : ''}
           ${task.rollup_planned_minutes !== null || task.rollup_fact_minutes ? `<a class="card-effort" href="/tasks/${task.id}#effort">${taskText('План', 'Plan')} ${minutesText(task.rollup_planned_minutes)} · ${taskText('факт', 'actual')} ${minutesText(task.rollup_fact_minutes)}${task.estimate_state === 'partial' ? ` · ${taskText('частично', 'partial')}` : ''}</a>` : ''}
           ${task.comment_count ? `<a class="card-comments" href="/tasks/${task.id}#comments">${task.comment_count} ${taskText('комм.', 'comments')}${task.unread_comments ? ` · ${task.unread_comments} ${taskText('новых', 'new')}` : ''}</a>` : ''}
@@ -791,19 +832,18 @@ function buildCardHTML(task) {
             .filter(([, , , total]) => total).map(([section, label, done, total]) => `<a href="/tasks/${task.id}#${section}">${label} ${done}/${total}</a>`).join('')}
         </div>
         <div class="card-footer">
+          <a class="card-number" href="/tasks/${task.id}">${esc(task.number)}</a>
           <span class="card-status-age">${taskText('В статусе:', 'In status:')} <span data-column-entered="${task.column_entered_at}">${esc(columnAgeText(task.column_entered_at, Date.now()))}</span></span>
           <span class="prio-badge prio-badge-${esc(prio)}">${esc(prioLabel)}</span>
         </div>
       </div>
       <details class="card-menu"><summary aria-label="${taskText('Действия с задачей', 'Task actions')}">⋯</summary><div class="card-menu-items">
+        <button type="button" class="btn-ghost btn-edit">${taskText('Редактировать', 'Edit')}</button>
         <a class="btn-ghost" href="/tasks/${task.id}#status">${taskText('Статус', 'Status')}</a>
         ${[['deadline', 'Срок', 'Deadline'], ['assignee', 'Исполнитель', 'Assignee'], ['priority', 'Приоритет', 'Priority']].map(([key, ru, en]) => `<button type="button" class="btn-ghost" data-task-command="${key}" data-id="${task.id}">${taskText(ru, en)}</button>`).join('')}
         <a class="btn-ghost" href="/tasks/${task.id}#properties">${taskText('Все действия', 'All actions')}</a>
+        ${task.can_archive ? `<button type="button" class="btn-ghost btn-delete">${taskText('В архив', 'Archive')}</button>` : ''}
       </div></details>
-      <div class="card-actions">
-        <button class="card-action-btn btn-edit" aria-label="${taskText('Редактировать', 'Edit')}"><svg width="13" height="13" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4z"/></svg></button>
-        ${task.can_archive ? `<button class="card-action-btn btn-delete" aria-label="${LANG === 'ru' ? 'В архив' : 'Archive'}"><svg width="13" height="13" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg></button>` : ''}
-      </div>
     </div>`;
 }
 
@@ -936,6 +976,15 @@ function boardColumns() {
   return $$('.column[data-col-id]', columnBoard);
 }
 
+function updateColumnSteps() {
+  const columns = boardColumns();
+  columns.forEach((column, index) => {
+    $('[data-column-step="-1"]', column)?.setAttribute('aria-disabled', String(index === 0));
+    $('[data-column-step="1"]', column)?.setAttribute('aria-disabled', String(index === columns.length - 1));
+  });
+}
+updateColumnSteps();
+
 async function saveColumnMove(column, before) {
   if (savingColumnOrder) return;
   const columns = boardColumns();
@@ -962,6 +1011,7 @@ async function saveColumnMove(column, before) {
 
     const active = document.activeElement;
     columnBoard.insertBefore(column, before || addColumnPlaceholder);
+    updateColumnSteps();
     if (column.contains(active)) active.focus({preventScroll: true});
     column.scrollIntoView({block: 'nearest', inline: 'nearest'});
 
@@ -1042,18 +1092,24 @@ function finishColumnDrag(e) {
   columnBoard.addEventListener(type, finishColumnDrag);
 });
 
+function stepColumn(column, direction) {
+  if (savingColumnOrder || columnDrag) return;
+  const columns = boardColumns();
+  const index = columns.indexOf(column);
+  const next = index + direction;
+  if (next < 0 || next >= columns.length) return;
+  saveColumnMove(column, direction < 0 ? columns[next] : (columns[next + 1] || null));
+}
+
+columnBoard.addEventListener('click', e => {
+  const button = e.target.closest('[data-column-step]');
+  if (button && button.getAttribute('aria-disabled') !== 'true') stepColumn(button.closest('.column'), Number(button.dataset.columnStep));
+});
 columnBoard.addEventListener('keydown', e => {
   const handle = e.target.closest('.column-move-handle');
   if (!handle || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
   e.preventDefault();
-  if (savingColumnOrder || columnDrag) return;
-  const column = handle.closest('.column');
-  const columns = boardColumns();
-  const index = columns.indexOf(column);
-  const direction = e.key === 'ArrowLeft' ? -1 : 1;
-  const next = index + direction;
-  if (next < 0 || next >= columns.length) return;
-  saveColumnMove(column, direction < 0 ? columns[next] : (columns[next + 1] || null));
+  stepColumn(handle.closest('.column'), e.key === 'ArrowLeft' ? -1 : 1);
 });
 
 /* ── Update counts ─────────────────────────────────────────────────────────── */
@@ -1070,18 +1126,7 @@ const colModal     = $('#col-modal');
 const colModalId   = $('#col-modal-id');
 const colNameInput = $('#col-name-input');
 
-function openColModal(id, name) {
-  colModalId.value   = id;
-  colNameInput.value = name;
-  watchForm(colModal);
-  colModal.style.display = 'flex';
-  colNameInput.focus();
-}
-function closeColModal() { if (colModal && canDiscard(colModal)) colModal.style.display = 'none'; }
-
-$('#col-modal-close')?.addEventListener('click', closeColModal);
-$('#col-modal-cancel')?.addEventListener('click', closeColModal);
-colModal?.addEventListener('click', e => { if (e.target === colModal) closeColModal(); });
+const closeColModal = bindBoardDialog(colModal, $('#col-modal-close'), $('#col-modal-cancel'));
 
 $('#col-modal-save')?.addEventListener('click', event => {
   const id   = colModalId.value;
@@ -1104,7 +1149,12 @@ $('#col-modal-save')?.addEventListener('click', event => {
 
 document.addEventListener('click', e => {
   const renBtn = e.target.closest('.col-rename-btn');
-  if (renBtn) { openColModal(renBtn.dataset.id, renBtn.dataset.name); return; }
+  if (!renBtn) return;
+  colModalId.value = renBtn.dataset.id;
+  colNameInput.value = renBtn.dataset.name;
+  watchForm(colModal);
+  renBtn.focus({preventScroll: true});
+  colModal.showModal();
 });
 
 /* ── Column delete ─────────────────────────────────────────────────────────── */
@@ -1112,14 +1162,18 @@ document.addEventListener('click', async e => {
   const delBtn = e.target.closest('.col-delete-btn');
   if (!delBtn) return;
   const id = delBtn.dataset.id;
-  showConfirm(T.confirmDelCol, async () => {
+  showConfirm(delBtn, taskText('Удалить столбец?', 'Delete column?'), T.confirmDelCol, async () => {
     if (savingColumnOrder || columnDrag) return;
     savingColumnOrder = true;
     try {
       const res = await apiFetch(`/api/boards/${ACTIVE_BOARD_ID}/columns/${id}`, { method: 'DELETE' });
       if (!res.ok) { showToast((await res.json()).error, 'error'); return; }
       const col = $(`#column-${id}`);
-      if (col) col.remove();
+      if (col) {
+        if (col.contains(document.activeElement)) $('#btn-add-column').focus({preventScroll: true});
+        col.remove();
+        updateColumnSteps();
+      }
       fColumn.querySelector(`option[value="${id}"]`)?.remove();
       const idx = COLUMNS_DATA.findIndex(c => c.id === parseInt(id));
       if (idx !== -1) COLUMNS_DATA.splice(idx, 1);
@@ -1135,21 +1189,14 @@ document.addEventListener('click', async e => {
 const addColModal      = $('#add-col-modal');
 const addColNameInput  = $('#add-col-name-input');
 
-function showAddColumnUI() {
+function showAddColumnUI(event) {
   addColNameInput.value = '';
+  addColNameInput.classList.remove('input-error');
   watchForm(addColModal);
-  addColModal.style.display = 'flex';
-  addColNameInput.focus();
+  event.currentTarget.focus({preventScroll: true});
+  addColModal.showModal();
 }
-function closeAddColModal() {
-  if (!addColModal || !canDiscard(addColModal)) return false;
-  addColModal.style.display = 'none';
-  return true;
-}
-
-$('#add-col-modal-close')?.addEventListener('click', closeAddColModal);
-$('#add-col-modal-cancel')?.addEventListener('click', closeAddColModal);
-addColModal?.addEventListener('click', e => { if (e.target === addColModal) closeAddColModal(); });
+const closeAddColModal = bindBoardDialog(addColModal, $('#add-col-modal-close'), $('#add-col-modal-cancel'));
 
 $('#add-col-modal-save')?.addEventListener('click', event => {
   const name = addColNameInput.value.trim();
@@ -1161,6 +1208,7 @@ $('#add-col-modal-save')?.addEventListener('click', event => {
   }, col => {
     COLUMNS_DATA.push(col);
     addColumnPlaceholder.insertAdjacentHTML('beforebegin', buildColumnHTML(col));
+    updateColumnSteps();
     initCardDrop($(`#col-${col.id}`));
     fColumn.appendChild(new Option(col.name, col.id));
     formBaselines.delete(addColModal);
@@ -1175,7 +1223,7 @@ function buildColumnHTML(col) {
     <div class="column" data-col-id="${col.id}" id="column-${col.id}">
       <div class="column-header">
         <div class="column-header-left">
-          ${COLUMN_MOVE_HANDLE}
+          <div class="column-move-controls">${COLUMN_MOVE_HANDLE}${COLUMN_MOVE_BUTTONS}</div>
           <span class="column-title" data-col-id="${col.id}">${esc(col.name)}</span>
           <span class="column-count badge">0</span>
         </div>
@@ -1187,9 +1235,9 @@ function buildColumnHTML(col) {
             <svg width="12" height="12" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
           </button>
         </div>
+        ${col.is_done ? '' : `<button type="button" class="icon-btn column-create" data-task-command="create" data-column="${col.id}" aria-label="${taskText('Создать задачу в столбце', 'Create task in column')}" title="${taskText('Создать задачу', 'Create task')}"><svg class="ui-icon" aria-hidden="true"><use href="#ui-plus"/></svg></button>`}
       </div>
       <div class="cards-list" id="col-${col.id}" data-col-id="${col.id}"></div>
-      ${col.is_done ? '' : `<button type="button" class="btn-ghost column-create" data-task-command="create" data-column="${col.id}">+ ${LANG === 'ru' ? 'Задача' : 'Task'}</button>`}
     </div>`;
 }
 
@@ -1223,18 +1271,10 @@ if (templateModal) {
     if (!closeAddColModal()) return;
     renderTemplate();
     watchForm(templateModal);
-    templateModal.style.display = 'flex';
-    select.focus();
+    templateModal.showModal();
   });
   select.addEventListener('change', renderTemplate);
-  $('#column-template-close').addEventListener('click', () => {
-    if (!canDiscard(templateModal)) return;
-    templateModal.style.display = 'none';
-    $('#btn-add-column').focus();
-  });
-  templateModal.addEventListener('click', event => {
-    if (event.target === templateModal) $('#column-template-close').click();
-  });
+  bindBoardDialog(templateModal, $('#column-template-close'));
 
   $('#column-template-form').addEventListener('submit', event => {
     event.preventDefault();
@@ -1256,7 +1296,7 @@ if (templateModal) {
         name.value = '';
         renderTemplate();
         watchForm(templateModal);
-        showToast(T.templateSaved, 'success');
+        $('[data-form-status]', templateModal).textContent = T.templateSaved;
       } else {
         formBaselines.delete(templateModal);
         location.href = `/?board_id=${ACTIVE_BOARD_ID}`;
@@ -1273,55 +1313,47 @@ const boardColorVal   = $('#board-color-val');
 const boardDeleteRow  = $('#board-delete-row');
 const boardModalTitle = $('#board-modal-title');
 
-function openBoardModal(mode, data = {}) {
+function selectBoardColor(color) {
+  boardColorVal.value = color;
+  $$('.color-swatch', boardModal).forEach(swatch => swatch.setAttribute('aria-pressed', String(swatch.dataset.color === color)));
+}
+
+function openBoardModal(mode, trigger, data = {}) {
   boardModalTitle.textContent = mode === 'edit'
     ? (LANG === 'ru' ? 'Редактировать доску' : 'Edit board')
     : (LANG === 'ru' ? 'Новая доска' : 'New board');
   boardModalId.value   = data.id    || '';
   boardNameInput.value = data.name  || '';
-  boardColorVal.value  = data.color || '#5b6af0';
+  selectBoardColor(data.color || $('.color-swatch', boardModal).dataset.color);
   boardTemplate.value = '';
   $('#board-template-row').style.display = mode === 'edit' ? 'none' : '';
   boardDeleteRow.style.display = mode === 'edit' ? 'block' : 'none';
-  // update swatches
-  $$('.color-swatch').forEach(s => s.classList.toggle('selected', s.dataset.color === boardColorVal.value));
-  boardModal.style.display = 'flex';
   watchForm(boardModal);
-  boardNameInput.focus();
+  trigger.focus({preventScroll: true});
+  boardModal.showModal();
 }
-function closeBoardModal() { if (boardModal && canDiscard(boardModal)) boardModal.style.display = 'none'; }
-
-$('#board-modal-close')?.addEventListener('click', closeBoardModal);
-$('#board-modal-cancel')?.addEventListener('click', closeBoardModal);
-boardModal?.addEventListener('click', e => { if (e.target === boardModal) closeBoardModal(); });
+bindBoardDialog(boardModal, $('#board-modal-close'), $('#board-modal-cancel'));
 
 $$('.color-swatch').forEach(btn => {
   btn.addEventListener('click', () => {
     if (boardModal.getAttribute('aria-busy') === 'true') return;
-    boardColorVal.value = btn.dataset.color;
-    $$('.color-swatch').forEach(s => s.classList.remove('selected'));
-    btn.classList.add('selected');
+    selectBoardColor(btn.dataset.color);
   });
 });
 
-$('#btn-add-board')?.addEventListener('click', () => openBoardModal('new'));
+$('#btn-add-board')?.addEventListener('click', event => openBoardModal('new', event.currentTarget));
 
 document.addEventListener('click', e => {
   const editBtn = e.target.closest('.board-nav-edit');
   if (editBtn && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
     e.preventDefault();
-    editBtn.closest('details').open = false;
-    openBoardModal('edit', {
+    const details = editBtn.closest('details');
+    details.open = false;
+    openBoardModal('edit', $('summary', details), {
       id:    editBtn.dataset.id,
       name:  editBtn.dataset.name,
       color: editBtn.dataset.color,
     });
-  }
-  const access = e.target.closest('[data-board-access]');
-  if (access && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
-    e.preventDefault();
-    access.closest('details').open = false;
-    $('#btn-share')?.click();
   }
 });
 
@@ -1343,13 +1375,13 @@ $('#board-modal-save')?.addEventListener('click', event => {
 $('#board-delete-btn')?.addEventListener('click', event => {
   const button = event.currentTarget;
   if (boardModal.getAttribute('aria-busy') === 'true') return;
-  showConfirm(T.confirmDelBoard, () => {
+  showConfirm(button, taskText('Архивировать доску?', 'Archive board?'), T.confirmDelBoard, () => {
     const id = boardModalId.value;
     boardMutation(boardModal, button, `/api/boards/${id}`, {method: 'DELETE'}, () => {
       formBaselines.delete(boardModal);
       location.href = '/';
     });
-  });
+  }, taskText('Архивировать', 'Archive'));
 });
 
 /* ── Tags ──────────────────────────────────────────────────────────────────── */
@@ -1400,7 +1432,7 @@ $('#sidebar-tags-list')?.addEventListener('click', async e => {
   if (btn) {
     e.stopPropagation();
     const id = parseInt(btn.dataset.id);
-    showConfirm(LANG === 'ru' ? 'Удалить метку? Она будет снята со всех связанных задач.' : 'Delete this tag? It will be removed from all linked tasks.', () => {
+    showConfirm(btn, taskText('Удалить метку?', 'Delete tag?'), taskText('Метка будет снята со всех связанных задач.', 'The tag will be removed from all linked tasks.'), () => {
       boardMutation(btn.closest('.tag-pill'), btn, `/api/tags/${id}`, {method: 'DELETE'}, () => {
         btn.closest('.tag-pill').remove();
         const idx = TAGS.findIndex(t => t.id === id);
@@ -1439,17 +1471,6 @@ if (activeTag) {
 }
 $('#filter-chip-clear')?.addEventListener('click', () => setTagFilter(null));
 
-/* ── ESC ───────────────────────────────────────────────────────────────────── */
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && !e.defaultPrevented && !document.querySelector('dialog[open]')) {
-    closeBoardModal();
-    closeColModal();
-    closeAddColModal();
-    if (templateModal?.style.display === 'flex') $('#column-template-close').click();
-    closeConfirm();
-  }
-});
-
 /* ── Enter key in add-col modal ────────────────────────────────────────────── */
 addColNameInput?.addEventListener('keydown', e => {
   if (e.key === 'Enter') { e.preventDefault(); $('#add-col-modal-save').click(); }
@@ -1458,49 +1479,68 @@ addColNameInput?.addEventListener('keydown', e => {
 /* ── Share Modal ───────────────────────────────────────────────────────────── */
 if (typeof IS_OWNER !== 'undefined' && IS_OWNER && !READONLY) {
   const shareModal     = $('#share-modal');
+  const shareButton    = $('#btn-share');
   const membersList    = $('#members-list');
   const departmentLead = $('#department-lead');
   const departmentStaff = $('#department-staff');
   const inviteInput = $('#invite-username');
   const departmentForm = $('#department-form');
+  const status = $('[data-form-status]', shareModal);
+  const roles = JSON.parse(shareModal.dataset.roles);
 
-  function openShareModal() {
+  function openShareModal(trigger) {
+    if (shareModal.open) return;
     inviteInput.value = '';
     departmentForm.reset();
+    if (!shareModal.dataset.reauth) status.textContent = '';
     watchForm(shareModal, () => JSON.stringify([inviteInput.value, departmentLead.value,
       ...$$('input:checked', departmentStaff).map(field => field.value)]));
-    shareModal.style.display = 'flex';
+    trigger.focus({preventScroll: true});
+    shareModal.showModal();
+    $('.modal-bd', shareModal).scrollTop = 0;
   }
-  function closeShareModal() { if (canDiscard(shareModal)) shareModal.style.display = 'none'; }
+  function closeShareModal() { if (canDiscard(shareModal)) shareModal.close(); }
 
-  $('#btn-share')?.addEventListener('click', openShareModal);
-  $('#share-modal-close')?.addEventListener('click', closeShareModal);
-  $('#share-modal-done')?.addEventListener('click', closeShareModal);
-  shareModal?.addEventListener('click', e => { if (e.target === shareModal) closeShareModal(); });
+  shareButton.addEventListener('click', () => openShareModal(shareButton));
+  document.addEventListener('click', e => {
+    const access = e.target.closest('[data-board-access]');
+    if (!access || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    const menu = access.closest('details');
+    menu.open = false;
+    openShareModal(menu.closest('[inert]') ? $('#sidebar-open') : $('summary', menu));
+  });
+  $('#share-modal-close').addEventListener('click', closeShareModal);
+  $('#share-modal-done').addEventListener('click', closeShareModal);
+  shareModal.addEventListener('cancel', e => { e.preventDefault(); closeShareModal(); });
+  shareModal.addEventListener('click', e => { if (e.target === shareModal) closeShareModal(); });
 
   // invite member
   $('#invite-btn')?.addEventListener('click', event => {
     const username = inviteInput.value.trim();
     if (!username || shareModal.getAttribute('aria-busy') === 'true') return;
-    if (!window.confirm(LANG === 'ru' ? 'Предоставить сотруднику доступ на редактирование доски и её задач?' :
-      'Give this employee edit access to the board and its tasks?')) return;
+    if (!window.confirm(LANG === 'ru' ? 'Разрешить сотруднику редактировать задачи на этой доске?' :
+      'Allow this employee to edit tasks on this board?')) return;
     const employee = /^#([1-9][0-9]*)$/.exec(username);
     boardMutation(shareModal, event.currentTarget, `/api/boards/${ACTIVE_BOARD_ID}/members`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify(employee ? {user_id: Number(employee[1])} : {username}),
     }, member => {
       $('#members-empty')?.remove();
-      const row = document.createElement('div');
-      row.className = 'member-row';
+      const row = $('#member-row-template').content.firstElementChild.cloneNode(true);
       row.dataset.userId = member.user_id;
       const label = member.username ? `@${member.username}` : `#${member.user_id}`;
-      row.innerHTML = `<span class="member-name">${esc(label)}</span><button class="btn-ghost btn-sm member-remove-btn" data-user-id="${member.user_id}">${LANG === 'ru' ? 'Удалить' : 'Remove'}</button>`;
+      $('.member-name', row).textContent = label;
+      $('.member-role', row).textContent = roles[member.role];
+      const remove = $('.member-remove-btn', row);
+      remove.setAttribute('aria-label', `${remove.textContent}: ${label}`);
       membersList.appendChild(row);
       ASSIGNEES[member.user_id] = label;
       departmentLead.add(new Option(label, member.user_id));
       departmentStaff.insertAdjacentHTML('beforeend', `<label class="department-staff-item"><input type="checkbox" name="staff_ids" value="${member.user_id}"/><span>${esc(label)}</span></label>`);
       inviteInput.value = '';
-      showToast(LANG === 'ru' ? 'Участник добавлен' : 'Member added', 'success');
+      inviteInput.focus();
+      status.textContent = LANG === 'ru' ? 'Участник добавлен' : 'Member added';
     });
   });
 
@@ -1508,14 +1548,14 @@ if (typeof IS_OWNER !== 'undefined' && IS_OWNER && !READONLY) {
   membersList?.addEventListener('click', e => {
     const btn = e.target.closest('.member-remove-btn');
     if (!btn || shareModal.getAttribute('aria-busy') === 'true') return;
-    const userId = btn.dataset.userId;
-    const consequence = LANG === 'ru' ? 'Отозвать доступ к доске? Назначенные задачи останутся доступны сотруднику.' :
-      'Revoke board access? Tasks assigned to this employee will remain accessible.';
-    showConfirm(consequence + (isDirty(shareModal) ? ` ${discardMessage}` : ''), () => {
-      boardMutation(shareModal, btn, `/api/boards/${ACTIVE_BOARD_ID}/members/${userId}`, {method: 'DELETE'}, () => {
-        formBaselines.delete(shareModal);
-        location.reload();
-      });
+    const row = btn.closest('.member-row');
+    const label = $('.member-name', row).textContent;
+    const consequence = LANG === 'ru' ? `Отозвать доступ к доске у ${label}? Назначенные задачи останутся доступны сотруднику.` :
+      `Revoke board access for ${label}? Tasks assigned to this employee will remain accessible.`;
+    if (!window.confirm(consequence + (isDirty(shareModal) ? ` ${discardMessage}` : ''))) return;
+    boardMutation(shareModal, btn, `/api/boards/${ACTIVE_BOARD_ID}/members/${row.dataset.userId}`, {method: 'DELETE'}, () => {
+      formBaselines.delete(shareModal);
+      location.reload();
     });
   });
 
@@ -1535,10 +1575,6 @@ if (typeof IS_OWNER !== 'undefined' && IS_OWNER && !READONLY) {
     });
   });
 
-  // ESC for share modal
-  document.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && shareModal?.style.display === 'flex') closeShareModal();
-  });
 }
 
 const boardActionUrl = new URL(location.href);
@@ -1546,7 +1582,7 @@ const boardAction = boardActionUrl.searchParams.get('board_action');
 if (boardAction) {
   boardActionUrl.searchParams.delete('board_action');
   history.replaceState(history.state, '', boardActionUrl);
-  if (boardAction === 'new') openBoardModal('new');
+  if (boardAction === 'new') openBoardModal('new', $('#btn-add-board') || $('#workspace-content'));
   else if (boardAction === 'edit' && IS_OWNER) $('.board-nav-edit')?.click();
   else if (boardAction === 'access' && IS_OWNER) $('#btn-share')?.click();
   else if (boardAction === 'task' && !READONLY) openTaskModal();

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="{{ tr('ru', 'en') }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} — ЦККО</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <main class="error-page">
+    <p>{{ status }}</p>
+    <h1>{{ title }}</h1>
+    {% if detail %}
+    <p>{{ detail }}</p>
+    {% elif status == 404 %}
+    <p>{{ tr('Проверьте ссылку или вернитесь в рабочую область.', 'Check the link or return to the workspace.') }}</p>
+    {% endif %}
+    <div class="error-actions">
+      {% if recovery %}<a class="btn-primary" href="{{ recovery }}">{{ action }}</a>{% endif %}
+      <a class="{{ 'btn-ghost' if recovery else 'btn-primary' }}" href="{{ url_for('board') }}">{{ tr('В рабочую область', 'Back to workspace') }}</a>
+    </div>
+  </main>
+</body>
+</html>

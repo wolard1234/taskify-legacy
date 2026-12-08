@@ -88,3 +88,25 @@ class ProfilePhotoTests(TestCase):
         self.assertIn(f'src="{self.path}"', self.client.get(f"/?board_id={board}").get_data(as_text=True))
         set_admission(502, "disabled")
         self.assertEqual(self.client.get(self.path).status_code, 404)
+
+    def test_sender_photo_requires_a_readable_task(self):
+        with closing(db.get_connection()) as conn, conn:
+            conn.execute("UPDATE users SET full_name='Анна Соколова', username=NULL WHERE id=?", (self.owner,))
+        board = db.add_board(self.owner, "Private board")["id"]
+        db.add_board_member(board, user_id=self.worker, role="viewer")
+        task = db.add_task(self.owner, board, None, "No assignee")
+        task_path = f"/api/tasks/{task['id']}"
+        avatar_path = f"/api/avatars/{self.owner}"
+        dto = self.client.get(task_path).json
+        self.assertEqual(dto["sender_name"], "Анна Соколова")
+        self.assertEqual(dto["sender_avatar"]["initials"], "АС")
+        self.assertIsNone(dto["sender_avatar"]["url"])
+        photo = thumbnail(self.image("blue"))
+        store_photo(self.owner, "telegram", photo, "v1")
+        dto = self.client.get(task_path).json
+        self.assertEqual(dto["sender_avatar"]["url"], avatar_path)
+        self.assertEqual(self.client.get(avatar_path).data, photo)
+        self.assertIn(f'src="{avatar_path}"', self.client.get(f"/?board_id={board}").get_data(as_text=True))
+        sign_in(self.client, self.outsider)
+        self.assertEqual(self.client.get(task_path).status_code, 404)
+        self.assertEqual(self.client.get(avatar_path).status_code, 404)

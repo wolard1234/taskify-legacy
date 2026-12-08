@@ -6,8 +6,8 @@
 {% block title %}{{ task.title }} — ЦККО{% endblock %}
 {% block body_class %}organization-page task-document{% if embedded %} task-embedded{% endif %}{% endblock %}
 {% block head %}
-  <script defer src="{{ url_for('static', filename='js/events.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/forms.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='js/events.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/task_operations.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/task.js') }}"></script>
   <script defer src="{{ url_for('static', filename='js/work_items.js') }}"></script>
@@ -32,7 +32,10 @@
           </div>
         </details>
       </header>
-      <h1>{{ task.title }}</h1>
+       <h1{% if task.title|length > 72 %} class="long-text"{% endif %}>{{ task.title }}</h1>
+       {% if task.title|length > 72 %}
+       <details class="long-text-toggle"><summary><span class="when-closed">{{ tr('Полное название задачи', 'Full task title') }}</span><span class="when-open">{{ tr('Свернуть название задачи', 'Collapse task title') }}</span></summary></details>
+       {% endif %}
       <nav class="task-section-nav" aria-label="{{ tr('Разделы задачи', 'Task sections') }}">
         {% for id, ru, en in [('overview', 'Обзор', 'Overview'), ('properties', 'Свойства', 'Properties'), ('comments', 'Обсуждение', 'Discussion'), ('attachments', 'Файлы', 'Files'), ('effort', 'Трудозатраты', 'Effort'), ('history', 'Активность', 'Activity')] %}
         <a href="#{{ id }}"{% if id == 'overview' %} aria-current="location"{% endif %}>{{ tr(ru, en) }}{% if id == 'comments' %} <span class="tab-count" data-comment-count>{{ task.comment_count }}</span>{% endif %}</a>
@@ -108,67 +111,67 @@
        <div class="task-page-description">{{ task.description|description_html or tr('Нет описания', 'No description') }}</div>
       {% if not task.is_subtask %}
       <details class="task-section" id="subtasks">
-        <summary>Подзадачи <span data-progress>{{ task.subtask_done }}/{{ task.subtask_total }}</span></summary>
+         <summary>{{ tr('Подзадачи', 'Subtasks') }} <span data-progress>{{ task.subtask_done }}/{{ task.subtask_total }}</span></summary>
         <p role="status"></p>
         <ul class="work-list"></ul>
-        <button type="button" class="btn-ghost" data-more hidden>Ещё подзадачи</button>
+         <button type="button" class="btn-ghost" data-more hidden>{{ tr('Ещё подзадачи', 'More subtasks') }}</button>
         <details data-create-subtask hidden>
-          <summary>Новая подзадача</summary>
+           <summary>{{ tr('Новая подзадача', 'New subtask') }}</summary>
           <form>
-            <label>Название <input class="form-input" name="title" required maxlength="200"></label>
+             <label>{{ tr('Название', 'Title') }} <input class="form-input" name="title" required maxlength="200"></label>
             <div class="form-row-2">
-              <label>Исполнитель <select class="form-input" name="assignee_id"></select></label>
-              <label>Статус <select class="form-input" name="column_id"></select></label>
-              <label>Дедлайн <input class="form-input" type="datetime-local" name="deadline"></label>
-               <label>Приоритет <select class="form-input" name="priority"><option value="medium">Средний</option><option value="low">Низкий</option><option value="high">Высокий</option></select></label>
+               <label>{{ tr('Исполнитель', 'Assignee') }} <select class="form-input" name="assignee_id"></select></label>
+               <label>{{ tr('Статус', 'Status') }} <select class="form-input" name="column_id"></select></label>
+               <label>{{ tr('Дедлайн', 'Deadline') }} <input class="form-input" type="datetime-local" name="deadline"></label>
+                <label>{{ tr('Приоритет', 'Priority') }} <select class="form-input" name="priority">{% for value in ('medium', 'low', 'high') %}<option value="{{ value }}">{{ priority_labels[value][tr('ru', 'en')] }}</option>{% endfor %}</select></label>
              </div>
-            <fieldset><legend>Оценка трудозатрат</legend>{{ duration_fields() }}</fieldset>
-            <button type="submit" class="btn-primary">Создать подзадачу</button>
+             <fieldset><legend>{{ tr('Оценка трудозатрат', 'Effort estimate') }}</legend>{{ duration_fields() }}</fieldset>
+             <button type="submit" class="btn-primary">{{ tr('Создать подзадачу', 'Create subtask') }}</button>
           </form>
         </details>
-        <button type="button" class="btn-ghost" data-refresh>Обновить</button>
+         <button type="button" class="btn-ghost" data-refresh>{{ tr('Обновить', 'Refresh') }}</button>
       </details>
       {% endif %}
       <details class="task-section" id="checklists">
-        <summary>Чек-листы <span data-progress>{{ task.checklist_done }}/{{ task.checklist_total }}</span></summary>
+         <summary>{{ tr('Чек-листы', 'Checklists') }} <span data-progress>{{ task.checklist_done }}/{{ task.checklist_total }}</span></summary>
         <p role="status"></p>
         <div data-checklists></div>
-        <button type="button" class="btn-ghost" data-manage aria-pressed="false" hidden>Управлять списками</button>
-        <button type="button" class="btn-ghost" data-new-checklist hidden>Новый чек-лист</button>
-        <button type="button" class="btn-ghost" data-refresh>Обновить</button>
+         <button type="button" class="btn-ghost" data-manage aria-pressed="false" hidden>{{ tr('Управлять списками', 'Manage checklists') }}</button>
+         <button type="button" class="btn-ghost" data-new-checklist hidden>{{ tr('Новый чек-лист', 'New checklist') }}</button>
+         <button type="button" class="btn-ghost" data-refresh>{{ tr('Обновить', 'Refresh') }}</button>
         <form hidden>
           <label><span data-editor-label></span> <input class="form-input" name="text" required></label>
-          <button type="submit" class="btn-primary">Сохранить</button>
-          <button type="button" class="btn-ghost" data-cancel>Отмена</button>
+           <button type="submit" class="btn-primary">{{ tr('Сохранить', 'Save') }}</button>
+           <button type="button" class="btn-ghost" data-cancel>{{ tr('Отмена', 'Cancel') }}</button>
         </form>
        </details>
        <div data-overview-discussion></div>
        </div>
        <details class="task-section" id="attachments" data-task-view="attachments" data-can-upload="{{ '1' if task.can_comment else '0' }}">
-        <summary>Вложения</summary>
+         <summary>{{ tr('Вложения', 'Attachments') }}</summary>
         <p role="status"></p>
         <ul class="attachment-list"></ul>
-        <button type="button" class="btn-ghost" data-refresh>Обновить</button>
-        {% if task.can_comment %}{{ attachment_picker('Прикрепить файл к задаче') }}{% endif %}
+         <button type="button" class="btn-ghost" data-refresh>{{ tr('Обновить', 'Refresh') }}</button>
+         {% if task.can_comment %}{{ attachment_picker(tr('Прикрепить файл к задаче', 'Attach a file to this task')) }}{% endif %}
       </details>
       <div data-task-view="comments">
       <details class="task-section" id="comments" data-task="{{ task.id }}">
-        <summary>{{ tr('Комментарии', 'Comments') }} (<span data-comment-count>{{ task.comment_count }}</span>) <span data-unread>{{ '(' ~ task.unread_comments ~ ' новых)' if task.unread_comments else '' }}</span></summary>
-        <button type="button" class="btn-ghost" data-refresh>Обновить</button>
+         <summary>{{ tr('Комментарии', 'Comments') }} (<span data-comment-count>{{ task.comment_count }}</span>) <span data-unread>{{ '(' ~ task.unread_comments ~ tr(' новых)', ' unread)') if task.unread_comments else '' }}</span></summary>
+         <button type="button" class="btn-ghost" data-refresh>{{ tr('Обновить', 'Refresh') }}</button>
         <button type="button" class="btn-ghost" data-subscription hidden></button>
         <p role="status"></p>
         <ol class="comment-list"></ol>
-        <button type="button" class="btn-ghost" data-more hidden>Предыдущие</button>
+         <button type="button" class="btn-ghost" data-more hidden>{{ tr('Предыдущие', 'Older comments') }}</button>
         <form data-comment-form hidden>
           <p data-comment-target></p>
-          <label for="comment-body">Комментарий</label>
-          <textarea class="form-input form-textarea" id="comment-body" name="body" rows="3" maxlength="4000" placeholder="Введите текст. @ — упомянуть сотрудника"></textarea>
+           <label for="comment-body">{{ tr('Комментарий', 'Comment') }}</label>
+           <textarea class="form-input form-textarea" id="comment-body" name="body" rows="3" maxlength="4000" placeholder="{{ tr('Введите текст. @ — упомянуть сотрудника', 'Write a comment. Type @ to mention someone.') }}"></textarea>
            <div data-mention-options class="assignee-options" hidden></div>
            <span class="sr-only" data-mention-status role="status"></span>
           <div data-selected-mentions></div>
-          <details><summary>Вложения к комментарию</summary>{{ attachment_picker('Прикрепить файл') }}</details>
-          <button type="submit" class="btn-primary">Отправить</button>
-          <button type="button" class="btn-ghost" data-comment-cancel hidden>Отменить</button>
+           <details><summary>{{ tr('Вложения к комментарию', 'Comment attachments') }}</summary>{{ attachment_picker(tr('Прикрепить файл', 'Attach a file')) }}</details>
+           <button type="submit" class="btn-primary">{{ tr('Отправить', 'Send') }}</button>
+           <button type="button" class="btn-ghost" data-comment-cancel hidden>{{ tr('Отменить', 'Cancel') }}</button>
           <p role="alert"></p>
         </form>
       </details>

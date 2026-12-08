@@ -13,7 +13,7 @@ from aiogram.types import (
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from bot.formatting import attachment_summary
+from bot.formatting import DATE_FORMAT, attachment_summary
 from bot.login import send_login
 from bot.navigation import back_to_menu_kb, respond
 from settings import web_origin
@@ -32,23 +32,25 @@ router = Router()
 PRIO_LABELS = {"low": "🟢 Низкий", "medium": "🟡 Средний", "high": "🔴 Высокий"}
 PRIO_ORDER  = ["low", "medium", "high"]
 TAG_PROMPT = "🏷 Выбери теги (можно несколько):"
+DEADLINE_FORMAT = f"{DATE_FORMAT} [ЧЧ:ММ]"
 
 
 def _parse_deadline(text: str | None) -> str | None:
-    """Accept DD-MM-YYYY or DD-MM-YYYY HH:MM, return ISO 'YYYY-MM-DD HH:MM' or None."""
     if not text:
         return None
-    import re
-    m = re.match(r"^(\d{2})-(\d{2})-(\d{4})(?:\s+(\d{2}:\d{2}))?$", text.strip())
-    if not m:
-        return None
-    day, month, year, time = m.group(1), m.group(2), m.group(3), m.group(4)
-    value = f"{year}-{month}-{day} {time}" if time else f"{year}-{month}-{day}"
-    fmt = "%Y-%m-%d %H:%M" if time else "%Y-%m-%d"
-    try:
-        return value if datetime.strptime(value, fmt).strftime(fmt) == value else None
-    except ValueError:
-        return None
+    value = " ".join(text.split())
+    if value.casefold() == "сегодня":
+        return work_now().date().isoformat()
+    clock = " %H:%M" if " " in value else ""
+    for day_format in ("%Y-%m-%d", "%d-%m-%Y"):
+        fmt = day_format + clock
+        try:
+            parsed = datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+        if parsed.strftime(fmt) == value:
+            return parsed.strftime("%Y-%m-%d" + clock)
+    return None
 
 
 def _fmt_dl_display(iso: str | None) -> str:
@@ -212,7 +214,7 @@ async def cmd_add(message: Message, state: FSMContext):
             await message.answer("Название задачи не может быть пустым.")
             return
         if len(raw[1].split("|")) >= 3 and raw[1].split("|")[2].strip() and deadline is None:
-            await message.answer("Проверьте дедлайн: ДД-ММ-ГГГГ или ДД-ММ-ГГГГ ЧЧ:ММ.")
+            await message.answer(f"Проверьте дедлайн: {DEADLINE_FORMAT} или «сегодня».")
             return
         try:
             task = add_task(user["id"], board["id"], None, title, priority=priority, deadline=deadline,
@@ -520,7 +522,7 @@ async def fsm_got_priority(call: CallbackQuery, state: FSMContext):
     await respond(
         call,
         f"Приоритет: {PRIO_LABELS.get(prio, prio)}\n\n"
-        "Введи дедлайн в формате <code>ДД-ММ-ГГГГ</code> или <code>ДД-ММ-ГГГГ ЧЧ:ММ</code>\n"
+        f"Введите дедлайн: <code>{DEADLINE_FORMAT}</code> или выберите дату ниже.\n"
         "или нажми «Пропустить»:",
         parse_mode="HTML",
         reply_markup=deadline_kb(),
@@ -560,7 +562,7 @@ async def fsm_got_deadline(message: Message, state: FSMContext):
     deadline_iso = _parse_deadline(deadline_raw)
     if deadline_raw and deadline_iso is None:
         await message.answer(
-            "Неверный формат. Используй <code>ДД-ММ-ГГГГ</code> или <code>ДД-ММ-ГГГГ ЧЧ:ММ</code>:",
+            f"Неверная дата. Введите <code>{DEADLINE_FORMAT}</code> или выберите дату ниже:",
             parse_mode="HTML",
             reply_markup=deadline_kb(),
         )

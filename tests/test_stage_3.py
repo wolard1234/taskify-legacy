@@ -13,7 +13,8 @@ from zoneinfo import ZoneInfo
 
 from werkzeug.datastructures import FileStorage
 
-from bot.handlers.tasks import cb_task_archive, cb_task_view, show_task_list
+from bot.handlers.effort import TimeEntry, time_date, time_today
+from bot.handlers.tasks import _parse_deadline, cb_task_archive, cb_task_view, show_task_list
 from bot.scheduler import deliver_notification
 from database import db
 from database.access import set_admission
@@ -90,6 +91,28 @@ class StageThreeTests(TestCase):
         self.assertIn(f'data-id="{ids[0]}" data-version=', filtered)
         self.assertIn('<span class="column-count badge">1</span>', filtered)
         self.assertNotIn('data-next-task', filtered)
+
+    def test_board_quick_assignees_preserve_other_filters_and_board_scope(self):
+        db.add_board_member(self.board, user_id=self.worker, role="viewer")
+        db.add_board_member(self.target, user_id=self.other, role="viewer")
+        db.add_task(self.owner, self.target, self.destination, "Закрытая задача", assignee_id=self.other)
+        assigned = db.add_task(self.owner, self.board, self.todo, "Совместная задача", priority="high",
+                               assignee_id=self.owner, co_assignee_ids=[self.worker])["id"]
+        unassigned = db.add_task(self.owner, self.board, self.todo, "Без исполнителя", priority="high")["id"]
+        low_priority = db.add_task(self.owner, self.board, self.todo, "Низкий приоритет", priority="low",
+                                   assignee_id=self.worker)["id"]
+        url = f"/?board_id={self.board}&priority=high"
+        page = self.reader.get(f"{url}&unassigned=1").get_data(as_text=True)
+        people = page.split('<nav class="board-people"', 1)[1].split('</nav>', 1)[0]
+        self.assertIn(f'href="/?board_id={self.board}&amp;priority=high&amp;assignee_id={self.worker}">worker</a>', people)
+        self.assertNotIn(f'assignee_id={self.other}', people)
+        self.assertNotIn('unassigned=1', people)
+        selected = self.reader.get(f"{url}&assignee_id={self.worker}").get_data(as_text=True)
+        self.assertIn('aria-current="true">worker</a>', selected)
+        self.assertIn(f'data-id="{assigned}" data-version=', selected)
+        self.assertNotIn(f'data-id="{unassigned}" data-version=', selected)
+        self.assertNotIn(f'data-id="{low_priority}" data-version=', selected)
+        self.assertIn(f'href="/?board_id={self.board}&amp;priority=high">Все</a>', selected)
 
     def test_workspace_first_visit_does_not_create_board(self):
         for _ in range(2):
@@ -387,6 +410,31 @@ class StageThreeTests(TestCase):
 
 
 class TelegramStageThreeTests(IsolatedAsyncioTestCase):
+    async def test_date_prompts_accept_iso_legacy_and_today(self):
+        now = datetime(2026, 12, 8, 15, 30)
+        with patch("bot.handlers.tasks.work_now", return_value=now):
+            for value, expected in (
+                ("2028-02-29", "2028-02-29"), ("29-02-2028 09:15", "2028-02-29 09:15"),
+                ("2028-02-29 09:15", "2028-02-29 09:15"), ("сегодня", "2026-12-08"),
+                ("2026-02-29", None), ("2026-12-08 25:00", None),
+            ):
+                self.assertEqual(_parse_deadline(value), expected)
+        state = AsyncMock()
+        state.get_data.return_value = {"key": "ab" * 8}
+        stale = SimpleNamespace(data="effort:today:" + "cd" * 8, answer=AsyncMock())
+        today = SimpleNamespace(data="effort:today:" + "ab" * 8, answer=AsyncMock())
+        invalid = SimpleNamespace(text="2026-12-09", answer=AsyncMock())
+        with patch("bot.handlers.effort.work_now", return_value=now), patch("bot.handlers.effort.respond", new_callable=AsyncMock):
+            await time_date(invalid, state)
+            await time_today(stale, state)
+            invalid.answer.assert_awaited_once()
+            stale.answer.assert_awaited_once()
+            state.set_state.assert_not_awaited()
+            await time_today(today, state)
+            today.answer.assert_awaited_once()
+            state.update_data.assert_awaited_once_with(work_date="2026-12-08")
+            state.set_state.assert_awaited_once_with(TimeEntry.minutes)
+
     async def test_same_version_stats_and_acl_from_old_buttons(self):
         self.enterContext(patch.object(db, "DB_PATH", Path(self.enterContext(TemporaryDirectory())) / "bot.db"))
         migrate()

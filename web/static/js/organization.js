@@ -9,7 +9,7 @@ employeeSearch?.addEventListener('input', () => {
     group.open = Boolean(query && group.querySelector('[data-employee-row]:not([hidden])'));
   }
   status.hidden = !query;
-  status.textContent = `Найдено: ${rows.filter(row => !row.hidden).length}`;
+  status.textContent = `${taskText('Найдено', 'Matches')}: ${rows.filter(row => !row.hidden).length}`;
 });
 
 document.addEventListener('submit', async event => {
@@ -26,7 +26,7 @@ document.addEventListener('submit', async event => {
     data.additional_department_ids = fields.getAll('additional_department_ids').map(Number);
   }
   setFormBusy(form, button, true);
-  status.textContent = 'Сохранение…';
+  status.textContent = taskText('Сохранение…', 'Saving…');
   try {
     if (form.dataset.reauth && !await refreshFormSession()) { showReauth(status); return; }
     delete form.dataset.reauth;
@@ -41,18 +41,18 @@ document.addEventListener('submit', async event => {
         form.dataset.reauth = '1';
         showReauth(status);
       } else {
-        status.textContent = error.error || 'Не удалось сохранить. Повторите отправку.';
+        status.textContent = taskText(error.error || 'Не удалось сохранить. Повторите отправку.', response.status === 403 ? 'You no longer have permission to change this.' : 'Could not save. Check the selected values and try again.');
       }
       return;
     }
     watchForm(form);
-    status.textContent = 'Сохранено.';
+    status.textContent = taskText('Сохранено.', 'Saved.');
     if (!hasDirtyForms()) {
       setFormBusy(form, button, false);
       location.reload();
     }
   } catch {
-    status.textContent = 'Не удалось сохранить. Проверьте соединение.';
+    status.textContent = taskText('Не удалось сохранить. Проверьте соединение.', 'Could not save. Check your connection.');
   } finally {
     setFormBusy(form, button, false);
   }

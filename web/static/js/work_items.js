@@ -28,7 +28,7 @@ function setupSubtasks(panel) {
         list.replaceChildren();
         group.hidden = !data.can_create;
         if (!isDirty(form)) {
-          form.elements.assignee_id.replaceChildren(new Option('Не назначен', ''),
+          form.elements.assignee_id.replaceChildren(new Option(taskText('Не назначен', 'Unassigned'), ''),
             ...Object.entries(data.assignees).map(([id, name]) => new Option(name, id)));
           form.elements.column_id.replaceChildren(...data.columns.map(col => new Option(col.name, col.id)));
           watchForm(form);
@@ -37,14 +37,14 @@ function setupSubtasks(panel) {
       for (const child of data.tasks) {
         const item = document.createElement('li');
         const link = Object.assign(document.createElement('a'), {href: `/tasks/${child.id}`, textContent: child.title});
-        item.append(link, ` · ${child.archived_at ? 'В архиве' : child.status}${child.deadline ? ` · ${child.deadline}` : ''}`);
+        item.append(link, ` · ${child.archived_at ? taskText('В архиве', 'Archived') : child.status}${child.deadline ? ` · ${child.deadline}` : ''}`);
         list.append(item);
       }
       nextCursor = data.next_cursor;
       more.hidden = nextCursor === null;
       panel.querySelector('[data-progress]').textContent = `· ${data.progress.done}/${data.progress.total}`;
-      status.textContent = list.children.length ? '' : 'Доступных подзадач пока нет.';
-    } catch { if (seq === request) status.textContent = 'Не удалось обновить подзадачи.'; }
+      status.textContent = list.children.length ? '' : taskText('Доступных подзадач пока нет.', 'No visible subtasks yet.');
+    } catch { if (seq === request) status.textContent = taskText('Не удалось обновить подзадачи.', 'Could not refresh subtasks.'); }
     finally { if (seq === request) { more.disabled = false; refresh.disabled = false; } }
   }
 
@@ -70,11 +70,11 @@ function setupSubtasks(panel) {
       form.reset(); key = crypto.randomUUID(); watchForm(form);
       group.open = false;
       await load();
-      status.append('Создана: ', Object.assign(document.createElement('a'), {href: `/tasks/${child.id}`, textContent: child.title}));
+      status.append(taskText('Создана: ', 'Created: '), Object.assign(document.createElement('a'), {href: `/tasks/${child.id}`, textContent: child.title}));
     } catch (error) {
       renew = error.status === 401 || error.message === 'Invalid CSRF token';
       if (renew) showReauth(status);
-      else status.textContent = error.status === 409 ? 'Задача изменилась. Обновите список и повторите; поля сохранены.' : error.message;
+      else status.textContent = error.status === 409 ? taskText('Задача изменилась. Обновите список и повторите; поля сохранены.', 'The task changed. Refresh the list and retry. Your draft is still here.') : taskText(error.message, 'Could not create the subtask. Check the fields and retry.');
     } finally { setFormBusy(form, submit, false); }
   });
   if (requestedSection === panel.id) panel.open = true;
@@ -117,7 +117,7 @@ function setupChecklists(panel) {
   }
 
   function orderButtons(container, rows, index, url, label) {
-    for (const [shift, text] of [[-1, 'Выше'], [1, 'Ниже']]) {
+    for (const [shift, text] of [[-1, taskText('Выше', 'Move up')], [1, taskText('Ниже', 'Move down')]]) {
       const target = index + shift;
       if (target < 0 || target >= rows.length) continue;
       action(container, text, button => {
@@ -136,7 +136,7 @@ function setupChecklists(panel) {
       create.hidden = !data.can_edit || !panel.hasAttribute('data-managing');
       panel.querySelector('[data-progress]').textContent = `· ${data.progress.done}/${data.progress.total}`;
       list.replaceChildren();
-      status.textContent = data.checklists.length ? '' : 'Чек-листов пока нет.';
+      status.textContent = data.checklists.length ? '' : taskText('Чек-листов пока нет.', 'No checklists yet.');
       for (const [index, checklist] of data.checklists.entries()) {
         const section = document.createElement('section');
         const endpoint = `/api/checklists/${checklist.id}`;
@@ -156,8 +156,8 @@ function setupChecklists(panel) {
           row.append(label);
           if (data.can_edit) {
             const tools = Object.assign(document.createElement('div'), {className: 'checklist-tools'});
-            action(tools, 'Изменить', () => edit('Редактирование пункта', itemPath, 'PATCH', 'body', item.body));
-            action(tools, 'Удалить', button => mutate(itemPath, 'DELETE', {}, button, 'Удалить пункт?'));
+            action(tools, taskText('Изменить', 'Edit'), () => edit(taskText('Редактирование пункта', 'Edit item'), itemPath, 'PATCH', 'body', item.body));
+            action(tools, taskText('Удалить', 'Delete'), button => mutate(itemPath, 'DELETE', {}, button, taskText('Удалить пункт?', 'Delete this item?')));
             orderButtons(tools, checklist.items, rowIndex, `${endpoint}/items/order`, item.body);
             row.append(tools);
           }
@@ -166,23 +166,23 @@ function setupChecklists(panel) {
         section.append(content);
         if (data.can_edit) {
           const tools = Object.assign(document.createElement('div'), {className: 'checklist-tools'});
-          action(tools, 'Добавить пункт', () => edit(`Новый пункт: ${checklist.title}`, `${endpoint}/items`, 'POST', 'body'));
-          action(tools, 'Переименовать', () => edit('Название чек-листа', endpoint, 'PATCH', 'title', checklist.title));
-          action(tools, 'Удалить список', button => mutate(endpoint, 'DELETE', {}, button, 'Удалить чек-лист со всеми его пунктами?'));
+          action(tools, taskText('Добавить пункт', 'Add item'), () => edit(`${taskText('Новый пункт', 'New item')}: ${checklist.title}`, `${endpoint}/items`, 'POST', 'body'));
+          action(tools, taskText('Переименовать', 'Rename'), () => edit(taskText('Название чек-листа', 'Checklist title'), endpoint, 'PATCH', 'title', checklist.title));
+          action(tools, taskText('Удалить список', 'Delete checklist'), button => mutate(endpoint, 'DELETE', {}, button, taskText('Удалить чек-лист со всеми его пунктами?', 'Delete this checklist and all its items?')));
           orderButtons(tools, data.checklists, index, `${path}/order`, checklist.title);
           section.append(tools);
         }
         list.append(section);
       }
     } catch {
-      status.textContent = 'Не удалось обновить чек-листы. Нажмите «Обновить».';
+      status.textContent = taskText('Не удалось обновить чек-листы. Нажмите «Обновить».', 'Could not load checklists. Select “Refresh” to retry.');
     }
   }
 
   async function mutate(endpoint, method, fields, control, confirmMessage) {
     if (busy || (confirmMessage && !window.confirm(confirmMessage))) return false;
     if (control !== submit && editor && isDirty(form)) {
-      status.textContent = 'Сохраните или отмените текущую правку.';
+      status.textContent = taskText('Сохраните или отмените текущую правку.', 'Save or cancel the current edit first.');
       return false;
     }
     busy = true;
@@ -199,7 +199,7 @@ function setupChecklists(panel) {
     } catch (error) {
       renew = error.status === 401 || error.message === 'Invalid CSRF token';
       if (renew) showReauth(status);
-      else status.textContent = error.status === 409 ? 'Чек-лист изменился. Скопируйте черновик, затем обновите список.' : error.message;
+      else status.textContent = error.status === 409 ? taskText('Чек-лист изменился. Скопируйте черновик, затем обновите список.', 'The checklist changed. Copy your draft, then refresh the list.') : taskText(error.message, 'Could not update the checklist. Try again.');
       return false;
     } finally {
       busy = false;
@@ -220,10 +220,10 @@ function setupChecklists(panel) {
     closeEditor();
     const open = panel.toggleAttribute('data-managing');
     manage.setAttribute('aria-pressed', open);
-    manage.textContent = open ? 'Скрыть управление' : 'Управлять списками';
+    manage.textContent = open ? taskText('Скрыть управление', 'Hide checklist controls') : taskText('Управлять списками', 'Manage checklists');
     create.hidden = !open;
   };
-  create.onclick = () => { if (!busy) edit('Название нового чек-листа', path, 'POST', 'title'); };
+  create.onclick = () => { if (!busy) edit(taskText('Название нового чек-листа', 'New checklist title'), path, 'POST', 'title'); };
   form.querySelector('[data-cancel]').onclick = () => { if (canDiscard(form)) closeEditor(); };
   form.onsubmit = event => {
     event.preventDefault();

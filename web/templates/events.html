@@ -1,6 +1,6 @@
 <details class="event-log" data-events="{{ events_path|default('') }}" {% if not events_path %}hidden{% endif %}>
-  <summary>{{ events_label|default('История') }}</summary>
+  <summary>{{ events_label|default(tr('История', 'Activity')) }}</summary>
   <p role="status"></p>
   <ol></ol>
-  <button type="button" class="btn-ghost" hidden>Показать ещё</button>
+  <button type="button" class="btn-ghost" hidden>{{ tr('Показать ещё', 'Show more') }}</button>
 </details>

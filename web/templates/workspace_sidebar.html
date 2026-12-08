@@ -21,13 +21,13 @@
 {% set role = tr('Администратор', 'Administrator') if nav.role.role == 'admin' else tr('Руководитель ЦККО', 'Director') if nav.role.role == 'director' else tr('Лид отдела', 'Department lead') if nav.role.leads else tr('Сотрудник', 'Employee') %}
 <aside class="sidebar collapsed" id="sidebar" aria-label="{{ tr('Рабочее пространство', 'Workspace') }}">
   <div class="sidebar-header">
-    <a href="{{ url_for('board') }}" class="sidebar-logo" aria-label="ЦККО">
+    <a href="{{ url_for('board') }}" class="sidebar-logo" title="ЦККО — {{ tr('Таск-трекер', 'Task tracker') }}">
       {{ icon('logo') }} <span class="nav-full"><strong class="sidebar-brand">ЦККО</strong><small>{{ tr('Таск-трекер', 'Task tracker') }}</small></span>
     </a>
     <button class="sidebar-toggle-btn" type="button" id="sidebar-collapse" aria-controls="sidebar" aria-label="{{ tr('Свернуть меню', 'Collapse menu') }}" title="{{ tr('Свернуть меню', 'Collapse menu') }}">{{ icon('menu') }}</button>
   </div>
   <div class="sidebar-scroll">
-    <button type="button" class="sidebar-link sidebar-search" data-open-search aria-label="{{ tr('Поиск', 'Search') }}" title="{{ tr('Поиск', 'Search') }}">{{ icon('search') }} <span class="nav-full">{{ tr('Поиск', 'Search') }}</span><kbd class="nav-full">Ctrl K</kbd></button>
+    <button type="button" class="sidebar-link sidebar-search" data-open-search title="{{ tr('Поиск', 'Search') }}">{{ icon('search') }} <span>{{ tr('Поиск', 'Search') }}</span></button>
     {% if nav.edit_board %}
       {% if active_board is defined and not readonly %}
       <button type="button" class="sidebar-link sidebar-create" data-create-task aria-label="{{ tr('Создать задачу', 'Create task') }}" title="{{ tr('Создать задачу', 'Create task') }}">{{ icon('plus') }} <span class="nav-full">{{ tr('Создать задачу', 'Create task') }}</span></button>
@@ -44,7 +44,7 @@
         ('analytics', 'chart', 'Аналитика', 'Analytics', none)] %}
         {% set path = '/' ~ endpoint ~ ('?' ~ report_query|urlencode if report_query is defined else '') if endpoint in ['workload', 'analytics'] else url_for(endpoint) %}
         {% set current = request.path == path.split('?')[0] or endpoint == 'workload' and request.endpoint == 'work_calendar_page' %}
-        <a class="sidebar-link" href="{{ calendar_period if endpoint == 'workload' and calendar_period is defined else path }}" title="{{ tr(ru, en) }}" aria-label="{{ tr(ru, en) }}{% if total is not none %}: {{ total }} {{ tr('активных', 'active') }}{% endif %}"{% if current %} aria-current="{{ 'location' if request.endpoint == 'work_calendar_page' else 'page' }}"{% endif %}>{{ icon(glyph) }}<span class="nav-full">{{ tr(ru, en) }}</span>{% if total %}<span class="nav-count nav-full">{{ total }}</span>{% endif %}</a>
+        <a class="sidebar-link" href="{{ calendar_period if endpoint == 'workload' and calendar_period is defined else path }}" title="{{ tr(ru, en) }}" aria-label="{{ tr(ru, en) }}{% if total %} {{ total }} {{ tr('активных', 'active') }}{% endif %}"{% if current %} aria-current="{{ 'location' if request.endpoint == 'work_calendar_page' else 'page' }}"{% endif %}>{{ icon(glyph) }}<span class="nav-full">{{ tr(ru, en) }}</span>{% if total %}<span class="nav-count nav-full">{{ total }}</span>{% endif %}</a>
       {% endfor %}
     </nav>
     <nav id="boards-nav" class="nav-full" aria-label="{{ tr('Доски и проекты', 'Boards and projects') }}">
@@ -105,7 +105,7 @@
     </nav>
   </div>
   <details class="profile-menu" id="profile-menu">
-    <summary aria-label="{{ tr('Профиль', 'Profile') }}: {{ person }}" title="{{ person }}">
+    <summary title="{{ tr('Профиль', 'Profile') }}: {{ person }}">
       {{ avatar_view(own_avatar, 'profile-avatar') }}<span class="nav-full"><strong>{{ person }}</strong><small>{{ role }}</small></span>
     </summary>
     <div class="profile-actions">

@@ -6,7 +6,7 @@
 {% macro people(selected) %}
   <option value="">—</option>
   {% for person in directory.employees if person.admission_status == 'active' %}
-    <option value="{{ person.id }}" {% if person.id == selected %}selected{% endif %}>{{ person.full_name or person.username or 'Сотрудник' }} (#{{ person.id }})</option>
+    <option value="{{ person.id }}" {% if person.id == selected %}selected{% endif %}>{{ person.full_name or person.username or tr('Сотрудник', 'Employee') }} (#{{ person.id }})</option>
   {% endfor %}
 {% endmacro %}
 {% block title %}{{ tr('Сотрудники и доступ', 'Employees and access') }} — ЦККО{% endblock %}
@@ -23,34 +23,34 @@
       <a href="#employees">{{ tr('Сотрудники', 'Employees') }}</a><a href="#departments">{{ tr('Отделы', 'Departments') }}</a><a href="#projects">{{ tr('Проекты', 'Projects') }}</a><a href="#board-scopes">{{ tr('Доски', 'Boards') }}</a><a href="#admin-audit">{{ tr('Аудит', 'Audit') }}</a>
     </nav>
     <section id="employees">
-      {% set roles = {'employee': 'Сотрудник', 'director': 'Руководитель центра', 'admin': 'Администратор'} %}
-      {% set statuses = {'pending': 'Ожидает решения', 'active': 'Допущен', 'disabled': 'Доступ закрыт'} %}
+      {% set roles = {'employee': tr('Сотрудник', 'Employee'), 'director': tr('Руководитель центра', 'Center director'), 'admin': tr('Администратор', 'Administrator')} %}
+      {% set statuses = {'pending': tr('Ожидает решения', 'Pending'), 'active': tr('Допущен', 'Approved'), 'disabled': tr('Доступ закрыт', 'Access revoked')} %}
       <label>{{ tr('Имя или ID сотрудника', 'Employee name or ID') }} <input class="form-input" type="search" data-employee-search></label>
       <p role="status" data-employee-matches hidden></p>
-      {% for state, heading in [('pending', 'Заявки на допуск'), ('active', 'Активные сотрудники'), ('disabled', 'Доступ закрыт')] %}
+      {% for state, heading in [('pending', tr('Заявки на допуск', 'Access requests')), ('active', tr('Активные сотрудники', 'Active employees')), ('disabled', statuses.disabled)] %}
       {% set employees = directory.employees|selectattr('admission_status', 'equalto', state)|list %}
       {% if state == 'pending' %}<h2 id="admission-queue">{{ heading }} <span class="badge">{{ employees|length }}</span></h2>
       {% else %}<details><summary>{{ heading }} · {{ employees|length }}</summary>{% endif %}
       {% for employee in employees %}
       <details data-employee-row data-search="{{ employee.full_name ~ ' @' ~ employee.username ~ ' #' ~ employee.id ~ ' ' ~ employee.telegram_id }}">
-        <summary>{{ employee.full_name or employee.username or 'Новый сотрудник' }} · #{{ employee.id }} · {{ statuses[employee.admission_status] }}</summary>
+        <summary>{{ employee.full_name or employee.username or tr('Новый сотрудник', 'New employee') }} · #{{ employee.id }} · {{ statuses[employee.admission_status] }}</summary>
         <p>Telegram ID: {{ employee.telegram_id }}{% if employee.username %} · @{{ employee.username }}{% endif %}</p>
         {% for department in directory.departments if department.id == employee.requested_department_id %}
-        <p>Запрошен отдел: {{ department.name }}. Сверьте перед допуском.</p>
+        <p>{{ tr('Запрошен отдел', 'Requested department') }}: {{ department.name }}. {{ tr('Сверьте перед допуском.', 'Verify before approval.') }}</p>
         {% endfor %}
-        {% if employee.legacy_department_id %}<p>Прежняя привязка к доске #{{ employee.legacy_department_id }} не переносится автоматически.</p>{% endif %}
-        <form data-path="/api/admin/users/{{ employee.id }}/status" data-method="PATCH" data-mutation data-confirm="Применить изменение доступа? При смене прав действующие сессии сотрудника будут отозваны.">
-          <label>Статус<select name="status">{% for key, label in statuses.items() %}<option value="{{ key }}" {% if key == employee.admission_status %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-          <label>Роль<select name="role">{% for key, label in roles.items() %}<option value="{{ key }}" {% if key == employee.role %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-          <label>Основной отдел<select name="primary_department_id">{{ options(directory.departments, employee.primary_department_id) }}</select></label>
-          <fieldset><legend>Дополнительные отделы</legend>
+        {% if employee.legacy_department_id %}<p>{{ tr('Прежняя привязка к доске #{} не переносится автоматически.', 'The link to legacy board #{} is not transferred automatically.').format(employee.legacy_department_id) }}</p>{% endif %}
+        <form data-path="/api/admin/users/{{ employee.id }}/status" data-method="PATCH" data-mutation data-confirm="{{ tr('Применить изменение доступа? При смене прав действующие сессии сотрудника будут отозваны.', 'Change access? Updating permissions will revoke this employee’s active sessions.') }}">
+          <label>{{ tr('Статус', 'Status') }}<select name="status">{% for key, label in statuses.items() %}<option value="{{ key }}" {% if key == employee.admission_status %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+          <label>{{ tr('Роль', 'Role') }}<select name="role">{% for key, label in roles.items() %}<option value="{{ key }}" {% if key == employee.role %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+          <label>{{ tr('Основной отдел', 'Primary department') }}<select name="primary_department_id">{{ options(directory.departments, employee.primary_department_id) }}</select></label>
+          <fieldset><legend>{{ tr('Дополнительные отделы', 'Additional departments') }}</legend>
             {% for department in directory.departments %}<label><input type="checkbox" name="additional_department_ids" value="{{ department.id }}"
               {% if department.id in employee.department_ids and department.id != employee.primary_department_id %}checked{% endif %}> {{ department.name }}</label>{% endfor %}
           </fieldset>
-          <button class="btn-primary">Сохранить сотрудника</button><p class="form-status" role="status"></p>
+          <button class="btn-primary">{{ tr('Сохранить сотрудника', 'Save employee') }}</button><p class="form-status" role="status"></p>
         </form>
       </details>
-      {% else %}<p>{{ 'Новых заявок нет.' if state == 'pending' else 'Сотрудников пока нет.' }}</p>{% endfor %}
+      {% else %}<p>{{ tr('Новых заявок нет.', 'No new requests.') if state == 'pending' else tr('Сотрудников пока нет.', 'No employees yet.') }}</p>{% endfor %}
       {% if state != 'pending' %}</details>{% endif %}
       {% endfor %}
     </section>
@@ -58,12 +58,12 @@
       <h2>{{ tr('Отделы', 'Departments') }}</h2>
       {% for department in directory.departments + [none] %}
       <details {% if department is none %}open{% endif %}>
-        <summary>{{ department.name if department else 'Новый отдел' }}</summary>
-        <form data-path="/api/departments{% if department %}/{{ department.id }}{% endif %}" data-method="{{ 'PATCH' if department else 'POST' }}"{% if department %} data-confirm="Сохранить отдел? Изменение лида или маршрутной доски повлияет на новые поручения."{% endif %}>
-          <label>Название<input name="name" value="{{ department.name if department else '' }}" maxlength="100" required></label>
-          <label>Лид<select name="lead_id">{{ people(department.lead_id) }}</select></label>
-          <label>Маршрутная доска<select name="routing_board_id">{{ options(directory.routing_boards|selectattr('visibility', 'equalto', 'private'), department.routing_board_id) }}</select></label>
-          <button class="btn-primary">Сохранить отдел</button><p class="form-status" role="status"></p>
+        <summary>{{ department.name if department else tr('Новый отдел', 'New department') }}</summary>
+        <form data-path="/api/departments{% if department %}/{{ department.id }}{% endif %}" data-method="{{ 'PATCH' if department else 'POST' }}"{% if department %} data-confirm="{{ tr('Сохранить отдел? Изменение лида или маршрутной доски повлияет на новые поручения.', 'Save department? Changing its lead or routing board will affect new assignments.') }}"{% endif %}>
+          <label>{{ tr('Название', 'Name') }}<input name="name" value="{{ department.name if department else '' }}" maxlength="100" required></label>
+          <label>{{ tr('Лид', 'Lead') }}<select name="lead_id">{{ people(department.lead_id) }}</select></label>
+          <label>{{ tr('Маршрутная доска', 'Routing board') }}<select name="routing_board_id">{{ options(directory.routing_boards|selectattr('visibility', 'equalto', 'private'), department.routing_board_id) }}</select></label>
+          <button class="btn-primary">{{ tr('Сохранить отдел', 'Save department') }}</button><p class="form-status" role="status"></p>
         </form>
       </details>
       {% endfor %}
@@ -72,20 +72,20 @@
       <h2>{{ tr('Проекты', 'Projects') }}</h2>
       {% for project in directory.projects + [none] %}
       <details {% if project is none %}open{% endif %}>
-        <summary>{{ project.name if project else 'Новый проект' }}</summary>
+        <summary>{{ project.name if project else tr('Новый проект', 'New project') }}</summary>
         <form data-path="/api/projects{% if project %}/{{ project.id }}{% endif %}" data-method="{{ 'PATCH' if project else 'POST' }}">
-          <label>Название<input name="name" value="{{ project.name if project else '' }}" maxlength="100" required></label>
-          <label>Владелец<select name="owner_id" required>{{ people(project.owner_id) }}</select></label>
-          <button class="btn-primary">Сохранить проект</button><p class="form-status" role="status"></p>
+          <label>{{ tr('Название', 'Name') }}<input name="name" value="{{ project.name if project else '' }}" maxlength="100" required></label>
+          <label>{{ tr('Владелец', 'Owner') }}<select name="owner_id" required>{{ people(project.owner_id) }}</select></label>
+          <button class="btn-primary">{{ tr('Сохранить проект', 'Save project') }}</button><p class="form-status" role="status"></p>
         </form>
         {% if project %}
           <ul>{% for member in directory.project_members if member.project_id == project.id %}
-            {% for person in directory.employees if person.id == member.user_id %}<li>{{ person.full_name or person.username or 'Сотрудник' }} · #{{ member.user_id }} · {{ 'Редактор' if member.role == 'editor' else 'Читатель' }}</li>{% endfor %}
+            {% for person in directory.employees if person.id == member.user_id %}<li>{{ person.full_name or person.username or tr('Сотрудник', 'Employee') }} · #{{ member.user_id }} · {{ tr('Редактор', 'Editor') if member.role == 'editor' else tr('Читатель', 'Viewer') }}</li>{% endfor %}
           {% endfor %}</ul>
-          <form data-path="/api/projects/{{ project.id }}/members" data-method="PUT" data-mutation data-confirm="Применить роль? Это изменит доступ к доскам проекта, где включена видимость для участников.">
-            <label>Участник<select name="user_id" required>{{ people(none) }}</select></label>
-            <label>Роль<select name="role"><option value="viewer">Читатель</option><option value="editor">Редактор</option><option value="">Убрать из проекта</option></select></label>
-            <button class="btn-primary">Сохранить участие</button><p class="form-status" role="status"></p>
+          <form data-path="/api/projects/{{ project.id }}/members" data-method="PUT" data-mutation data-confirm="{{ tr('Применить роль? Это изменит доступ к доскам проекта, где включена видимость для участников.', 'Apply this role? It changes access to boards shared with project members.') }}">
+            <label>{{ tr('Участник', 'Member') }}<select name="user_id" required>{{ people(none) }}</select></label>
+            <label>{{ tr('Роль', 'Role') }}<select name="role"><option value="viewer">{{ tr('Читатель', 'Viewer') }}</option><option value="editor">{{ tr('Редактор', 'Editor') }}</option><option value="">{{ tr('Убрать из проекта', 'Remove from project') }}</option></select></label>
+            <button class="btn-primary">{{ tr('Сохранить участие', 'Save membership') }}</button><p class="form-status" role="status"></p>
           </form>
         {% endif %}
       </details>
@@ -96,28 +96,28 @@
       {% for board in directory.routing_boards %}
       <details>
         <summary>{{ board.name }}</summary>
-        <form data-path="/api/boards/{{ board.id }}/scope" data-method="PUT" data-mutation data-confirm="Изменить область доски? Это может открыть или закрыть задачи доски для участников проекта.">
-          <label>Проект<select name="project_id">{{ options(directory.projects, board.project_id) }}</select></label>
-          <label>Отдел<select name="department_id">{{ options(directory.departments, board.department_id) }}</select></label>
-          <label>Доступ<select name="visibility"><option value="private">Только владелец и участники доски</option><option value="project" {% if board.visibility == 'project' %}selected{% endif %}>Также участники проекта</option></select></label>
-          <button class="btn-primary">Сохранить область</button><p class="form-status" role="status"></p>
+        <form data-path="/api/boards/{{ board.id }}/scope" data-method="PUT" data-mutation data-confirm="{{ tr('Изменить область доски? Это может открыть или закрыть задачи доски для участников проекта.', 'Change board access? This may grant or remove access to its tasks for project members.') }}">
+          <label>{{ tr('Проект', 'Project') }}<select name="project_id">{{ options(directory.projects, board.project_id) }}</select></label>
+          <label>{{ tr('Отдел', 'Department') }}<select name="department_id">{{ options(directory.departments, board.department_id) }}</select></label>
+          <label>{{ tr('Доступ', 'Access') }}<select name="visibility"><option value="private">{{ tr('Только владелец и участники доски', 'Board owner and members only') }}</option><option value="project" {% if board.visibility == 'project' %}selected{% endif %}>{{ tr('Также участники проекта', 'Include project members') }}</option></select></label>
+          <button class="btn-primary">{{ tr('Сохранить область', 'Save access') }}</button><p class="form-status" role="status"></p>
         </form>
       </details>
-      {% else %}<p>Создайте доску на главной странице.</p>{% endfor %}
+      {% else %}<p>{{ tr('Создайте доску на главной странице.', 'Create a board from the workspace.') }}</p>{% endfor %}
     </section>
     <section>
-      <h2>Сопоставление прежних отделов</h2>
-      <p>Отчёт не меняет членство и права. Сверьте соответствия до переноса.</p>
+      <h2>{{ tr('Сопоставление прежних отделов', 'Legacy department mapping') }}</h2>
+      <p>{{ tr('Отчёт не меняет членство и права. Сверьте соответствия до переноса.', 'This report does not change memberships or permissions. Verify the mapping before migration.') }}</p>
       {% for route in mapping %}
       <details>
-        <summary>{{ route.name }} · доска #{{ route.id }} · {{ 'отдел #' ~ route.department_id if route.department_id else 'не сопоставлена' }}</summary>
-        <p>Владелец #{{ route.owner_id }} · прежний лид: {{ route.legacy_lead_id or '—' }} · новый лид: {{ route.lead_id or '—' }}</p>
-        <p>Прежняя регистрация: {{ route.registered_ids|join(', ') or '—' }} · ручной состав: {{ route.manual_ids|join(', ') or '—' }}</p>
-        <p>Утверждённый состав: {% for member in route.approved_members %}#{{ member.user_id }} ({{ 'основной' if member.is_primary else 'дополнительный' }}){% if not loop.last %}, {% endif %}{% else %}—{% endfor %}</p>
-        {% if route.duplicate_name %}<p>Совпадает название другой доски.</p>{% endif %}
-        {% if route.legacy_lead_id and not route.lead_active %}<p>У прежнего лида нет действующего допуска.</p>{% endif %}
+        <summary>{{ route.name }} · {{ tr('доска', 'board') }} #{{ route.id }} · {{ tr('отдел #', 'department #') ~ route.department_id if route.department_id else tr('не сопоставлена', 'not mapped') }}</summary>
+        <p>{{ tr('Владелец', 'Owner') }} #{{ route.owner_id }} · {{ tr('прежний лид', 'former lead') }}: {{ route.legacy_lead_id or '—' }} · {{ tr('новый лид', 'new lead') }}: {{ route.lead_id or '—' }}</p>
+        <p>{{ tr('Прежняя регистрация', 'Legacy registrations') }}: {{ route.registered_ids|join(', ') or '—' }} · {{ tr('ручной состав', 'manual membership') }}: {{ route.manual_ids|join(', ') or '—' }}</p>
+        <p>{{ tr('Утверждённый состав', 'Approved members') }}: {% for member in route.approved_members %}#{{ member.user_id }} ({{ tr('основной', 'primary') if member.is_primary else tr('дополнительный', 'additional') }}){% if not loop.last %}, {% endif %}{% else %}—{% endfor %}</p>
+        {% if route.duplicate_name %}<p>{{ tr('Совпадает название другой доски.', 'Another board has the same name.') }}</p>{% endif %}
+        {% if route.legacy_lead_id and not route.lead_active %}<p>{{ tr('У прежнего лида нет действующего допуска.', 'The former lead no longer has access.') }}</p>{% endif %}
       </details>
-      {% else %}<p>Маршруты не найдены.</p>{% endfor %}
+      {% else %}<p>{{ tr('Маршруты не найдены.', 'No routes found.') }}</p>{% endfor %}
     </section>
     <section id="admin-audit">
       {% with events_path=url_for('api_audit'), events_label=tr('Административный аудит', 'Administration audit') %}{% include 'events.html' %}{% endwith %}

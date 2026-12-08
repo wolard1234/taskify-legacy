@@ -42,7 +42,7 @@
     <a class="btn-ghost" href="#report-people">{{ tr('К сотрудникам', 'View employees') }}</a>
     <a class="btn-ghost" href="{{ calendar_link(g.user.id) }}">{{ tr('Мой календарь', 'My calendar') }}</a>
   </div>
-  {% if filters.get('project_id') %}<p>Ёмкость — весь рабочий календарь выбранных людей, не квота проекта. План и факт отфильтрованы по проекту.</p>{% endif %}
+  {% if filters.get('project_id') %}<p>{{ tr('Ёмкость — весь рабочий календарь выбранных людей, не квота проекта. План и факт отфильтрованы по проекту.', 'Capacity is the total working time of the selected people, not a project quota. Planned and actual time are filtered by project.') }}</p>{% endif %}
   <div class="report-kpis">
     {% for title, show_load, items in [
       (tr('Трудозатраты', 'Effort'), false, [(tr('План периода', 'Planned'), s.planned_minutes|minutes), (tr('Факт периода', 'Actual'), s.fact_minutes|minutes), (tr('Отклонение', 'Variance'), s.deviation_minutes|minutes), (tr('Нераспределённый план', 'Unallocated plan'), s.unallocated_minutes|minutes)]),
@@ -63,56 +63,59 @@
   <details class="report-quality task-section">
     <summary>{{ tr('Качество данных и правила расчёта', 'Data quality and calculation rules') }}</summary>
     <p>{{ tr('План периода — по датам распределения; факт — по датам записей. Дедлайн не определяет нагрузку.', 'The period plan uses allocation dates; actual time uses entry dates. Deadlines do not determine workload.') }}</p>
-    <p>Доступных активных задач: <strong>{{ s.estimate_total }}</strong>.
-      {% for state, label in [('complete', 'Полностью оценены'), ('partial', 'Частичная оценка'), ('missing', 'Без оценки')] %}
-      {{ label }}: <strong>{{ s[state] }}</strong> ({{ (s.estimate_shares_pct[state]|string ~ '%') if s.estimate_total else 'нет данных' }}).{% endfor %}</p>
-    <p>Распределено {{ s.allocated_total_minutes|minutes }} из {{ s.assignable_plan_minutes|minutes }} ({{ (s.allocated_pct|string ~ '%') if s.allocated_pct is not none else 'нет данных' }}). Доля считается по всему плану активных задач, независимо от дат периода.</p>
-    <p>Без исполнителя: {{ s.unassigned }} · без дедлайна: {{ s.no_deadline }} · на проверке: {{ s.review }}.</p>
-    {% if s.other_fact_minutes %}<p>Факт вне текущего списка сотрудников: {{ s.other_fact_minutes|minutes }}. Он входит в общий итог.</p>{% endif %}
-    <p>Неполные оценки не означают наличие свободного времени. План и факт собираются с {{ s.since }}; нули до начала учёта не означают отсутствия работы.</p>
+    <p>{{ tr('Доступных активных задач', 'Visible active tasks') }}: <strong>{{ s.estimate_total }}</strong>.
+      {% for state in ['complete', 'partial', 'missing'] %}
+      {{ estimate_labels[state] }}: <strong>{{ s[state] }}</strong> ({{ (s.estimate_shares_pct[state]|string ~ '%') if s.estimate_total else tr('нет данных', 'no data') }}).{% endfor %}</p>
+    <p>{{ tr('Распределено {} из {}', 'Allocated {} of {}').format(s.allocated_total_minutes|minutes, s.assignable_plan_minutes|minutes) }} ({{ (s.allocated_pct|string ~ '%') if s.allocated_pct is not none else tr('нет данных', 'no data') }}). {{ tr('Доля считается по всему плану активных задач, независимо от дат периода.', 'This share uses the entire plan for active tasks, regardless of the selected period.') }}</p>
+    <p>{{ tr('Без исполнителя', 'Unassigned') }}: {{ s.unassigned }} · {{ tr('без дедлайна', 'no deadline') }}: {{ s.no_deadline }} · {{ tr('на проверке', 'in review') }}: {{ s.review }}.</p>
+    {% if s.other_fact_minutes %}<p>{{ tr('Факт вне текущего списка сотрудников: {}. Он входит в общий итог.', 'Actual time from people outside this list: {}. It is included in the total.').format(s.other_fact_minutes|minutes) }}</p>{% endif %}
+    <p>{{ tr('Неполные оценки не означают наличие свободного времени. План и факт собираются с {}; нули до начала учёта не означают отсутствия работы.', 'Incomplete estimates do not imply spare capacity. Plan and actual tracking began on {}; zeros before then do not mean no work took place.').format(s.since) }}</p>
   </details>
   {% if data.weeks %}
   <section aria-labelledby="period-bars">
-    <h2 id="period-bars">План, факт и ёмкость по неделям</h2>
+    <h2 id="period-bars">{{ tr('План, факт и ёмкость по неделям', 'Weekly plan, actual time and capacity') }}</h2>
     {% set maximum = [data.weeks|map(attribute='capacity_minutes')|max, data.weeks|map(attribute='planned_minutes')|max, data.weeks|map(attribute='fact_minutes')|max, 1]|max %}
     <div class="report-bars">
-      {% for w in data.weeks %}<div><h3>Неделя с {{ w.start }}</h3>
-        {% for key, label in [('capacity_minutes', 'Ёмкость'), ('planned_minutes', 'План'), ('fact_minutes', 'Факт')] %}
-        <div class="report-bar"><span>{{ label }}</span>{% if key == 'capacity_minutes' or w.has_effort_data %}<meter class="{{ key }}" min="0" max="{{ maximum }}" value="{{ w[key] }}" aria-label="{{ label }}: {{ w[key]|minutes }}"></meter><strong>{{ w[key]|minutes }}</strong>{% else %}<strong>Нет данных</strong>{% endif %}</div>
+      {% for w in data.weeks %}<div><h3>{{ tr('Неделя с', 'Week of') }} {{ w.start }}</h3>
+        {% for key, label in [('capacity_minutes', tr('Ёмкость', 'Capacity')), ('planned_minutes', tr('План', 'Plan')), ('fact_minutes', tr('Факт', 'Actual'))] %}
+        <div class="report-bar"><span>{{ label }}</span>{% if key == 'capacity_minutes' or w.has_effort_data %}<meter class="{{ key }}" min="0" max="{{ maximum }}" value="{{ w[key] }}" aria-label="{{ label }}: {{ w[key]|minutes }}"></meter><strong>{{ w[key]|minutes }}</strong>{% else %}<strong>{{ tr('Нет данных', 'No data') }}</strong>{% endif %}</div>
         {% endfor %}
       </div>{% endfor %}
     </div>
   </section>{% endif %}
   {% if is_analytics %}
-    {% for key, label, field in [('department', 'Отделы', 'department_id'), ('project', 'Проекты', 'project_id')] %}
+    {% set headings = [tr('Область', 'Scope'), tr('Активные', 'Active'), tr('Завершено', 'Completed'), tr('Просрочено', 'Overdue'), tr('План / факт', 'Plan / actual'), tr('Оценены', 'Estimated')] %}
+    {% for key, label, field in [('department', tr('Отделы', 'Departments'), 'department_id'), ('project', tr('Проекты', 'Projects'), 'project_id')] %}
     {% if data.groups[key] %}<section><h2>{{ label }}</h2>
-      <table class="task-table"><thead><tr><th>Область</th><th>Активные</th><th>Завершено</th><th>Просрочено</th><th>План / факт</th><th>Оценены</th></tr></thead><tbody>
+      <table class="task-table"><thead><tr>{% for heading in headings %}<th scope="col">{{ heading }}</th>{% endfor %}</tr></thead><tbody>
       {% for row in data.groups[key] %}<tr>
         {% set link_filters = dict(filters, **{field: row.id, 'cursor': '', 'user_id': ''}) %}
-        <td data-label="Область">{% if row.id %}<a href="{{ request.path }}?{{ dict(range, **link_filters)|urlencode }}">{{ row.name }}</a>{% else %}{{ row.name }}{% endif %}</td>
-        <td data-label="Активные">{{ row.active }}</td><td data-label="Завершено">{{ row.completed }}</td><td data-label="Просрочено">{{ row.overdue }}</td>
-        <td data-label="План / факт">{{ row.planned_minutes|minutes }} / {{ row.fact_minutes|minutes }}</td><td data-label="Оценены">{{ row.complete }} / {{ row.estimate_total }}</td>
+        <td data-label="{{ headings[0] }}">{% if row.id %}<a href="{{ request.path }}?{{ dict(range, **link_filters)|urlencode }}">{{ row.name }}</a>{% else %}{{ tr('Без отдела', 'No department') if key == 'department' else tr('Без проекта', 'No project') }}{% endif %}</td>
+        <td data-label="{{ headings[1] }}">{{ row.active }}</td><td data-label="{{ headings[2] }}">{{ row.completed }}</td><td data-label="{{ headings[3] }}">{{ row.overdue }}</td>
+        <td data-label="{{ headings[4] }}">{{ row.planned_minutes|minutes }} / {{ row.fact_minutes|minutes }}</td><td data-label="{{ headings[5] }}">{{ row.complete }} / {{ row.estimate_total }}</td>
       </tr>{% endfor %}
       </tbody></table>
     </section>{% endif %}{% endfor %}
   {% endif %}
   <section id="report-people"><h2>{{ tr('Сотрудники и недели', 'Employees and weeks') }}</h2>
-    {% if not data.employees %}<p>В этой области нет активных сотрудников.</p>{% endif %}
+    {% set headings = [tr('Неделя с', 'Week of'), tr('Ёмкость', 'Capacity'), tr('План', 'Plan'), tr('Факт', 'Actual'), tr('Свободно', 'Unallocated'), tr('Загрузка', 'Utilization')] %}
+    {% if not data.employees %}<p>{{ tr('В этой области нет активных сотрудников.', 'No active employees in this scope.') }}</p>{% endif %}
     {% for e in data.employees %}<details class="task-section"{% if data.employees|length == 1 %} open{% endif %}>
-      <summary>{{ e.name }} · {{ e.planned_minutes|minutes }} план / {{ e.capacity_minutes|minutes }} ёмкость {% if e.overload_minutes %}<strong class="report-overload">· Перегрузка</strong>{% endif %}</summary>
-      {% if data.scope == 'team' %}<a class="btn-ghost" href="{{ request.path }}?{{ dict(range, **dict(filters, user_id=e.id, cursor=''))|urlencode }}#report-tasks">Задачи сотрудника</a>{% endif %}
+      <summary>{{ e.name }} · {{ e.planned_minutes|minutes }} {{ tr('план', 'planned') }} / {{ e.capacity_minutes|minutes }} {{ tr('ёмкость', 'capacity') }} {% if e.overload_minutes %}<strong class="report-overload">· {{ tr('Перегрузка', 'Overload') }}</strong>{% endif %}</summary>
+      {% if data.scope == 'team' %}<a class="btn-ghost" href="{{ request.path }}?{{ dict(range, **dict(filters, user_id=e.id, cursor=''))|urlencode }}#report-tasks">{{ tr('Задачи сотрудника', 'Employee tasks') }}</a>{% endif %}
        <a class="btn-ghost" href="{{ calendar_link(e.id) }}">{{ tr('Рабочий календарь', 'Work calendar') }}</a>
-      <table class="task-table"><thead><tr><th>Неделя с</th><th>Ёмкость</th><th>План</th><th>Факт</th><th>Свободно</th><th>Загрузка</th></tr></thead><tbody>
-      {% for w in e.weeks %}<tr><td data-label="Неделя с">{{ w.start }}</td><td data-label="Ёмкость">{{ w.capacity_minutes|minutes }}</td><td data-label="План">{{ w.planned_minutes|minutes }}</td><td data-label="Факт">{{ w.fact_minutes|minutes }}</td><td data-label="Свободно">{{ w.free_minutes|minutes }}</td><td data-label="Загрузка"{% if w.overload_minutes %} class="report-overload"{% endif %}><div>{{ load(w) }}</div></td></tr>{% endfor %}
+      <table class="task-table"><thead><tr>{% for heading in headings %}<th scope="col">{{ heading }}</th>{% endfor %}</tr></thead><tbody>
+      {% for w in e.weeks %}<tr><td data-label="{{ headings[0] }}">{{ w.start }}</td><td data-label="{{ headings[1] }}">{{ w.capacity_minutes|minutes }}</td><td data-label="{{ headings[2] }}">{{ w.planned_minutes|minutes }}</td><td data-label="{{ headings[3] }}">{{ w.fact_minutes|minutes }}</td><td data-label="{{ headings[4] }}">{{ w.free_minutes|minutes }}</td><td data-label="{{ headings[5] }}"{% if w.overload_minutes %} class="report-overload"{% endif %}><div>{{ load(w) }}</div></td></tr>{% endfor %}
       </tbody></table>
     </details>{% endfor %}
   </section>
   <section id="report-tasks"><h2>{{ tr('Доступные задачи', 'Visible tasks') }}</h2>
-    <p>Активные либо с планом, фактом или завершением в периоде. Закрытое содержимое не отображается. Строки показывают прямые записи, без roll-up.</p>
-    {% if data.tasks %}<table class="task-table"><thead><tr><th>Задача</th><th>Оценка</th><th>План периода</th><th>Факт периода</th><th>Отклонение</th></tr></thead><tbody>
-    {% for t in data.tasks %}<tr><td data-label="Задача"><div><a href="{{ url_for('task_page', task_id=t.id) }}#effort">CKKO-{{ t.id }} · {{ t.title }}</a><small>{{ 'Подзадача · ' if t.is_subtask else '' }}{{ work_kinds[t.work_kind] }}</small></div></td><td data-label="Оценка"><div>{{ t.estimate_minutes|minutes }}<small>{{ estimate_labels[t.estimate_state] }}</small></div></td><td data-label="План периода">{{ t.planned_minutes|minutes }}</td><td data-label="Факт периода">{{ t.fact_minutes|minutes }}</td><td data-label="Отклонение">{{ t.deviation_minutes|minutes }}</td></tr>{% endfor %}
-    </tbody></table>{% else %}<p>Нет доступных задач.</p>{% endif %}
-    {% if data.next_cursor %}<p><a href="{{ request.path }}?{{ dict(range, **dict(filters, cursor=data.next_cursor))|urlencode }}#report-tasks">Следующие задачи →</a></p>{% endif %}
+    <p>{{ tr('Активные либо с планом, фактом или завершением в периоде. Закрытое содержимое не отображается. Строки показывают прямые записи, без roll-up.', 'Includes active tasks and tasks planned, worked on or completed in the period. Restricted content is hidden. Each row excludes time from subtasks.') }}</p>
+    {% set headings = [tr('Задача', 'Task'), tr('Оценка', 'Estimate'), tr('План периода', 'Planned in period'), tr('Факт периода', 'Actual in period'), tr('Отклонение', 'Variance')] %}
+    {% if data.tasks %}<table class="task-table"><thead><tr>{% for heading in headings %}<th scope="col">{{ heading }}</th>{% endfor %}</tr></thead><tbody>
+    {% for t in data.tasks %}<tr><td data-label="{{ headings[0] }}"><div><a href="{{ url_for('task_page', task_id=t.id) }}#effort">CKKO-{{ t.id }} · {{ t.title }}</a><small>{% if t.is_subtask %}{{ tr('Подзадача', 'Subtask') }} · {% endif %}{{ work_kinds[t.work_kind] }}</small></div></td><td data-label="{{ headings[1] }}"><div>{{ t.estimate_minutes|minutes }}<small>{{ estimate_labels[t.estimate_state] }}</small></div></td><td data-label="{{ headings[2] }}">{{ t.planned_minutes|minutes }}</td><td data-label="{{ headings[3] }}">{{ t.fact_minutes|minutes }}</td><td data-label="{{ headings[4] }}">{{ t.deviation_minutes|minutes }}</td></tr>{% endfor %}
+    </tbody></table>{% else %}<p>{{ tr('Нет доступных задач.', 'No visible tasks.') }}</p>{% endif %}
+    {% if data.next_cursor %}<p><a href="{{ request.path }}?{{ dict(range, **dict(filters, cursor=data.next_cursor))|urlencode }}#report-tasks">{{ tr('Следующие задачи', 'Next tasks') }} →</a></p>{% endif %}
   </section>
 </main>
 {% endblock %}

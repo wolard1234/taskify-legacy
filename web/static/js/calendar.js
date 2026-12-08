@@ -16,12 +16,13 @@ async function saveCalendar(form, change) {
     calendarPage.dataset.version = result.version;
     setFormBusy(form, button, false);
     if (!hasDirtyForms()) location.reload();
-    else calendarStatus.textContent = 'Сохранено. Обновите календарь после сохранения другого черновика.';
+    else calendarStatus.textContent = taskText('Сохранено. Обновите календарь после сохранения другого черновика.', 'Saved. Refresh the calendar after saving your other draft.');
   } catch (error) {
     calendarReauth = error.status === 401 || error.message === 'Invalid CSRF token';
     if (calendarReauth) showReauth(calendarStatus);
-    else if (error.status === 409) calendarStatus.textContent = `${error.message} Откройте актуальный календарь в другой вкладке, чтобы сверить черновик.`;
-    else calendarStatus.textContent = error.status ? error.message : 'Нет ответа от сервера. Повторите или проверьте актуальный календарь.';
+    else if (error.status === 409) calendarStatus.textContent = taskText(`${error.message} Откройте актуальный календарь в другой вкладке, чтобы сверить черновик.`, 'The calendar changed. Open the latest calendar in another tab to compare it with your draft.');
+    else calendarStatus.textContent = error.status ? taskText(error.message, 'Could not save. Check the date and working hours, then retry.') :
+      taskText('Нет ответа от сервера. Повторите или проверьте актуальный календарь.', 'No response from the server. Retry or check the current calendar.');
   }
   finally { calendarBusy = false; setFormBusy(form, button, false); }
 }
@@ -42,7 +43,7 @@ for (const form of calendarForms) {
     event.preventDefault();
     const minutes = [...form.querySelectorAll('[data-duration]')].map(field => durationValue(field));
     if (operation === 'pattern' && minutes.includes(null) || operation === 'exception' && form.elements.kind.value === 'adjustment' && minutes[0] === null) {
-      calendarStatus.textContent = 'Укажите рабочие часы явно, в том числе ноль.'; return;
+      calendarStatus.textContent = taskText('Укажите рабочие часы явно, в том числе ноль.', 'Enter working hours explicitly, including zero.'); return;
     }
     saveCalendar(form, operation === 'pattern' ? {operation, effective_from: form.elements.day.value, minutes} :
       {operation, work_date: form.elements.day.value, kind: form.elements.kind.value, minutes: minutes[0] ?? 0});
@@ -56,7 +57,7 @@ calendarPage.addEventListener('click', event => {
   const form = calendarForms.find(candidate => candidate.dataset.calendarForm === operation);
   const day = button.dataset.date;
   if (button.dataset.calendarDelete) {
-    if (window.confirm('Удалить настройку? Ёмкость и загрузка будут пересчитаны.')) saveCalendar(form, {operation: `delete_${operation}`, [operation === 'pattern' ? 'effective_from' : 'work_date']: day});
+    if (window.confirm(taskText('Удалить настройку? Ёмкость и загрузка будут пересчитаны.', 'Delete this setting? Capacity and workload will be recalculated.'))) saveCalendar(form, {operation: `delete_${operation}`, [operation === 'pattern' ? 'effective_from' : 'work_date']: day});
     return;
   }
   if (!canDiscard(form)) return;

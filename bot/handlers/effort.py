@@ -8,6 +8,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from bot.formatting import DATE_FORMAT
 from bot.navigation import back_to_menu_kb, respond
 from database.db import TaskConflict, get_task
 from services.deadlines import work_now
@@ -31,11 +32,24 @@ async def start_time(call: CallbackQuery, user: dict, state: FSMContext):
     if not task or not task["can_log"] or task["version"] != version:
         await call.answer("Задача или версия недоступна. Откройте актуальную карточку.", show_alert=True)
         return
-    await state.set_data({"task_id": task_id, "version": version, "key": token_hex(8)})
+    key = token_hex(8)
+    await state.set_data({"task_id": task_id, "version": version, "key": key})
     await state.set_state(TimeEntry.date)
     await call.answer()
-    await respond(call, f"CKKO-{task_id}. Введите дату работы: <code>ГГГГ-ММ-ДД</code> или «сегодня».",
-                  parse_mode="HTML", reply_markup=back_to_menu_kb())
+    await respond(call, f"CKKO-{task_id}. Введите дату работы: <code>{DATE_FORMAT}</code> или выберите «Сегодня».",
+                  parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                      [InlineKeyboardButton(text="Сегодня", callback_data=f"effort:today:{key}")],
+                      *back_to_menu_kb().inline_keyboard,
+                  ]))
+
+
+@router.callback_query(TimeEntry.date, F.data.regexp(r"^effort:today:[0-9a-f]{16}$"))
+async def time_today(call: CallbackQuery, state: FSMContext):
+    if call.data.rsplit(":", 1)[-1] != (await state.get_data()).get("key"):
+        await call.answer("Эта кнопка относится к другой записи. Вернитесь к текущему вводу.", show_alert=True)
+        return
+    await call.answer()
+    await set_time_date(call, state, work_now().date().isoformat())
 
 
 @router.message(TimeEntry.date, F.text, ~F.text.startswith("/"))
@@ -47,11 +61,15 @@ async def time_date(message: Message, state: FSMContext):
         if day > today:
             raise ValueError
     except ValueError:
-        await message.answer("Введите не будущую дату: ГГГГ-ММ-ДД или «сегодня».")
+        await message.answer(f"Введите не будущую дату: {DATE_FORMAT} или «сегодня».")
         return
-    await state.update_data(work_date=day.isoformat())
+    await set_time_date(message, state, day.isoformat())
+
+
+async def set_time_date(target: Message | CallbackQuery, state: FSMContext, day: str):
+    await state.update_data(work_date=day)
     await state.set_state(TimeEntry.minutes)
-    await respond(message, "Введите время в формате Ч:ММ (например 1:30) или целые минуты (90).", reply_markup=back_to_menu_kb())
+    await respond(target, "Введите время в формате Ч:ММ (например 1:30) или целые минуты (90).", reply_markup=back_to_menu_kb())
 
 
 @router.message(TimeEntry.minutes, F.text, ~F.text.startswith("/"))

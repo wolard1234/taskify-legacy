@@ -9,16 +9,21 @@
   </select>
 </label>
 {% endmacro %}
-<form class="task-filters" method="get" action="{{ url_for(request.endpoint) }}" role="search">
+{% set actions %}
+  <button class="btn-primary" type="submit">{{ tr('Применить', 'Apply') }}</button>
+  <a class="btn-ghost" href="{{ filter_reset }}">{{ tr('Сбросить', 'Reset') }}</a>
+{% endset %}
+<form class="task-filters" method="get" action="{{ url_for(request.endpoint) }}" role="search" aria-label="{{ tr('Фильтры доски', 'Board filters') if is_board else tr('Фильтры списка задач', 'Task list filters') }}">
   {% if fixed_board %}<input name="board_id" type="hidden" value="{{ fixed_board.id }}">{% endif %}
+  {% if is_board %}<div class="board-filter-fields">{% endif %}
   <div class="task-filter-row filter-primary">
     <label>{{ tr('Поиск на доске', 'Search board') if is_board else tr('Поиск', 'Search') }} <input class="form-input" name="q" value="{{ request.args.get('q', '') }}" maxlength="200" placeholder="{{ tr('Номер, текст, комментарий', 'Number, text, comment') }}"></label>
     {{ pick('due', tr('Срок', 'Deadline'), ([] if archived else [('overdue', tr('Просроченные', 'Overdue')), ('today', tr('Сегодня', 'Today')), ('week', tr('Эта неделя', 'This week'))]) + [('none', due_labels.none)]) }}
-    <button class="btn-primary" type="submit">{{ tr('Применить', 'Apply') }}</button>
-    <a class="btn-ghost" href="{{ filter_reset }}">{{ tr('Сбросить', 'Reset') }}</a>
+    {% if not is_board %}{{ actions }}{% endif %}
   </div>
-  <details>
+  {% if not is_board %}<details>
     <summary>{{ tr('Другие фильтры и сортировка', 'More filters and sorting') }}{% if advanced_filters %} <span class="badge">{{ advanced_filters|length }} {{ tr('активно', 'active') }}</span>{% endif %}</summary>
+  {% endif %}
     <div class="task-filter-row">
       {{ pick('estimate_state', tr('Оценка', 'Estimate'), [('missing', tr('Без оценки', 'Not estimated')), ('partial', tr('Частичная оценка', 'Partially estimated')), ('complete', tr('Полная оценка', 'Fully estimated'))]) }}
       {{ pick('status', tr('Статус', 'Status'), [('open', tr('Активные', 'Open')), ('done', tr('Завершённые', 'Completed'))]) }}
@@ -40,5 +45,8 @@
       <label><input type="checkbox" name="unassigned" value="1"{% if request.args.get('unassigned') == '1' %} checked{% endif %}> {{ tr('Без исполнителя', 'Unassigned') }}</label>
       <label><input type="checkbox" name="subtasks" value="0"{% if request.args.get('subtasks') == '0' %} checked{% endif %}> {{ tr('Скрыть подзадачи', 'Hide subtasks') }}</label>
     </div>
-  </details>
+  {% if is_board %}
+    </div>
+    <div class="board-filter-actions">{{ actions }}</div>
+  {% else %}</details>{% endif %}
 </form>

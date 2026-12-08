@@ -2,6 +2,8 @@ from html import escape
 
 from settings import web_origin
 
+DATE_FORMAT = "ГГГГ-ММ-ДД"
+
 
 def attachment_summary(task_id, items, section):
     ready = [item for item in items if item["status"] == "ready"]

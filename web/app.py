@@ -112,12 +112,14 @@ def tr(ru, en):
 
 @app.context_processor
 def task_language():
-    return {"due_labels": tr(DUE_LABELS, {"overdue": "Overdue", "soon": "Due soon", "later": "Later", "none": "No deadline", "done": "Completed"})}
+    return {"due_labels": tr(DUE_LABELS, {"overdue": "Overdue", "soon": "Due soon", "later": "Later", "none": "No deadline", "done": "Completed"}),
+            "work_kinds": tr(WORK_KINDS, {"task": "Task", "meeting": "Meeting", "recurring": "Recurring work", "operations": "Operations"}),
+            "estimate_labels": {"missing": tr("Без оценки", "Not estimated"), "partial": tr("Частичная оценка", "Partially estimated"), "complete": tr("Полная оценка", "Fully estimated")}}
 
 
-app.jinja_env.filters.update(fmt_deadline=fmt_deadline, work_timestamp=work_timestamp, description_html=render_description, minutes=minutes_label)
-app.jinja_env.globals.update(tr=tr, work_zone=WORK_TZ, work_kinds=WORK_KINDS,
-                            estimate_labels={"missing": "Без оценки", "partial": "Частичная оценка", "complete": "Полная оценка"})
+app.jinja_env.filters.update(fmt_deadline=fmt_deadline, work_timestamp=work_timestamp, description_html=render_description,
+                             minutes=lambda value: minutes_label(value, english=tr(False, True)))
+app.jinja_env.globals.update(tr=tr, work_zone=WORK_TZ)
 
 PRIORITY_LABELS = {
     "low":    {"ru": "Низкий",   "en": "Low"},
@@ -125,12 +127,26 @@ PRIORITY_LABELS = {
     "high":   {"ru": "Высокий",  "en": "High"},
 }
 
-BOARD_COLORS = [
-    "#5b6af0", "#e5533d", "#22c97a", "#f0a922",
-    "#0099cc", "#9b59b6", "#e91e8c", "#1abc9c",
-]
+BOARD_COLORS = {
+    "#5b6af0": ("Сине-фиолетовый", "Indigo"), "#e5533d": ("Красный", "Red"),
+    "#22c97a": ("Зелёный", "Green"), "#f0a922": ("Янтарный", "Amber"),
+    "#0099cc": ("Голубой", "Blue"), "#9b59b6": ("Фиолетовый", "Purple"),
+    "#e91e8c": ("Розовый", "Pink"), "#1abc9c": ("Бирюзовый", "Teal"),
+}
 
 BOT_USERNAME = os.getenv("BOT_USERNAME", "").lstrip("@")
+
+
+def page_error(status, title, *, detail="", recovery="", action=""):
+    return render_template("page_error.html", status=status, title=title, detail=detail,
+                           recovery=recovery, action=action), status
+
+
+@app.errorhandler(404)
+def unknown_page(error):
+    if request.path.startswith(("/api/", "/static/")):
+        return error
+    return page_error(404, tr("Страница не найдена", "Page not found"))
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
@@ -220,8 +236,10 @@ def user_avatar(user_id):
     with closing(get_connection()) as conn:
         row = conn.execute(f"""SELECT photo.content FROM profile_photos photo JOIN users u ON u.id=photo.user_id
             WHERE photo.user_id=? AND u.admission_status='active' AND (photo.user_id=? OR EXISTS (
-                SELECT 1 {TASK_FROM} JOIN task_assignees a ON a.task_id=t.id
-                WHERE a.user_id=photo.user_id AND {TASK_READ}
+                SELECT 1 {TASK_FROM} WHERE {TASK_READ} AND (
+                    EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id=t.id AND a.user_id=photo.user_id)
+                    OR COALESCE(t.assigned_by_id, t.user_id)=photo.user_id
+                )
             )) ORDER BY photo.source = 'upload' DESC LIMIT 1""", (user_id, actor, actor)).fetchone()
     if not row:
         return "", 404
@@ -343,7 +361,8 @@ def admin():
         directory = admin_directory(g.user["id"])
         mapping = legacy_mapping(g.user["id"])
     except PermissionError:
-        return "Доступ запрещён", 403
+        return page_error(403, tr("Нет доступа к администрированию", "Admin access required"),
+                          detail=tr("Этот раздел доступен администраторам.", "Only administrators can open this section."))
     return render_template("organization.html", directory=directory, mapping=mapping)
 
 
@@ -572,10 +591,11 @@ def workspace_search():
 
 
 @app.template_global()
-def workspace_view_url(endpoint, board_id):
+def workspace_view_url(endpoint, board_id, **overrides):
     keep = {"q", "status", "priority", "due", "due_from", "due_to", "column_id", "department_id", "project_id", "assignee_id",
             "setter_id", "tag_id", "sort", "subtasks", "assigned_to_me", "created_by_me", "unassigned", "estimate_state"}
-    return url_for(endpoint, board_id=board_id, **{key: value for key, value in request.args.items() if key in keep})
+    query = {key: value for key, value in request.args.items() if key in keep and value}
+    return url_for(endpoint, board_id=board_id, **(query | overrides))
 
 
 @app.route("/")
@@ -592,7 +612,7 @@ def board():
     all_boards = boards + shared_boards
 
     if requested_board is not None and not any(b["id"] == requested_board for b in all_boards):
-        return "Board not found", 404
+        return page_error(404, tr("Доска недоступна", "Board unavailable"))
 
     if not all_boards:
         session.pop("active_board_id", None)
@@ -605,15 +625,13 @@ def board():
     try:
         filters = task_filters(scope="board", sort="position", board_id=active_board["id"], limit=None)
     except ValueError:
-        return "Некорректные фильтры. <a href='/'>Сбросить</a>", 400
+        return page_error(400, tr("Некорректные фильтры", "Invalid filters"),
+                          recovery=url_for("board", board_id=active_board["id"]), action=tr("Сбросить фильтры", "Reset filters"))
     columns_data = filtered_columns(user["id"], filters)
 
     # show board owner's tags when viewing a shared board
     tag_owner_id = active_board["user_id"] if not is_owner else user["id"]
     tags = get_tags(tag_owner_id)
-    stats = dict.fromkeys(("todo", "in_progress", "done"), 0)
-    for col in columns_data:
-        stats["done" if col["is_done"] else "todo" if col["key"] == "todo" else "in_progress"] += col["total"]
     members = get_board_members(active_board["id"])
     assignees = get_board_assignees(active_board["id"])
     departments = get_departments(active_board["user_id"], user["id"])
@@ -625,6 +643,7 @@ def board():
         shared_boards=shared_boards,
         active_board=active_board,
         board_signature=board_signature(columns_data),
+        board_filters=filters,
         filter_options=task_filter_options(user["id"], filters),
         filter_reset=url_for("board", board_id=active_board["id"]),
         is_owner=is_owner,
@@ -632,14 +651,13 @@ def board():
         columns=columns_data,
         column_templates=get_column_templates(user["id"], lang),
         tags=tags,
-        stats=stats,
         members=members if is_owner else [],
         assignees=assignees,
         assignee_avatar=assignee_avatar,
         departments=departments,
         lang=lang,
         priority_labels=PRIORITY_LABELS,
-        board_colors=BOARD_COLORS,
+        board_colors={color: tr(*names) for color, names in BOARD_COLORS.items()},
         destinations=boards + [candidate for candidate in shared_boards if candidate["role"] == "editor"],
         column_data=[{key: col[key] for key in ("id", "name", "position", "is_done", "key")} for col in columns_data],
     )
@@ -753,7 +771,8 @@ def api_delete_board(board_id):
 @login_required
 def restore_archived_board(board_id):
     if not 0 < board_id < 2**63 or not archive_board(board_id, g.user["id"], restore=True):
-        return "Доска не найдена", 404
+        return page_error(404, tr("Доска недоступна", "Board unavailable"),
+                          recovery=url_for("archive_page"), action=tr("Открыть архив", "Open archive"))
     return redirect(url_for("board", board_id=board_id), code=303)
 
 
@@ -905,7 +924,7 @@ def api_get_task(task_id):
 def task_page(task_id):
     task = get_task(task_id, g.user["id"]) if 0 < task_id < 2**63 else None
     if task is None:
-        return "Задача не найдена", 404
+        return page_error(404, tr("Задача недоступна", "Task unavailable"))
     user_id = g.user["id"]
     destinations = [candidate for candidate in get_boards(user_id) + get_boards_shared_with_user(user_id)
                     if candidate.get("role", "editor") == "editor"] if task["can_edit"] else []
@@ -958,7 +977,9 @@ def task_dto(task):
             "column_entered_at": task["column_entered_at"] if "column_entered_at" in task else
             int(datetime.fromisoformat(task["created_at"]).replace(tzinfo=timezone.utc).timestamp()),
             "assignees": [{**person, "avatar": assignee_avatar(person)} for person in task["assignees"]],
-            "description_html": render_description(task["description"]), **{key: task[key] for key in (
+            "sender_avatar": None if task["self_assigned"] else assignee_avatar({"user_id": task["sender_id"], "name": task["sender_name"]}),
+             "description_html": render_description(task["description"]),
+             "description_preview": render_description(task["description"], plain=True), **{key: task[key] for key in (
         "id", "title", "description", "priority", "deadline", "tags", "assignee_id", "column_id", "col_name", "is_done",
         "board_id", "department_id", "project_id", "origin_board_id", "version", "created_at", "updated_at", "planned_start", "completed_at", "archived_at", "deadline_status",
         "can_open_board", "can_edit", "can_transition", "can_archive", "sender_name", "self_assigned", "unread_comments", "is_subtask", "work_kind",
@@ -1134,7 +1155,9 @@ def archive_page():
         filters = task_filters(scope="board" if listed_board else scope, sort="position" if listed_board else "deadline" if personal else "created",
                                archived=request.endpoint == "archive_page")
     except ValueError:
-        return tr("Некорректные фильтры. <a href='?'>Сбросить</a>", "Invalid filters. <a href='?'>Reset</a>"), 400
+        return page_error(400, tr("Некорректные фильтры", "Invalid filters"),
+                          recovery=url_for(request.endpoint, board_id=listed_board["id"] if listed_board else None),
+                          action=tr("Сбросить фильтры", "Reset filters"))
     now = work_now()
     tasks, total, offset, next_page = list_tasks(user_id, **filters, counted=True, now=now, open_first=grouped)
     groups = {"": tasks}
@@ -1167,14 +1190,17 @@ def restore_archived_task(task_id):
     column_id = request.form.get("column_id", type=int)
     if (not (0 < task_id < 2**63 and version is not None and 0 < version < 2**63)
             or column_id is not None and not 0 < column_id < 2**63):
-        return "Некорректная версия задачи", 400
+        return page_error(400, tr("Некорректная версия задачи", "Invalid task version"),
+                          recovery=url_for("archive_page"), action=tr("Открыть архив", "Open archive"))
     try:
         task, _ = update_task(task_id, g.user["id"], {"column_id": column_id} if column_id else {},
                               version=version, action="restore", source_kind="web")
     except (TaskConflict, ValueError):
-        return "Не удалось восстановить задачу. <a href='/archive'>Откройте архив заново</a>.", 409
+        return page_error(409, tr("Не удалось восстановить задачу", "Could not restore the task"),
+                          recovery=url_for("archive_page"), action=tr("Открыть архив заново", "Reopen archive"))
     if not task:
-        return "Задача не найдена", 404
+        return page_error(404, tr("Задача недоступна", "Task unavailable"),
+                          recovery=url_for("archive_page"), action=tr("Открыть архив", "Open archive"))
     return redirect(url_for("archive_page"), code=303)
 
 def task_validation_error(error):
@@ -1579,9 +1605,15 @@ def analytics(report=None):
                 filters[key] = int(raw)
         data = workload(g.user["id"], start=start, end=end, scope=scope, details=report != "capacity", **filters)
     except PermissionError:
-        return (jsonify(error="Отчёт недоступен."), 404) if report else ("Отчёт недоступен. <a href='/workload'>Моя загрузка</a>", 404)
+        if report:
+            return jsonify(error="Отчёт недоступен."), 404
+        return page_error(404, tr("Отчёт недоступен", "Report unavailable"), recovery=request.path,
+                          action=tr("Открыть отчёт без фильтров", "Open report without filters"))
     except ValueError as exc:
-        return task_validation_error(exc) if report else ("Некорректный период или фильтр. <a href='/workload'>Сбросить</a>", 400)
+        if report:
+            return task_validation_error(exc)
+        return page_error(400, tr("Некорректный период или фильтр", "Invalid period or filter"),
+                          recovery=request.path, action=tr("Сбросить фильтры", "Reset filters"))
     if report == "capacity":
         return jsonify({"from": data["from"], "to": data["to"], "capacity_minutes": data["summary"]["capacity_minutes"],
                         "employees": [{"id": e["id"], "name": e["name"], "capacity_minutes": e["capacity_minutes"],
@@ -1598,7 +1630,7 @@ def analytics(report=None):
 @login_required
 def work_calendar(user_id, html=False):
     if not 0 < user_id < 2**63:
-        return ("Календарь недоступен", 404) if html else (jsonify(error="Not found"), 404)
+        return page_error(404, tr("Календарь недоступен", "Calendar unavailable")) if html else (jsonify(error="Not found"), 404)
     try:
         start, end = report_period()
         change = None
@@ -1608,16 +1640,20 @@ def work_calendar(user_id, html=False):
                 raise ValueError("Некорректная операция календаря.")
         result = calendar(g.user["id"], user_id, start=start, end=end, change=change)
     except PermissionError:
-        return ("Календарь недоступен", 404) if html else (jsonify(error="Not found"), 404)
+        return page_error(404, tr("Календарь недоступен", "Calendar unavailable")) if html else (jsonify(error="Not found"), 404)
     except TaskConflict as exc:
         return jsonify(error=str(exc)), 409
     except ValueError as exc:
-        return ("Некорректный период", 400) if html else task_validation_error(exc)
+        if not html:
+            return task_validation_error(exc)
+        return page_error(400, tr("Некорректный период", "Invalid period"), recovery=request.path,
+                          action=tr("Сбросить период", "Reset period"))
     if html:
         return_to = request.args.get("return_to", "")
         if len(return_to) > 400 or return_to.partition("?")[0] not in ("/analytics", "/workload"):
             return_to = ""
-        return render_template("calendar.html", calendar=result, start=start.isoformat(), end=end.isoformat(), exceptions=EXCEPTIONS,
+        return render_template("calendar.html", calendar=result, start=start.isoformat(), end=end.isoformat(),
+                               exceptions=tr(EXCEPTIONS, {"holiday": "Day off", "vacation": "Vacation", "absence": "Absence", "adjustment": "Adjusted hours"}),
                                calendar_back=return_to, calendar_period=f"/workload?from={start}&to={end}")
     return jsonify(result)
 
